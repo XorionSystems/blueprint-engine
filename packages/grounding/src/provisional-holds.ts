@@ -8,8 +8,8 @@ export interface HoldAuditEntry {
 }
 
 const MAX_TTL_MS = 30 * 24 * 3600 * 1000;
-// Reject automation principals separated by _, -, :, [, space, digits, or suffixed with [bot]/-bot/_bot.
-const NON_HUMAN_ACTOR_RE = /(?:^(?:system|auto|agent|bot|cron|scheduler|llm|ci|svc|service|worker|daemon)(?:$|[^a-z])|\[bot\]$|[-_.]bot$)/i;
+// Reject automation & LLM principals separated by _, -, :, [, space, digits, or suffixed with [bot]/-bot/_bot.
+const NON_HUMAN_ACTOR_RE = /(?:^(?:system|auto|agent|bot|cron|scheduler|llm|ai|ci|svc|service|worker|daemon|claude|gemini|gpt|openai|anthropic|deepseek|llama|qwen|mistral|copilot|cursor|devin)(?:$|[^a-z])|\[bot\]$|[-_.]bot$)/i;
 
 function assertHuman(actor: string): void {
   const clean = actor.trim();
