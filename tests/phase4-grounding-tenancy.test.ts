@@ -210,7 +210,7 @@ describe("PROVISIONAL_HOLD expiry (PG-backed provisional_holds)", () => {
         claim_id: claimId, subject_id: "sub-hold", pinned_ref_sha: "b".repeat(40), target_platform_abi: "arm64", claim_scope: "pkg",
         capture: { canonical_url: "https://example.com/a", verbatim_quote: "q", context_window: "q", dom_anchor: "#1", snapshot: "ok", redirect_chain: [], fetched_at: "2026-12-29T00:00:00Z" },
       });
-      const h = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s2-corroborated", origin_domains: ["a.example", "b.example"], ttl_ms: 60_000 });
+      const h = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s2-corroborated", origin_domains: ["a.example", "b.example"], ttl_ms: 60_000, allowed_humans: ["carter"] });
       expect(h.state).toBe("ACTIVE");
       expect(h.consumers_paused).toBe(true);
 
@@ -249,7 +249,7 @@ describe("PROVISIONAL_HOLD expiry (PG-backed provisional_holds)", () => {
         claim_id: claimId, subject_id: "sub-s1", pinned_ref_sha: "c".repeat(40), target_platform_abi: "arm64", claim_scope: "pkg",
         capture: { canonical_url: "https://example.com/b", verbatim_quote: "q", context_window: "q", dom_anchor: "#1", snapshot: "ok", redirect_chain: [], fetched_at: "2026-12-29T00:00:00Z" },
       });
-      const h = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 10_000 });
+      const h = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 10_000, allowed_humans: ["carter"] });
       // Forged/unverified S1 ref, S2 claim, OR unrelated fresh S1 claim for different subject MUST fail closed (Critic A P1)
       await expect(holds.resolveS1(h.hold_id, "forged:S1")).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
       await expect(holds.resolveS1(h.hold_id, claimId)).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
@@ -293,7 +293,7 @@ describe("PROVISIONAL_HOLD expiry (PG-backed provisional_holds)", () => {
         holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 10_000, allowed_humans: [] }),
       ).rejects.toThrow(/ALLOWED_HUMANS_REQUIRED/);
       await expect(
-        holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 31 * 24 * 3600 * 1000 }),
+        holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 31 * 24 * 3600 * 1000, allowed_humans: ["carter"] }),
       ).rejects.toThrow(/INVALID_TTL/);
     } finally {
       await sql.close();

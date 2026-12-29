@@ -13,7 +13,14 @@ import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
 
 export const FRONTEND_TIMEOUT_MS = 15_000;
-const MAX_CLANG_FILES = 25;
+export const DEFAULT_MAX_CLANG_FILES = 25;
+
+export interface IngestCodebaseOptions {
+  /** Max C/C++ translation units extracted via clang++ per intake pass (default: 25). */
+  maxClangFiles?: number;
+  /** Per-frontend process timeout in milliseconds (default: 15000). */
+  frontendTimeoutMs?: number;
+}
 
 export interface IngestBlock {
   code: string;
@@ -46,10 +53,10 @@ export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tc
 const CPP_SRC_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|mm|cu|hip|cppm|ccm|cxxm|mpp|ixx)$/i;
 export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sh|rb|php|kt|swift|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml)$/i;
 
-async function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
+async function run(cmd: string, args: string[], cwd: string, timeoutMs = FRONTEND_TIMEOUT_MS, extraEnv?: Record<string, string>) {
   const r = await spawnIsolatedGroup(cmd, args, {
     cwd,
-    timeoutMs: FRONTEND_TIMEOUT_MS,
+    timeoutMs,
     maxOutputBytes: 64 * 1024 * 1024,
     ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
   });
@@ -65,7 +72,15 @@ function safeTmpDest(rootDir: string, relPath: string): string | null {
   return rel && !rel.startsWith("..") && !isAbsolute(rel) ? dest : null;
 }
 
-export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Promise<CodebaseIntake> {
+export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts: IngestCodebaseOptions = {}): Promise<CodebaseIntake> {
+  const maxClangFiles =
+    opts.maxClangFiles !== undefined && Number.isFinite(opts.maxClangFiles) && opts.maxClangFiles >= 0
+      ? Math.floor(opts.maxClangFiles)
+      : DEFAULT_MAX_CLANG_FILES;
+  const frontendTimeoutMs =
+    opts.frontendTimeoutMs !== undefined && Number.isFinite(opts.frontendTimeoutMs) && opts.frontendTimeoutMs > 0
+      ? Math.floor(opts.frontendTimeoutMs)
+      : FRONTEND_TIMEOUT_MS;
   const frontends: FrontendReport[] = [];
   const blocks: IngestBlock[] = [];
 
@@ -94,7 +109,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Prom
     let targetTriple = "";
     const negProbes = new Set<string>();
     if (clang) {
-      const [v, t] = await Promise.all([run(clang, ["--version"], repoRoot), run(clang, ["-dumpmachine"], repoRoot)]);
+      const [v, t] = await Promise.all([run(clang, ["--version"], repoRoot, frontendTimeoutMs), run(clang, ["-dumpmachine"], repoRoot, frontendTimeoutMs)]);
       compilerDigest = v.ok ? sha256Hex(v.stdout) : "";
       targetTriple = t.ok ? t.stdout.trim() : "";
       const tmp = mkdtempSync(join(tmpdir(), "bp-ingest-"));
@@ -111,9 +126,9 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Prom
           writeFileSync(dest, transitiveFiles[f.path]!);
           safeCppFiles.push(f);
         }
-        const srcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, MAX_CLANG_FILES);
+        const srcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, maxClangFiles);
         for (const f of srcs) {
-          const ex = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: FRONTEND_TIMEOUT_MS });
+          const ex = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: frontendTimeoutMs });
           if (ex.ok) ok++;
           for (const p of ex.negative_dep_probes) negProbes.add(p);
         }
@@ -163,7 +178,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Prom
       frontends.push({ language: "typescript", tool: "tsc", status: "MISSING", facts: {} });
       blocks.push(mkBlock("FRONTEND_MISSING", "typescript", "tsc not found though tsconfig.json is present.", "Run `bun add -d typescript` (or `npm i -g typescript`) so `tsc` is on PATH."));
     } else {
-      const r = await run(tsc, ["--noEmit", "--listFilesOnly"], repoRoot);
+      const r = await run(tsc, ["--noEmit", "--listFilesOnly"], repoRoot, frontendTimeoutMs);
       const listed = r.stdout.split("\n").map((l: string) => l.trim()).filter(Boolean);
       const prefix = repoRoot.replace(/\/+$/, "") + "/";
       const rel = listed.filter((l: string) => l.startsWith(prefix) && !l.includes("/node_modules/")).map((l: string) => l.slice(prefix.length)).sort(cmpCodeUnit);
@@ -185,7 +200,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Prom
     frontends.push({ language: "go", tool: "go", status: "MISSING", facts: {} });
     blocks.push(mkBlock("FRONTEND_MISSING", "go", "go toolchain not found though go.mod is present.", "Install Go (`brew install go`) and ensure `go` is on PATH."));
   } else {
-    const r = await run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, {
+    const r = await run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, frontendTimeoutMs, {
       GOPROXY: "off",
       GOTOOLCHAIN: "local",
       CGO_ENABLED: "0",

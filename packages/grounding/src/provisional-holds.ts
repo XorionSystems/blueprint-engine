@@ -20,7 +20,12 @@ export interface PersistedHoldRecord {
 }
 
 const MAX_TTL_MS = 30 * 24 * 3600 * 1000;
-export const DEFAULT_ALLOWED_HUMAN_ACTORS: ReadonlySet<string> = new Set(["carter"]);
+export const DEFAULT_ALLOWED_HUMAN_ACTORS: ReadonlySet<string> = new Set();
+
+export interface PgProvisionalHoldStoreOptions {
+  /** Optional tenant/org human roster used when `createHold` omits `allowed_humans`. Never defaults to a hardcoded individual. */
+  defaultAllowedHumans?: ReadonlyArray<string>;
+}
 
 export function assertAuthorizedHuman(actor: string, allowlist: ReadonlySet<string>): string {
   const clean = actor.trim();
@@ -53,10 +58,12 @@ function mapHoldRow(r: RawHoldRow): PersistedHoldRecord {
 export class PgProvisionalHoldStore {
   private readonly sql: SQL;
   private readonly ownsSql: boolean;
+  private readonly defaultAllowedHumans: ReadonlyArray<string>;
 
-  constructor(sqlOrUrl: SQL | string) {
+  constructor(sqlOrUrl: SQL | string, opts?: PgProvisionalHoldStoreOptions) {
     this.sql = typeof sqlOrUrl === "string" ? new SQL(sqlOrUrl) : sqlOrUrl;
     this.ownsSql = typeof sqlOrUrl === "string";
+    this.defaultAllowedHumans = [...new Set((opts?.defaultAllowedHumans ?? []).map((h) => h.trim()).filter(Boolean))];
   }
   async close(): Promise<void> {
     if (this.ownsSql) await this.sql.close();
@@ -67,7 +74,8 @@ export class PgProvisionalHoldStore {
     origin_domains: ReadonlyArray<string>; ttl_ms: number; allowed_humans?: ReadonlyArray<string>;
   }): Promise<PersistedHoldRecord> {
     if (!Number.isFinite(params.ttl_ms) || !(params.ttl_ms > 0) || params.ttl_ms > MAX_TTL_MS) throw new Error("INVALID_TTL");
-    const humans = (params.allowed_humans ? [...params.allowed_humans] : [...DEFAULT_ALLOWED_HUMAN_ACTORS]).map((h) => h.trim()).filter(Boolean);
+    const rawHumans = params.allowed_humans !== undefined ? [...params.allowed_humans] : [...this.defaultAllowedHumans];
+    const humans = [...new Set(rawHumans.map((h) => h.trim()).filter(Boolean))];
     if (humans.length === 0) throw new Error("ALLOWED_HUMANS_REQUIRED");
     const initAudit: HoldAuditEntry[] = [{ at_iso: new Date().toISOString(), action: "CREATE", actor: "system", detail: `ttl_ms=${params.ttl_ms}` }];
     const rows = (await this.sql`
@@ -133,9 +141,8 @@ export class PgProvisionalHoldStore {
         `) as Array<{ "?column?": number }>;
         if (s1Ok.length === 0) throw new Error(`S1_CLAIM_NOT_VERIFIED: ${opts.verifyS1ClaimId}`);
       }
-      const actor = opts.requireHuman
-        ? assertAuthorizedHuman(opts.actor, new Set(cur[0]!.allowed_humans ?? [...DEFAULT_ALLOWED_HUMAN_ACTORS]))
-        : opts.actor;
+      const allowlist = new Set((cur[0]!.allowed_humans ?? []).map((h) => h.trim()).filter(Boolean));
+      const actor = opts.requireHuman ? assertAuthorizedHuman(opts.actor, allowlist) : opts.actor;
       if (cur[0]!.status === "RESOLVED_S1" || cur[0]!.status === "DISMISSED") throw new Error(`INVALID_TRANSITION_FROM_${cur[0]!.status}`);
       const nextAudit = [...parseAudit(cur[0]!.audit_json), { at_iso: new Date().toISOString(), action: opts.action, actor, detail: opts.detail }];
       const rows = (await (opts.renewTtlMs !== undefined

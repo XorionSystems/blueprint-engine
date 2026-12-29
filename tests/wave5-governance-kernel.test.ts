@@ -44,11 +44,14 @@ describe("Wave 5 Unified Governance, Assumption, Goal, Calibration, Telemetry & 
     const sql = new SQL(OVERLAY_URL);
     const mig0003 = readFileSync(resolve(REPO_ROOT, "migrations/overlay/0003_governance_kernel.sql"), "utf8");
     const mig0004 = readFileSync(resolve(REPO_ROOT, "migrations/overlay/0004_engine_wiring.sql"), "utf8");
-    // Apply 0003 & 0004 AS-WRITTEN twice to prove idempotency (never DROP CASCADE views needed by other suites!)
+    const mig0005 = readFileSync(resolve(REPO_ROOT, "migrations/overlay/0005_hosted_hardening.sql"), "utf8");
+    // Apply 0003, 0004 & 0005 AS-WRITTEN twice to prove idempotency (never DROP CASCADE views needed by other suites!)
     await sql.unsafe(mig0003);
     await sql.unsafe(mig0003);
     await sql.unsafe(mig0004);
     await sql.unsafe(mig0004);
+    await sql.unsafe(mig0005);
+    await sql.unsafe(mig0005);
     await sql`TRUNCATE TABLE bp_ledger, bp_ops_job, decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events CASCADE`;
     await sql`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid() WHERE id = 1`;
     await sql.close();

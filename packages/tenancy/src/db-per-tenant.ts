@@ -1,5 +1,5 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { SQL } from "bun";
 
@@ -82,13 +82,38 @@ export function assertNoSharedPaths(tenants: ReadonlyArray<Pick<TenantHandle, "s
   }
 }
 
+export interface ProvisionTenantOptions {
+  workspaceRoot: string;
+  /** Explicitly allow re-provisioning an existing slug (rotates role password). Default: false. */
+  allowExisting?: boolean;
+}
+
+export interface ApplyTenantMigrationsResult {
+  slug: string;
+  overlayApplied: string[];
+  factApplied: string[];
+}
+
+export interface SuspendTenantResult {
+  slug: string;
+  role: string;
+  terminatedBackends: number;
+}
+
+export interface ResumeTenantResult {
+  slug: string;
+  role: string;
+  databases: [string, string];
+}
+
 /**
  * Physical DB-per-tenant provisioning on Postgres 16:
  * two dedicated databases + one restricted LOGIN role that can reach ONLY those databases.
  * Uses SCRAM-SHA-256 pre-hashed password verifier (zero plaintext password in SQL logs),
+ * refuses silent password rotation on an existing slug unless `allowExisting: true`,
  * revokes PUBLIC CONNECT on shared cluster databases, closes TOCTOU window, and rolls back on partial failure.
  */
-export async function provisionTenant(adminUrl: string, slug: string, opts: { workspaceRoot: string }): Promise<TenantHandle> {
+export async function provisionTenant(adminUrl: string, slug: string, opts: ProvisionTenantOptions): Promise<TenantHandle> {
   const { role, overlayDb, factDb } = tenantNames(slug);
   const rolePassword = randomBytes(24).toString("hex");
   const scramVerifier = makeScramSha256Verifier(rolePassword);
@@ -99,6 +124,12 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: { wo
   const createdDbs: string[] = [];
   let createdRole = false;
   try {
+    const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
+    const existingDbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
+    if ((roleRows.length > 0 || existingDbs.length > 0) && opts.allowExisting !== true) {
+      throw new Error(`TENANT_ALREADY_EXISTS: ${slug}`);
+    }
+
     // Lock down default/shared cluster DBs (including template1!) from PUBLIC so tenant roles reach ONLY their own DBs.
     const sharedDbs = (await admin`
       SELECT datname FROM pg_database
@@ -110,7 +141,6 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: { wo
       }
     }
 
-    const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
     if (roleRows.length === 0) {
       await admin.unsafe(
         `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`,
@@ -174,6 +204,109 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: { wo
       await admin.unsafe(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
     }
     throw err;
+  } finally {
+    await admin.close();
+  }
+}
+
+/**
+ * Apply admin-owned overlay (`0001..0005`) and fact-index (`0001..0002`) migrations to a provisioned tenant,
+ * then lock down `bp_role_<slug>` to least-privilege DML + `public.bp_timeline_id()` (revoking schema/DB CREATE).
+ */
+export async function applyTenantMigrations(adminUrl: string, slug: string, migrationsDir: string): Promise<ApplyTenantMigrationsResult> {
+  const { role, overlayDb, factDb } = tenantNames(slug);
+  const overlayDir = resolve(migrationsDir, "overlay");
+  const factDir = resolve(migrationsDir, "fact-index");
+  if (!existsSync(overlayDir) || !existsSync(factDir)) throw new Error(`MIGRATIONS_DIR_INVALID: ${migrationsDir}`);
+  const overlayFiles = readdirSync(overlayDir).filter((f) => f.endsWith(".sql")).sort();
+  const factFiles = readdirSync(factDir).filter((f) => f.endsWith(".sql")).sort();
+  if (overlayFiles.length === 0 || factFiles.length === 0) throw new Error(`MIGRATIONS_EMPTY: ${migrationsDir}`);
+
+  const admin = new SQL(adminUrl);
+  const au = new URL(adminUrl);
+  const adminUser = decodeURIComponent(au.username);
+  const adminPass = decodeURIComponent(au.password);
+  try {
+    const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
+    const dbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
+    if (roleRows.length === 0 || dbs.length < 2) throw new Error(`TENANT_NOT_FOUND: ${slug}`);
+
+    const applyDir = async (db: string, dir: string, files: string[], initTable: string, isOverlay: boolean): Promise<string[]> => {
+      const inner = new SQL({ url: urlFor(adminUrl, adminUser, adminPass, db), max: 1 });
+      const applied: string[] = [];
+      try {
+        const initRows = (await inner`SELECT to_regclass(${`public.${initTable}`}) IS NOT NULL AS init_done`) as Array<{ init_done: boolean }>;
+        const initDone = initRows[0]?.init_done === true;
+        for (const f of files) {
+          if (initDone && f === "0001_init.sql") continue;
+          await inner.unsafe(readFileSync(join(dir, f), "utf8"));
+          applied.push(f);
+        }
+        await inner.unsafe(`REVOKE ALL ON SCHEMA public FROM PUBLIC`);
+        await inner.unsafe(`REVOKE CREATE ON SCHEMA public FROM ${role}`);
+        await inner.unsafe(`GRANT USAGE ON SCHEMA public TO ${role}`);
+        await inner.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role}`);
+        await inner.unsafe(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role}`);
+        if (isOverlay) {
+          await inner.unsafe(`REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.bp_ledger FROM ${role}`);
+          await inner.unsafe(`GRANT SELECT ON public.v_node_verdict TO ${role}`);
+          await inner.unsafe(`GRANT EXECUTE ON FUNCTION public.bp_timeline_id() TO ${role}`);
+        }
+      } finally {
+        await inner.close();
+      }
+      return applied;
+    };
+
+    const overlayApplied = await applyDir(overlayDb, overlayDir, overlayFiles, "overlay_epoch", true);
+    const factApplied = await applyDir(factDb, factDir, factFiles, "fact_snapshots", false);
+
+    // Revoke database-level CREATE so tenant role cannot create alternate schemas either.
+    for (const db of [overlayDb, factDb]) {
+      await admin.unsafe(`REVOKE CREATE ON DATABASE ${db} FROM ${role}`);
+    }
+    return { slug, overlayApplied, factApplied };
+  } finally {
+    await admin.close();
+  }
+}
+
+/** Suspend a tenant symmetrically: NOLOGIN + REVOKE CONNECT on both DBs + terminate active tenant backends. */
+export async function suspendTenant(adminUrl: string, slug: string): Promise<SuspendTenantResult> {
+  const { role, overlayDb, factDb } = tenantNames(slug);
+  const admin = new SQL(adminUrl);
+  try {
+    const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
+    if (roleRows.length === 0) throw new Error(`TENANT_NOT_FOUND: ${slug}`);
+    await admin.unsafe(`ALTER ROLE ${role} NOLOGIN`);
+    const existingDbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
+    for (const { datname } of existingDbs) {
+      await admin.unsafe(`REVOKE CONNECT ON DATABASE ${datname} FROM ${role}`);
+    }
+    const killed = (await admin`
+      SELECT pg_terminate_backend(pid) AS killed
+      FROM pg_stat_activity
+      WHERE usename = ${role} AND pid <> pg_backend_pid()
+    `) as Array<{ killed: boolean }>;
+    return { slug, role, terminatedBackends: killed.filter((r) => r.killed).length };
+  } finally {
+    await admin.close();
+  }
+}
+
+/** Symmetrically resume a suspended tenant: restore LOGIN + CONNECT on both overlay and fact DBs. */
+export async function resumeTenant(adminUrl: string, slug: string): Promise<ResumeTenantResult> {
+  const { role, overlayDb, factDb } = tenantNames(slug);
+  const admin = new SQL(adminUrl);
+  try {
+    const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
+    const existingDbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
+    if (roleRows.length === 0 || existingDbs.length < 2) throw new Error(`TENANT_NOT_FOUND: ${slug}`);
+    await admin.unsafe(`ALTER ROLE ${role} LOGIN`);
+    for (const db of [overlayDb, factDb]) {
+      await admin.unsafe(`GRANT CONNECT ON DATABASE ${db} TO ${role}`);
+    }
+    return { slug, role, databases: [overlayDb, factDb] };
   } finally {
     await admin.close();
   }

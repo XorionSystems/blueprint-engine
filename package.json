@@ -1,9 +1,21 @@
 {
   "name": "blueprint-forge",
   "version": "0.1.0",
-  "private": true,
+  "private": false,
+  "description": "4-Truth Blueprint Contract Platform (v5) — ACID Postgres 16 Overlay Plane, rebuildable Git-anchored Fact Index, and prefix-safe MCP/HTTP Query Plane.",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "blueprint",
+    "contracts",
+    "postgres",
+    "mcp",
+    "static-analysis",
+    "governance"
+  ],
+  "engines": {
+    "bun": ">=1.2.0"
+  },
   "scripts": {
     "test": "bun test",
     "gate": "/bin/bash bin/gate"

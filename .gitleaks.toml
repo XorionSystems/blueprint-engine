@@ -1,0 +1,43 @@
+title = "blueprint-forge secret scanning policy"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Env template placeholders and CI local Postgres service credentials"
+paths = [
+  '''^deploy/self-hosted/\.env\.example$''',
+  '''^\.github/workflows/ci\.yml$''',
+]
+
+[[allowlists]]
+description = "Synthetic sanitizer/SSRF test fixtures in unit tests"
+paths = [
+  '''^tests/phases2-4-critic-regressions\.test\.ts$''',
+  '''^tests/wave6-retrieval-mutation\.test\.ts$''',
+]
+regexes = [
+  '''https://admin:TopSecret@postgres:5432/users/alice%40example\.com''',
+  '''https://admin:secret@127\.0\.0\.1/internal''',
+  '''https://a:b@github\.com/org/repo''',
+]
+
+[[allowlists]]
+description = "Synthetic security-audit documentation examples in research notes"
+paths = [
+  '''^research/wave-3/W3-C-security-privacy-gaming\.md$''',
+]
+regexes = [
+  '''postgres://user:pass@host/db''',
+  '''"password":\s*"[^"]+"''',
+  '''secret="[^"]+"''',
+]
+
+[[allowlists]]
+description = "Local test-only PG password and CHANGE_ME placeholders"
+regexes = [
+  '''bpforge_test_only''',
+  '''CHANGE_ME_[A-Z0-9_]+''',
+  '''AbCdEfGhIjKlMnOpQrStUvWxYz''',
+  '''SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
+]

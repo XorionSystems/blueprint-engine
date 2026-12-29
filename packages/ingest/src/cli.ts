@@ -11,7 +11,7 @@ import type { OverlayCursor } from "../../overlay/src/types.ts";
 import { serializePrefixSafeEnvelope, validateEnvelopeJson, type CanonicalEnvelope } from "../../query-plane/src/envelope.ts";
 import { clipUtf8 } from "../../query-plane/src/mcp.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
-import { CPP_RE, SEAM_CODE_RE, ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock } from "./codebase-intake.ts";
+import { CPP_RE, SEAM_CODE_RE, ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock, type IngestCodebaseOptions } from "./codebase-intake.ts";
 import {
   SQLITE_VERSION_FLOOR,
   SqliteVersionFloorError,
@@ -35,6 +35,8 @@ export interface RunBpIngestOptions {
   overlayUrl?: string;
   /** Optional live Postgres Fact Index DB URL to index the ingested repo node with watermark. */
   factUrl?: string;
+  /** Optional codebase frontend limits (maxClangFiles, frontendTimeoutMs). */
+  codebaseOpts?: IngestCodebaseOptions;
 }
 
 export type DatabaseResult = PgSchema | SqliteSchema | { kind: "postgres" | "sqlite"; target: string; error: string; schema_sha256: null };
@@ -143,7 +145,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     }
   }
 
-  const codebase = await ingestCodebase(repoRoot, repo);
+  const codebase = await ingestCodebase(repoRoot, repo, opts.codebaseOpts);
   blocks.push(...codebase.blocks);
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
 

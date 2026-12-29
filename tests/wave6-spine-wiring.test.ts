@@ -39,8 +39,11 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
   beforeAll(async () => {
     const sqlOv = new SQL(OVERLAY_URL);
     const mig0004 = readFileSync(resolve(REPO_ROOT, "migrations/overlay/0004_engine_wiring.sql"), "utf8");
+    const mig0005 = readFileSync(resolve(REPO_ROOT, "migrations/overlay/0005_hosted_hardening.sql"), "utf8");
     await sqlOv.unsafe(mig0004);
     await sqlOv.unsafe(mig0004); // idempotency proof
+    await sqlOv.unsafe(mig0005);
+    await sqlOv.unsafe(mig0005); // idempotency proof
     await sqlOv.close();
 
     const sqlFi = new SQL(FACT_URL);

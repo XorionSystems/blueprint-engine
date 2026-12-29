@@ -113,7 +113,7 @@ export class PgOverlayStore {
 
   private async readEpochFenceTx(tx: SQL, forUpdate = false): Promise<EpochFenceRow> {
     const q = `SELECT overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq, pg_timeline_id, db_oid::text AS db_oid,
-      (SELECT timeline_id FROM pg_control_checkpoint()) AS live_timeline_id,
+      public.bp_timeline_id() AS live_timeline_id,
       (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS live_db_oid
       FROM overlay_epoch WHERE id = 1${forUpdate ? " FOR UPDATE" : ""}`;
     const rows = (await tx.unsafe(q)) as EpochFenceRow[];
@@ -198,7 +198,7 @@ export class PgOverlayStore {
       const rows = (await tx`
         UPDATE overlay_epoch
         SET overlay_epoch_uuid = gen_random_uuid(), logical_seq = logical_seq + 1,
-            pg_timeline_id = (SELECT timeline_id FROM pg_control_checkpoint()),
+            pg_timeline_id = public.bp_timeline_id(),
             db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()),
             updated_at = clock_timestamp()
         WHERE id = 1 RETURNING overlay_epoch_uuid::text AS ep, logical_seq

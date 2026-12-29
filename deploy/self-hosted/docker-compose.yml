@@ -1,0 +1,62 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${BP_PG_USER:-bpforge}
+      POSTGRES_PASSWORD: ${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}
+      POSTGRES_DB: bp_overlay
+      POSTGRES_INITDB_ARGS: "--data-checksums --auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - password_encryption=scram-sha-256
+    ports:
+      - "127.0.0.1:${BP_PG_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BP_PG_USER:-bpforge} -d bp_overlay"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  bp-server:
+    build:
+      context: ../..
+      dockerfile: deploy/self-hosted/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      BP_PORT: ${BP_PORT:-4319}
+      BP_BIND_HOST: "0.0.0.0"
+      BP_ADMIN_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_overlay
+      BP_OVERLAY_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_overlay
+      BP_FACT_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_fact_index
+      BP_AUTO_MIGRATE: ${BP_AUTO_MIGRATE:-true}
+      BP_REQUIRE_CHECKSUMS: ${BP_REQUIRE_CHECKSUMS:-true}
+      BP_SESSION_SECRET: ${BP_SESSION_SECRET:-}
+      BP_OVERRIDE_KEY_ID: ${BP_OVERRIDE_KEY_ID:-}
+      BP_OVERRIDE_KEY_SECRET: ${BP_OVERRIDE_KEY_SECRET:-}
+    ports:
+      - "127.0.0.1:${BP_PORT:-4319}:4319"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:4319/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  pgdata:

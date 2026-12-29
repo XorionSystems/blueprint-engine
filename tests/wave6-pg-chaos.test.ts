@@ -345,6 +345,7 @@ describe("Wave 6 Lane 1 — Live PG16 Chaos, Barrier Interleaving, Failpoints, R
     const admin = new SQL({ url: OVERLAY_URL, max: 1 });
     try {
       await admin.unsafe(readFileSync(resolve(REPO_ROOT, "migrations/overlay/0004_engine_wiring.sql"), "utf8"));
+      await admin.unsafe(readFileSync(resolve(REPO_ROOT, "migrations/overlay/0005_hosted_hardening.sql"), "utf8"));
       // NEVER drop or truncate bp_ledger!
       await admin`TRUNCATE TABLE decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims, bp_ops_job CASCADE`;
       await admin`

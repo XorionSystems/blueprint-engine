@@ -51,12 +51,12 @@ describe("Phases 2-4 blind critic regressions (16 findings closed)", () => {
         claim_id: claimId, subject_id: "s-crit", pinned_ref_sha: "d".repeat(40), target_platform_abi: "arm64", claim_scope: "pkg",
         capture: { canonical_url: "https://example.com/c", verbatim_quote: "q", context_window: "q", dom_anchor: "#1", snapshot: "ok", redirect_chain: [], fetched_at: "2026-12-29T00:00:00Z" },
       });
-      const hold = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s1", origin_domains: ["osv.dev"], ttl_ms: 60_000 });
+      const hold = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s1", origin_domains: ["osv.dev"], ttl_ms: 60_000, allowed_humans: ["carter"] });
       for (const actor of ["agent_1", "system_reaper", "bot_ci", "github-actions[bot]", "deploy-bot"]) {
         await expect(holds.dismiss(hold.hold_id, actor, "automated")).rejects.toThrow("HUMAN_ACTOR_REQUIRED");
         await expect(holds.renew(hold.hold_id, actor, 1000)).rejects.toThrow("HUMAN_ACTOR_REQUIRED");
       }
-      await expect(holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s1", origin_domains: ["osv.dev"], ttl_ms: Number.NaN })).rejects.toThrow("INVALID_TTL");
+      await expect(holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s1", origin_domains: ["osv.dev"], ttl_ms: Number.NaN, allowed_humans: ["carter"] })).rejects.toThrow("INVALID_TTL");
       await expect(holds.resolveS1(hold.hold_id, "   ")).rejects.toThrow("S1_REF_REQUIRED");
       const closed = await holds.dismiss(hold.hold_id, "carter", "verified false alarm");
       expect(closed.consumers_paused).toBe(false);

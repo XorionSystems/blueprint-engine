@@ -457,7 +457,7 @@ export class GovernanceLedger {
       await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const ep = (await tx`
         SELECT overlay_epoch_uuid::text AS ep, logical_seq, pg_timeline_id, db_oid::text AS db_oid,
-               (SELECT timeline_id FROM pg_control_checkpoint()) AS live_timeline_id,
+               public.bp_timeline_id() AS live_timeline_id,
                (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS live_db_oid
         FROM overlay_epoch WHERE id = 1
       `) as Array<{ ep: string; logical_seq: string | number; pg_timeline_id: string | number | null; db_oid: string | null; live_timeline_id: string | number; live_db_oid: string }>;
