@@ -226,7 +226,8 @@ const PURE_DOMAIN_FILES = new Set([
 ]);
 const FORBIDDEN_DOMAIN_IO = new Set([
   "node:fs", "fs", "node:fs/promises", "fs/promises", "node:child_process", "child_process",
-  "node:net", "net", "node:http", "http", "node:https", "https", "bun", "bun:sqlite",
+  "node:net", "net", "node:http", "http", "node:https", "https", "node:os", "os",
+  "node:dns", "dns", "node:tls", "tls", "node:vm", "vm", "node:worker_threads", "worker_threads", "bun", "bun:sqlite",
 ]);
 
 function layerOf(relPath: string): { key: string; rank: number } | null {
@@ -257,6 +258,7 @@ export function checkArchitectureDag(root: string): string[] {
   for (const abs of files) {
     const srcRel = relative(absRoot, abs).replace(/\\/g, "/");
     const srcLayer = layerOf(srcRel);
+    if (!srcLayer) errs.push(`ARCH_UNREGISTERED_PACKAGE: ${srcRel}`);
     const deps: string[] = [];
     for (const imp of transpiler.scanImports(readFileSync(abs, "utf8"))) {
       if (PURE_DOMAIN_FILES.has(srcRel) && FORBIDDEN_DOMAIN_IO.has(imp.path)) errs.push(`ARCH_DOMAIN_IO_FORBIDDEN: ${srcRel} imports ${imp.path}`);

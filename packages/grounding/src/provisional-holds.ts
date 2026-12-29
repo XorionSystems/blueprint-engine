@@ -67,7 +67,8 @@ export class PgProvisionalHoldStore {
     origin_domains: ReadonlyArray<string>; ttl_ms: number; allowed_humans?: ReadonlyArray<string>;
   }): Promise<PersistedHoldRecord> {
     if (!Number.isFinite(params.ttl_ms) || !(params.ttl_ms > 0) || params.ttl_ms > MAX_TTL_MS) throw new Error("INVALID_TTL");
-    const humans = params.allowed_humans ? [...params.allowed_humans] : [...DEFAULT_ALLOWED_HUMAN_ACTORS];
+    const humans = (params.allowed_humans ? [...params.allowed_humans] : [...DEFAULT_ALLOWED_HUMAN_ACTORS]).map((h) => h.trim()).filter(Boolean);
+    if (humans.length === 0) throw new Error("ALLOWED_HUMANS_REQUIRED");
     const initAudit: HoldAuditEntry[] = [{ at_iso: new Date().toISOString(), action: "CREATE", actor: "system", detail: `ttl_ms=${params.ttl_ms}` }];
     const rows = (await this.sql`
       INSERT INTO provisional_holds (claim_id, mode, triggered_by, origin_domains, expires_at, status, audit_json, allowed_humans)
@@ -100,13 +101,20 @@ export class PgProvisionalHoldStore {
 
   private async transition(
     holdId: string,
-    opts: { nextStatus: string; action: HoldAuditEntry["action"]; actor: string; detail: string; requireHuman: boolean; renewTtlMs?: number; setResolved?: boolean },
+    opts: { nextStatus: string; action: HoldAuditEntry["action"]; actor: string; detail: string; requireHuman: boolean; verifyS1ClaimId?: string; renewTtlMs?: number; setResolved?: boolean },
   ): Promise<PersistedHoldRecord> {
     return this.sql.begin(async (tx) => {
       const cur = (await tx`SELECT status, audit_json, allowed_humans FROM provisional_holds WHERE hold_id = ${holdId}::uuid FOR UPDATE`) as Array<{
         status: string; audit_json: unknown; allowed_humans: string[] | null;
       }>;
       if (cur.length === 0) throw new Error(`HOLD_NOT_FOUND: ${holdId}`);
+      if (opts.verifyS1ClaimId) {
+        const s1Ok = (await tx`
+          SELECT 1 FROM s1_claims
+          WHERE claim_id = ${opts.verifyS1ClaimId} AND tier = 'S1_AUTHORITATIVE'::source_tier AND state = 'FRESH'::trust_state
+        `) as Array<{ "?column?": number }>;
+        if (s1Ok.length === 0) throw new Error(`S1_CLAIM_NOT_VERIFIED: ${opts.verifyS1ClaimId}`);
+      }
       const actor = opts.requireHuman
         ? assertAuthorizedHuman(opts.actor, new Set(cur[0]!.allowed_humans ?? [...DEFAULT_ALLOWED_HUMAN_ACTORS]))
         : opts.actor;
@@ -122,8 +130,9 @@ export class PgProvisionalHoldStore {
   }
 
   async resolveS1(holdId: string, s1Ref: string): Promise<PersistedHoldRecord> {
-    if (!s1Ref.trim()) throw new Error("S1_REF_REQUIRED");
-    return this.transition(holdId, { nextStatus: "RESOLVED_S1", action: "RESOLVE_S1", actor: "S1", detail: s1Ref.trim(), requireHuman: false, setResolved: true });
+    const ref = s1Ref.trim();
+    if (!ref) throw new Error("S1_REF_REQUIRED");
+    return this.transition(holdId, { nextStatus: "RESOLVED_S1", action: "RESOLVE_S1", actor: "S1", detail: ref, requireHuman: false, verifyS1ClaimId: ref, setResolved: true });
   }
   async renew(holdId: string, actor: string, ttlMs: number): Promise<PersistedHoldRecord> {
     if (!Number.isFinite(ttlMs) || !(ttlMs > 0) || ttlMs > MAX_TTL_MS) throw new Error("INVALID_TTL");

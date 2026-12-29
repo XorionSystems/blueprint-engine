@@ -250,9 +250,28 @@ describe("PROVISIONAL_HOLD expiry (PG-backed provisional_holds)", () => {
         capture: { canonical_url: "https://example.com/b", verbatim_quote: "q", context_window: "q", dom_anchor: "#1", snapshot: "ok", redirect_chain: [], fetched_at: "2026-12-29T00:00:00Z" },
       });
       const h = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 10_000 });
-      const res = await holds.resolveS1(h.hold_id, "osv:OSV-1");
+      // Forged/unverified S1 ref or S2 claim MUST fail closed (Critic A P1-6)
+      await expect(holds.resolveS1(h.hold_id, "forged:S1")).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
+      await expect(holds.resolveS1(h.hold_id, claimId)).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
+      // Seed real S1_AUTHORITATIVE FRESH claim in s1_claims, then resolveS1 succeeds!
+      const s1RefId = `osv:OSV-1-${crypto.randomUUID().slice(0, 6)}`;
+      await sql`
+        INSERT INTO s1_claims (claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope, tier, typed_payload_json, verified_at, source_ttl_secs, watcher_heartbeat, state)
+        VALUES (${s1RefId}, 'sub-s1', ${"c".repeat(40)}, 'arm64', 'pkg', 'S1_AUTHORITATIVE'::source_tier, '{}'::jsonb, clock_timestamp(), 3600, clock_timestamp(), 'FRESH'::trust_state)
+      `;
+      const res = await holds.resolveS1(h.hold_id, s1RefId);
       expect(res.state).toBe("RESOLVED_S1");
       expect(res.consumers_paused).toBe(false);
+      // S2 capture MUST NOT overwrite authoritative S1 claim (Critic A P1-3)
+      await expect(
+        s2.persistS2Capture({
+          claim_id: s1RefId, subject_id: "sub-s1", pinned_ref_sha: "c".repeat(40), target_platform_abi: "arm64", claim_scope: "pkg",
+          capture: { canonical_url: "https://example.com/spoof", verbatim_quote: "q", context_window: "q", dom_anchor: "#1", snapshot: "ok", redirect_chain: [], fetched_at: "2026-12-29T00:00:00Z" },
+        }),
+      ).rejects.toThrow(/S2_CANNOT_OVERWRITE_S1_CLAIM/);
+      await expect(
+        holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 10_000, allowed_humans: [] }),
+      ).rejects.toThrow(/ALLOWED_HUMANS_REQUIRED/);
       await expect(
         holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 31 * 24 * 3600 * 1000 }),
       ).rejects.toThrow(/INVALID_TTL/);

@@ -82,8 +82,10 @@ function mapVerdictRow(r: VerdictNodeRow): OverlayNode {
 }
 
 const isFenceBad = (ep: EpochFenceRow) =>
-  (ep.pg_timeline_id !== null && String(ep.pg_timeline_id) !== String(ep.live_timeline_id)) ||
-  (ep.db_oid !== null && String(ep.db_oid) !== String(ep.live_db_oid));
+  ep.pg_timeline_id === null ||
+  ep.db_oid === null ||
+  String(ep.pg_timeline_id) !== String(ep.live_timeline_id) ||
+  String(ep.db_oid) !== String(ep.live_db_oid);
 
 /**
  * ACID Postgres 16 Overlay Plane repository (single authoritative trust store — SUB-03/16/17/21).
@@ -158,6 +160,7 @@ export class PgOverlayStore {
     sqlText: string,
     params: unknown[] = [],
   ): Promise<{ plan: unknown; seq_scan_tables: string[]; shared_hit_blocks: number; shared_read_blocks: number }> {
+    if (sqlText.includes(";")) throw new Error("EXPLAIN_SINGLE_STATEMENT_ONLY");
     const rb = Symbol("explain_rollback");
     let rawPlan: unknown = null;
     try {
@@ -388,6 +391,7 @@ export class PgOverlayStore {
         ir_schema_version = EXCLUDED.ir_schema_version, canonical_sha256 = EXCLUDED.canonical_sha256,
         is_confirmed = EXCLUDED.is_confirmed, source_time = EXCLUDED.source_time, valid_from = clock_timestamp(),
         valid_to = NULL, state = EXCLUDED.state, replaced_by_node_id = NULL, overlay_seq = EXCLUDED.overlay_seq,
+        retracted_output_sha256 = CASE WHEN EXCLUDED.state = 'RETRACTED_NO_REPLACEMENT'::trust_state THEN EXCLUDED.canonical_sha256 ELSE NULL END,
         non_omittable_risks = EXCLUDED.non_omittable_risks, drift_flags = EXCLUDED.drift_flags,
         taint_flags = EXCLUDED.taint_flags, negative_dep_probes_json = EXCLUDED.negative_dep_probes_json
     `;
@@ -495,8 +499,9 @@ export class PgOverlayStore {
 
   async retractError(logicalNodeId: string, actorId: string, replacementNodeId: string | null = null): Promise<string[]> {
     return this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(732003)`;
       const { epUuid, seq } = await this.bumpEpochTx(tx);
-      const target = (await tx`SELECT logical_node_id FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{ logical_node_id: string }>;
+      const target = (await tx`SELECT logical_node_id, canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{ logical_node_id: string; canonical_sha256: string }>;
       if (target.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
       const nextState: TrustState = replacementNodeId !== null ? "STALE" : "RETRACTED_NO_REPLACEMENT";
       await tx`
@@ -506,6 +511,16 @@ export class PgOverlayStore {
             taint_flags = CASE WHEN 'RETRACTED_ORIGIN' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'RETRACTED_ORIGIN') END
         WHERE logical_node_id = ${logicalNodeId}
       `;
+      const lastLed = (await tx`SELECT entry_hash FROM bp_ledger ORDER BY seq DESC LIMIT 1`) as Array<{ entry_hash: string }>;
+      const prevHash = lastLed[0]?.entry_hash ?? "GENESIS";
+      const subj = `retracted_output:${target[0]!.canonical_sha256}`;
+      const pay = { canonical_sha256: target[0]!.canonical_sha256, logical_node_id: logicalNodeId, replacement_node_id: replacementNodeId };
+      const eHash = sha256Hex(canonicalJson({
+        prev_hash: prevHash, kind: "AUDIT", subject_id: subj, state: "TAINTED", proof_class: null, abstain_reason: null,
+        host_fp: null, probe_sha: null, overlay_epoch_uuid: epUuid, overlay_seq: seq, actor_id: actorId, payload_json: pay,
+      }));
+      await tx`INSERT INTO bp_ledger (prev_hash, entry_hash, kind, subject_id, state, overlay_epoch_uuid, overlay_seq, actor_id, payload_json)
+               VALUES (${prevHash}, ${eHash}, 'AUDIT'::bp_ledger_kind, ${subj}, 'TAINTED', ${epUuid}::uuid, ${seq}, ${actorId}, ${canonicalJson(pay)}::jsonb)`;
       const taintedRows = (await tx`
         WITH RECURSIVE rev_deps(node_id) AS (
           SELECT e.from_node_id FROM bp_overlay_edges e WHERE e.to_node_id = ${logicalNodeId} AND e.kind = 'DEPENDS_ON'
@@ -608,18 +623,35 @@ export class PgOverlayStore {
       }>;
       if (pending.length === 0) throw new Error(`APPROVAL_PAUSE_NOT_PENDING: ${params.decision_id}`);
       const p = pending[0]!;
-      const boundAuthor = params.author_model_family ?? p.author_model_family ?? null;
+      // Stored author_model_family from pause creation MUST win; caller cannot forge/overwrite it!
+      if (
+        p.author_model_family !== null &&
+        params.author_model_family !== undefined &&
+        params.author_model_family.trim().toLowerCase() !== p.author_model_family.trim().toLowerCase()
+      ) {
+        throw new Error(`AUTHOR_MODEL_FAMILY_MISMATCH: stored=${p.author_model_family} supplied=${params.author_model_family}`);
+      }
+      const boundAuthor = p.author_model_family ?? params.author_model_family ?? null;
+      if (params.status === "APPROVED" && p.author_model_family !== null && params.independent_family !== true) {
+        throw new Error(`INDEPENDENT_FAMILY_REQUIRED: author=${p.author_model_family}`);
+      }
       if (params.independent_family && boundAuthor !== null && params.critic_model_family.trim().toLowerCase() === boundAuthor.trim().toLowerCase()) {
         throw new Error(`INDEPENDENT_FAMILY_VIOLATION: author=${boundAuthor} critic=${params.critic_model_family}`);
       }
       const storedDeps: Record<string, string> = typeof p.expected_dep_shas_json === "string" ? JSON.parse(p.expected_dep_shas_json) : (p.expected_dep_shas_json ?? {});
+      for (const [k, v] of Object.entries(storedDeps)) {
+        if (params.expected_dep_shas && Object.hasOwn(params.expected_dep_shas, k) && params.expected_dep_shas[k] !== v) {
+          throw new Error(`APPROVAL_DEP_DRIFT: ${k} bound=${v} supplied=${params.expected_dep_shas[k]}`);
+        }
+      }
+      // Stored expected_dep_shas from pause creation ALWAYS win over caller overrides!
+      const mergedDeps = { ...(params.expected_dep_shas ?? {}), ...storedDeps };
       if (params.status === "APPROVED") {
         if ((p.risk === "R2" || p.risk === "R3") && params.worst_downside_ack !== true) throw new Error(`WORST_DOWNSIDE_ACK_REQUIRED: ${p.risk}`);
         if (p.render_sha256 !== null && params.render_sha256 !== p.render_sha256) throw new Error("RENDER_SHA_MISMATCH");
         if (p.shown_order && p.shown_order.length > 0 && JSON.stringify(p.shown_order) !== JSON.stringify([...params.shown_order])) {
           throw new Error("SHOWN_ORDER_MISMATCH");
         }
-        const mergedDeps = { ...storedDeps, ...(params.expected_dep_shas ?? {}) };
         if (Object.keys(mergedDeps).length > 0) await this.assertExpectedDepShasTx(tx, mergedDeps);
         await this.assertContractEligibleTx(tx, p.approved_contract_sha256);
       }
@@ -634,7 +666,7 @@ export class PgOverlayStore {
           ${params.decision_id}, ${params.reviewer_id}, ${p.approved_ir_schema_version}, ${p.approved_contract_sha256},
           ${[...params.shown_order]}, ${params.chosen_option_id}, ${params.status_quo_baseline_ref},
           ${params.decision_context_snapshot_sha}, ${params.critic_model_family}, ${params.independent_family}, ${p.risk}::risk_tier,
-          ${boundAuthor}, ${params.render_sha256 ?? p.render_sha256 ?? null}, ${canonicalJson(params.expected_dep_shas ?? storedDeps)}::jsonb,
+          ${boundAuthor}, ${params.render_sha256 ?? p.render_sha256 ?? null}, ${canonicalJson(mergedDeps)}::jsonb,
           ${params.worst_downside_ack === true}
         ) RETURNING receipt_id::text
       `) as Array<{ receipt_id: string }>;

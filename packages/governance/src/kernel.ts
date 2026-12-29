@@ -455,12 +455,21 @@ export class GovernanceLedger {
     }
     return await this.sql.begin(async (tx) => {
       await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const ep = (await tx`SELECT overlay_epoch_uuid::text AS ep, logical_seq FROM overlay_epoch WHERE id = 1`) as Array<{
-        ep: string;
-        logical_seq: string | number;
-      }>;
-      if (ep.length === 0 || ep[0]!.ep !== receipt.overlay_epoch_uuid) {
-        return { ok: false, code: "STALE_EPOCH", detail: "overlay epoch rotated since verification" };
+      const ep = (await tx`
+        SELECT overlay_epoch_uuid::text AS ep, logical_seq, pg_timeline_id, db_oid::text AS db_oid,
+               (SELECT timeline_id FROM pg_control_checkpoint()) AS live_timeline_id,
+               (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS live_db_oid
+        FROM overlay_epoch WHERE id = 1
+      `) as Array<{ ep: string; logical_seq: string | number; pg_timeline_id: string | number | null; db_oid: string | null; live_timeline_id: string | number; live_db_oid: string }>;
+      if (
+        ep.length === 0 ||
+        ep[0]!.ep !== receipt.overlay_epoch_uuid ||
+        ep[0]!.pg_timeline_id === null ||
+        ep[0]!.db_oid === null ||
+        String(ep[0]!.pg_timeline_id) !== String(ep[0]!.live_timeline_id) ||
+        String(ep[0]!.db_oid) !== String(ep[0]!.live_db_oid)
+      ) {
+        return { ok: false, code: "STALE_EPOCH", detail: "overlay epoch rotated or restore fence tripped since verification" };
       }
       const curSeq = Number(ep[0]!.logical_seq);
       if (receipt.read_seq > curSeq) {
@@ -498,7 +507,7 @@ export class GovernanceLedger {
       }
       const holds = (await tx`
         SELECT count(*)::int AS cnt FROM provisional_holds
-        WHERE mode = 'PAUSE_CONSUMERS' AND status IN ('ACTIVE', 'ESCALATED_EXPIRED')
+        WHERE mode = 'PAUSE_CONSUMERS' AND status IN ('ACTIVE', 'ESCALATED_EXPIRED', 'RENEWED')
       `) as Array<{ cnt: number }>;
       if ((holds[0]?.cnt ?? 0) > 0) {
         return { ok: false, code: "ACTIVE_PROVISIONAL_HOLD", detail: `${holds[0]!.cnt} consumer-pausing hold(s) active` };
@@ -526,7 +535,7 @@ export class GovernanceLedger {
       return "OK";
     } catch (err) {
       const msg = String((err as Error)?.message ?? err);
-      if (msg.includes("idx_bp_ledger_override_nonce_unique") || msg.includes("duplicate key")) {
+      if (msg.includes("idx_bp_ledger_override_nonce_unique")) {
         return "REPLAY";
       }
       throw err;
@@ -552,21 +561,39 @@ export class GovernanceLedger {
     };
   }
 
-  /** W3E-11: Monotonically record session taint in `bp_ledger` (never un-taints a session). */
+  /** W3E-11: Atomically & monotonically record session taint in `bp_ledger` under serialized xact lock. */
   async recordTaint(rec: { session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] }): Promise<{ session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] }> {
-    const prev = await this.getTaint(rec.session_id);
-    const mergedReasons = [...new Set([...(prev?.reasons ?? []), ...rec.reasons])].sort(cmpCodeUnit);
-    const nextSeq = Math.max(prev?.tainted_at_seq ?? 0, rec.tainted_at_seq);
-    await this.append({
-      kind: "SESSION_TAINT",
-      subject_id: `session:${rec.session_id}`,
-      state: "TAINTED",
-      actor_id: "query-plane",
-      overlay_epoch_uuid: rec.overlay_epoch_uuid,
-      overlay_seq: nextSeq,
-      payload: { reasons: mergedReasons },
+    return await this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(732003)`;
+      const subjectId = `session:${rec.session_id}`;
+      const prevRows = (await tx`
+        SELECT overlay_seq, payload_json FROM bp_ledger
+        WHERE kind = 'SESSION_TAINT' AND subject_id = ${subjectId}
+        ORDER BY seq DESC LIMIT 1
+      `) as Array<{ overlay_seq: string | number | null; payload_json: unknown }>;
+      const prevPayload = prevRows[0]
+        ? (typeof prevRows[0].payload_json === "string" ? JSON.parse(prevRows[0].payload_json) : (prevRows[0].payload_json as Record<string, unknown>))
+        : null;
+      const prevReasons = Array.isArray(prevPayload?.reasons) ? prevPayload.reasons.map(String) : [];
+      const prevSeq = prevRows[0] ? Number(prevRows[0].overlay_seq ?? 0) : 0;
+      const mergedReasons = [...new Set([...prevReasons, ...rec.reasons])].sort(cmpCodeUnit);
+      const nextSeq = Math.max(prevSeq, rec.tainted_at_seq);
+
+      const last = (await tx`SELECT entry_hash FROM bp_ledger ORDER BY seq DESC LIMIT 1`) as Array<{ entry_hash: string }>;
+      const prevHash = last[0]?.entry_hash ?? "GENESIS";
+      const normalizedPayload = { reasons: mergedReasons };
+      const entryHash = computeLedgerEntryHash({
+        prev_hash: prevHash, kind: "SESSION_TAINT", subject_id: subjectId, state: "TAINTED",
+        proof_class: null, abstain_reason: null, host_fp: null, probe_sha: null,
+        overlay_epoch_uuid: rec.overlay_epoch_uuid, overlay_seq: nextSeq, actor_id: "query-plane", payload_json: normalizedPayload,
+      });
+      await tx`
+        INSERT INTO bp_ledger (prev_hash, entry_hash, kind, subject_id, state, overlay_epoch_uuid, overlay_seq, actor_id, payload_json)
+        VALUES (${prevHash}, ${entryHash}, 'SESSION_TAINT'::bp_ledger_kind, ${subjectId}, 'TAINTED',
+                ${rec.overlay_epoch_uuid}::uuid, ${nextSeq}, 'query-plane', ${canonicalJson(normalizedPayload)}::jsonb)
+      `;
+      return { session_id: rec.session_id, tainted_at_seq: nextSeq, overlay_epoch_uuid: rec.overlay_epoch_uuid, reasons: mergedReasons };
     });
-    return { session_id: rec.session_id, tainted_at_seq: nextSeq, overlay_epoch_uuid: rec.overlay_epoch_uuid, reasons: mergedReasons };
   }
 }
 

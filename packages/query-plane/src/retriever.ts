@@ -25,19 +25,19 @@ export interface ContractDocument {
   drift_flags?: ReadonlyArray<string>;
 }
 export type SnapshotCheck =
-  | { readonly ok: true; readonly cursor: OverlayCursor; readonly pinned: boolean }
+  | { readonly ok: true; readonly cursor: OverlayCursor; readonly live_seq: number; readonly pinned: boolean }
   | { readonly ok: false; readonly code: "STALE_EPOCH" | "SNAPSHOT_FUTURE"; readonly detail: string };
 
 export async function resolveSnapshot(overlay: Pick<OverlayReaderAsync, "getCursor">, pin?: OverlayCursor): Promise<SnapshotCheck> {
   const current = await overlay.getCursor();
-  if (!pin) return { ok: true, cursor: current, pinned: false };
+  if (!pin) return { ok: true, cursor: current, live_seq: current.logical_seq, pinned: false };
   if (pin.overlay_epoch_uuid !== current.overlay_epoch_uuid) {
     return { ok: false, code: "STALE_EPOCH", detail: "overlay_epoch_uuid mismatch (possible PITR/failover fork)" };
   }
   if (pin.logical_seq > current.logical_seq) {
     return { ok: false, code: "SNAPSHOT_FUTURE", detail: `pinned seq ${pin.logical_seq} is ahead of overlay seq ${current.logical_seq}` };
   }
-  return { ok: true, cursor: { overlay_epoch_uuid: pin.overlay_epoch_uuid, logical_seq: pin.logical_seq }, pinned: true };
+  return { ok: true, cursor: { overlay_epoch_uuid: pin.overlay_epoch_uuid, logical_seq: pin.logical_seq }, live_seq: current.logical_seq, pinned: true };
 }
 
 export const RRF_K = 60;
@@ -149,7 +149,7 @@ export class PgQueryRetriever implements QueryRetrieverPort {
   async search(query: string, opts: SearchOptions = {}): Promise<SearchResult | { ok: false; code: string; detail: string }> {
     const snap = await resolveSnapshot(this.overlay, opts.pin);
     if (!snap.ok) return snap;
-    const wm = await this.factIndex.verifyWatermark(snap.cursor);
+    const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq });
     if (!wm.ok) return wm;
 
     const limit = opts.limit ?? 10;
@@ -236,7 +236,7 @@ export class PgQueryRetriever implements QueryRetrieverPort {
   async blastRadius(rootId: string, opts: { maxDepth?: number; pin?: OverlayCursor } = {}): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }> {
     const snap = await resolveSnapshot(this.overlay, opts.pin);
     if (!snap.ok) return snap;
-    const wm = await this.factIndex.verifyWatermark(snap.cursor);
+    const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq });
     if (!wm.ok) return wm;
     const raw = await this.factIndex.semanticBlastRadiusDetailed(rootId, opts.maxDepth ?? 3);
     const ovMap = await this.overlay.getNodesBatch(raw.dependents.map((d) => d.node_id));

@@ -210,7 +210,7 @@ export class PgS2QuarantineStore {
     const env = buildEvidenceEnvelope(params.capture);
     const state = params.state ?? "SUSPECTED";
     if (!canSourceTierSetFresh("S2_WEB_DISCOVERY", state)) throw new Error("S2_CANNOT_SET_FRESH");
-    await this.sql`
+    const rows = (await this.sql`
       INSERT INTO s1_claims (
         claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope,
         tier, typed_payload_json, untrusted_quote_env, verified_at, source_ttl_secs, watcher_heartbeat, state
@@ -226,7 +226,10 @@ export class PgS2QuarantineStore {
         watcher_heartbeat = clock_timestamp(),
         state = EXCLUDED.state,
         base_revision_id = s1_claims.base_revision_id + 1
-    `;
+      WHERE s1_claims.tier = 'S2_WEB_DISCOVERY'::source_tier
+      RETURNING claim_id
+    `) as Array<{ claim_id: string }>;
+    if (rows.length === 0) throw new Error(`S2_CANNOT_OVERWRITE_S1_CLAIM: ${params.claim_id}`);
     return env;
   }
 

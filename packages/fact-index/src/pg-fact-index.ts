@@ -81,7 +81,8 @@ export class PgFactIndex {
   ): Promise<{ snapshots: number; nodes: number; edges: number }> {
     const tag = randomBytes(4).toString("hex");
     const [sSnap, sNode, sEdge] = [`fact_snapshots_sh_${tag}`, `fact_nodes_sh_${tag}`, `fact_edges_sh_${tag}`];
-    const lockMs = Math.max(200, Math.min(10_000, Math.floor(opts.lockTimeoutMs ?? 2000)));
+    const rawLock = opts.lockTimeoutMs ?? 2000;
+    const lockMs = Number.isFinite(rawLock) ? Math.max(200, Math.min(10_000, Math.floor(rawLock))) : 2000;
     let totalNodes = 0;
     let totalEdges = 0;
 
@@ -170,7 +171,11 @@ export class PgFactIndex {
                 ${snap.overlay_cursor?.overlay_epoch_uuid ?? null}::uuid, ${snap.overlay_cursor?.logical_seq ?? 0})
         ON CONFLICT (snapshot_id) DO UPDATE SET
           overlay_epoch_uuid = COALESCE(EXCLUDED.overlay_epoch_uuid, fact_snapshots.overlay_epoch_uuid),
-          synced_logical_seq = GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq)
+          synced_logical_seq = CASE
+            WHEN EXCLUDED.overlay_epoch_uuid IS NOT NULL AND fact_snapshots.overlay_epoch_uuid IS DISTINCT FROM EXCLUDED.overlay_epoch_uuid
+              THEN EXCLUDED.synced_logical_seq
+            ELSE GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq)
+          END
       `;
       await tx`
         INSERT INTO fact_nodes (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
@@ -199,19 +204,33 @@ export class PgFactIndex {
   async verifyWatermark(
     expectedCursor: OverlayCursor,
     expectedClosures?: Readonly<Record<string, string>>,
+    opts: { maxOverlaySeq?: number } = {},
   ): Promise<{ ok: true } | { ok: false; code: "FACT_INDEX_SKEW"; detail: string }> {
-    const wm = await this.getWatermark();
-    if (wm === null) {
-      const cntRows = (await this.sql`SELECT count(*)::int AS cnt FROM fact_snapshots`) as Array<{ cnt: number }>;
-      if (Number(cntRows[0]?.cnt ?? 0) > 0) {
+    const agg = (await this.sql`
+      SELECT
+        count(*)::int AS total_cnt,
+        count(*) FILTER (WHERE overlay_epoch_uuid IS NULL)::int AS null_ep_cnt,
+        count(*) FILTER (WHERE overlay_epoch_uuid IS NOT NULL AND overlay_epoch_uuid::text <> ${expectedCursor.overlay_epoch_uuid})::int AS wrong_ep_cnt,
+        MIN(synced_logical_seq) AS min_seq,
+        MAX(synced_logical_seq) AS max_seq
+      FROM fact_snapshots
+    `) as Array<{ total_cnt: number; null_ep_cnt: number; wrong_ep_cnt: number; min_seq: string | number | null; max_seq: string | number | null }>;
+    const a = agg[0]!;
+    if (Number(a.total_cnt) > 0) {
+      if (Number(a.null_ep_cnt) > 0) {
         return { ok: false, code: "FACT_INDEX_SKEW", detail: "fact_snapshots present without overlay_epoch_uuid watermark" };
       }
-    } else {
-      if (wm.overlay_epoch_uuid !== expectedCursor.overlay_epoch_uuid) {
-        return { ok: false, code: "FACT_INDEX_SKEW", detail: `epoch mismatch: index=${wm.overlay_epoch_uuid} overlay=${expectedCursor.overlay_epoch_uuid}` };
+      if (Number(a.wrong_ep_cnt) > 0) {
+        return { ok: false, code: "FACT_INDEX_SKEW", detail: `epoch mismatch across ${a.wrong_ep_cnt} fact_snapshots row(s)` };
       }
-      if (wm.logical_seq < expectedCursor.logical_seq) {
-        return { ok: false, code: "FACT_INDEX_SKEW", detail: `index lag: synced_seq=${wm.logical_seq} < overlay_seq=${expectedCursor.logical_seq}` };
+      const minSeq = Number(a.min_seq ?? 0);
+      const maxSeq = Number(a.max_seq ?? 0);
+      const maxAllowed = opts.maxOverlaySeq ?? expectedCursor.logical_seq;
+      if (minSeq < expectedCursor.logical_seq) {
+        return { ok: false, code: "FACT_INDEX_SKEW", detail: `index lag: min_synced_seq=${minSeq} < overlay_seq=${expectedCursor.logical_seq}` };
+      }
+      if (maxSeq > maxAllowed) {
+        return { ok: false, code: "FACT_INDEX_SKEW", detail: `index ahead of overlay: max_synced_seq=${maxSeq} > overlay_seq=${maxAllowed}` };
       }
     }
     if (expectedClosures && Object.keys(expectedClosures).length > 0) {

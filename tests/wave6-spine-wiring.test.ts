@@ -213,7 +213,7 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
       author_model_family: "gemini",
     });
 
-    // Self-family critic rejected!
+    // Self-family critic rejected, AND caller cannot forge author_model_family or pass independent_family:false or override stored expected_dep_shas!
     await expect(
       overlay.resolveApprovalPause({
         decision_id: decId, reviewer_id: "carter", status: "APPROVED", shown_order: ["sq", "optA"],
@@ -221,6 +221,28 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
         critic_model_family: "Gemini", independent_family: true, render_sha256: "render-sha-exact", worst_downside_ack: true,
       }),
     ).rejects.toThrow(/INDEPENDENT_FAMILY_VIOLATION/);
+    await expect(
+      overlay.resolveApprovalPause({
+        decision_id: decId, reviewer_id: "carter", status: "APPROVED", shown_order: ["sq", "optA"],
+        chosen_option_id: "optA", status_quo_baseline_ref: "sq", decision_context_snapshot_sha: "ctx",
+        author_model_family: "forged-gpt", critic_model_family: "Gemini", independent_family: true, render_sha256: "render-sha-exact", worst_downside_ack: true,
+      }),
+    ).rejects.toThrow(/AUTHOR_MODEL_FAMILY_MISMATCH/);
+    await expect(
+      overlay.resolveApprovalPause({
+        decision_id: decId, reviewer_id: "carter", status: "APPROVED", shown_order: ["sq", "optA"],
+        chosen_option_id: "optA", status_quo_baseline_ref: "sq", decision_context_snapshot_sha: "ctx",
+        critic_model_family: "Gemini", independent_family: false, render_sha256: "render-sha-exact", worst_downside_ack: true,
+      }),
+    ).rejects.toThrow(/INDEPENDENT_FAMILY_REQUIRED/);
+    await expect(
+      overlay.resolveApprovalPause({
+        decision_id: decId, reviewer_id: "carter", status: "APPROVED", shown_order: ["sq", "optA"],
+        chosen_option_id: "optA", status_quo_baseline_ref: "sq", decision_context_snapshot_sha: "ctx",
+        critic_model_family: "claude", independent_family: true, render_sha256: "render-sha-exact",
+        expected_dep_shas: { [depId]: "forged-new-sha" }, worst_downside_ack: true,
+      }),
+    ).rejects.toThrow(/APPROVAL_DEP_DRIFT/);
 
     // Missing worst_downside_ack rejected!
     await expect(
