@@ -1049,14 +1049,14 @@ describe("S15-01 — Seeded Stateful Model-Based Differential Fuzz (>=200 steps)
     private isContractEligible(contractSha: string): boolean {
       const matching = [...this.nodes.values()].filter((n) => n.canonical_sha256 === contractSha);
       if (matching.length === 0) return false;
-      return matching.every((n) => !FAIL_CLOSED_STATES.has(this.evalVerdict(n.logical_node_id)!.effective_state));
+      return matching.every((n) => this.evalVerdict(n.logical_node_id)!.verdict === "FRESH");
     }
 
     private checkDepShas(depShas: Readonly<Record<string, string>>): boolean {
       for (const [depId, want] of Object.entries(depShas)) {
         const n = this.nodes.get(depId);
         if (!n || n.git_commit_sha !== want) return false;
-        if (FAIL_CLOSED_STATES.has(this.evalVerdict(depId)!.effective_state)) return false;
+        if (this.evalVerdict(depId)!.verdict !== "FRESH") return false;
       }
       return true;
     }
@@ -1232,8 +1232,20 @@ describe("S15-01 — Seeded Stateful Model-Based Differential Fuzz (>=200 steps)
       if (params.risk === "R0" || params.risk === "R1") return false;
       if (this.pauses.has(params.decision_id)) return false;
       if (!this.isContractEligible(params.approved_contract_sha256)) return false;
-      if (!this.checkDepShas(params.expected_dep_shas)) return false;
-      this.pauses.set(params.decision_id, { ...params, status: "PENDING" });
+      const boundDeps: Record<string, string> = {};
+      for (const n of this.nodes.values()) {
+        if (n.canonical_sha256 !== params.approved_contract_sha256) continue;
+        for (const depId of this.deps.get(n.logical_node_id) ?? []) {
+          const d = this.nodes.get(depId);
+          if (d) boundDeps[depId] = d.git_commit_sha;
+        }
+      }
+      for (const [k, v] of Object.entries(params.expected_dep_shas)) {
+        if (Object.hasOwn(boundDeps, k) && boundDeps[k] !== v) return false;
+        boundDeps[k] = v;
+      }
+      if (!this.checkDepShas(boundDeps)) return false;
+      this.pauses.set(params.decision_id, { ...params, expected_dep_shas: boundDeps, status: "PENDING" });
       return true;
     }
 

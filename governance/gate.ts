@@ -116,7 +116,7 @@ export function checkMigrationsIntegrity(
 }
 
 function stripSqlComments(sql: string): string {
-  return sql.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
+  return sql.replace(/'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|--[^\n]*/g, (m) => (m.startsWith("'") ? "''" : " "));
 }
 
 export function checkComplexityBudget(

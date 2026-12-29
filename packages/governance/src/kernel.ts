@@ -477,14 +477,14 @@ export class GovernanceLedger {
       }
       for (const item of receipt.read_set) {
         const rows = (await tx`
-          SELECT effective_state, canonical_sha256, dep_closure_sha
+          SELECT effective_state, verdict, canonical_sha256, dep_closure_sha
           FROM v_node_verdict
           WHERE logical_node_id = ${item.logical_node_id}
-        `) as Array<{ effective_state: TrustState; canonical_sha256: string; dep_closure_sha: string }>;
+        `) as Array<{ effective_state: TrustState; verdict: string; canonical_sha256: string; dep_closure_sha: string }>;
         if (rows.length === 0) return { ok: false, code: "READ_SET_MISSING", detail: `node missing: ${item.logical_node_id}` };
         const n = rows[0]!;
-        if (FAIL_CLOSED_STATES.has(n.effective_state)) {
-          return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${n.effective_state}` };
+        if (n.verdict !== "FRESH") {
+          return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${n.effective_state} (${n.verdict})` };
         }
         if (n.canonical_sha256 !== item.canonical_sha256 || n.dep_closure_sha !== item.dep_closure_sha) {
           return { ok: false, code: "READ_SET_MUTATED", detail: `${item.logical_node_id} changed since receipt` };

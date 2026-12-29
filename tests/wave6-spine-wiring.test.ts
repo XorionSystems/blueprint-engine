@@ -590,5 +590,18 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     await expect(
       overlay.resolveApprovalPause({ decision_id: ohDec, reviewer_id: "carter", status: "APPROVED", shown_order: ["sq", "opt1"], chosen_option_id: "opt1", status_quo_baseline_ref: "sq", decision_context_snapshot_sha: "ctx", critic_model_family: "claude", independent_family: true, render_sha256: "r-oh", worst_downside_ack: true }),
     ).rejects.toThrow(/APPROVAL_PAUSE_NOT_PENDING/);
+
+    // 8. Critic A Round 3 P1 #1/#3: auto-derived dep binding at pause creation + SUSPECTED (UNKNOWN verdict) rejected by actuation & approval gates
+    const sNode = `susp-gate-${crypto.randomUUID().slice(0, 8)}`;
+    const sSha = `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "6").slice(0, 64)}`;
+    await overlay.ingestNode({ logical_node_id: sNode, repo_id: "r", git_commit_sha: "s1", dep_closure_sha: "cl-s1", ir_schema_version: "1.0.0", canonical_sha256: sSha, is_confirmed: true, source_time: "2026-12-29T00:00:00Z", deps: [], closure_complete: true }, "ca3");
+    await overlay.recordRuntimeDrift(sNode, [{ kind: "SQL_SEQ_SCAN_RISK", severity: "MEDIUM" }], "ca3");
+    const sCur = await overlay.getCursor();
+    const sAct = await ledger.verifyActuationReceipt({ overlay_epoch_uuid: sCur.overlay_epoch_uuid, read_seq: sCur.logical_seq, read_set: [{ logical_node_id: sNode, canonical_sha256: sSha, dep_closure_sha: "cl-s1" }] });
+    expect(sAct.ok).toBe(false);
+    expect(sAct.code).toBe("READ_SET_INELIGIBLE");
+    await expect(
+      overlay.createApprovalPause({ decision_id: `dec-susp-${crypto.randomUUID().slice(0, 6)}`, approved_ir_schema_version: "1.0.0", approved_contract_sha256: sSha, risk: "R2", non_omittable_risks: [], render_sha256: "r", shown_order: ["sq"], author_model_family: "gemini" }),
+    ).rejects.toThrow(/CONTRACT_INELIGIBLE/);
   });
 });

@@ -569,11 +569,14 @@ export class PgOverlayStore {
   }
 
   private async assertContractEligibleTx(tx: SQL, contractSha: string): Promise<void> {
-    const nodes = (await tx`SELECT logical_node_id FROM bp_overlay_nodes WHERE canonical_sha256 = ${contractSha} FOR SHARE`) as Array<{ logical_node_id: string }>;
-    if (nodes.length === 0) throw new Error(`CONTRACT_NOT_FOUND: ${contractSha}`);
-    for (const n of nodes) {
-      const eff = await this.getEffectiveStateTx(tx, n.logical_node_id);
-      if (FAIL_CLOSED_STATES.has(eff)) throw new Error(`CONTRACT_INELIGIBLE: ${n.logical_node_id} is ${eff}`);
+    const locked = (await tx`SELECT logical_node_id FROM bp_overlay_nodes WHERE canonical_sha256 = ${contractSha} FOR SHARE`) as Array<{ logical_node_id: string }>;
+    if (locked.length === 0) throw new Error(`CONTRACT_NOT_FOUND: ${contractSha}`);
+    const verdicts = (await tx`
+      SELECT logical_node_id, effective_state, verdict FROM v_node_verdict
+      WHERE logical_node_id = ANY(${locked.map((n) => n.logical_node_id)}::text[])
+    `) as Array<{ logical_node_id: string; effective_state: TrustState; verdict: string }>;
+    for (const v of verdicts) {
+      if (v.verdict !== "FRESH") throw new Error(`CONTRACT_INELIGIBLE: ${v.logical_node_id} is ${v.effective_state} (${v.verdict})`);
     }
   }
 
@@ -582,8 +585,10 @@ export class PgOverlayStore {
       const rows = (await tx`SELECT git_commit_sha FROM bp_overlay_nodes WHERE logical_node_id = ${depId} FOR SHARE`) as Array<{ git_commit_sha: string }>;
       if (rows.length === 0) throw new Error(`APPROVAL_DEP_MISSING: ${depId}`);
       if (rows[0]!.git_commit_sha !== expectedSha) throw new Error(`APPROVAL_DEP_DRIFT: ${depId} expected=${expectedSha} actual=${rows[0]!.git_commit_sha}`);
-      const eff = await this.getEffectiveStateTx(tx, depId);
-      if (FAIL_CLOSED_STATES.has(eff)) throw new Error(`APPROVAL_DEP_INELIGIBLE: ${depId} is ${eff}`);
+      const vr = (await tx`SELECT effective_state, verdict FROM v_node_verdict WHERE logical_node_id = ${depId}`) as Array<{ effective_state: TrustState; verdict: string }>;
+      if (vr.length === 0 || vr[0]!.verdict !== "FRESH") {
+        throw new Error(`APPROVAL_DEP_INELIGIBLE: ${depId} is ${vr[0]?.effective_state ?? "MISSING"} (${vr[0]?.verdict ?? "UNKNOWN"})`);
+      }
     }
   }
 
@@ -605,7 +610,24 @@ export class PgOverlayStore {
     return this.sql.begin(async (tx) => {
       await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR SHARE`;
       await this.assertContractEligibleTx(tx, params.approved_contract_sha256);
-      if (params.expected_dep_shas) await this.assertExpectedDepShasTx(tx, params.expected_dep_shas);
+      // Automatically bind EVERY live DEPENDS_ON dependency SHA from bp_overlay_edges so callers cannot omit dep bindings.
+      const graphDeps = (await tx`
+        SELECT DISTINCT e.to_node_id, d.git_commit_sha
+        FROM bp_overlay_nodes n
+        JOIN bp_overlay_edges e ON e.from_node_id = n.logical_node_id AND e.kind = 'DEPENDS_ON'
+        JOIN bp_overlay_nodes d ON d.logical_node_id = e.to_node_id
+        WHERE n.canonical_sha256 = ${params.approved_contract_sha256}
+        ORDER BY e.to_node_id
+      `) as Array<{ to_node_id: string; git_commit_sha: string }>;
+      const boundDeps: Record<string, string> = {};
+      for (const g of graphDeps) boundDeps[g.to_node_id] = g.git_commit_sha;
+      for (const [k, v] of Object.entries(params.expected_dep_shas ?? {})) {
+        if (Object.hasOwn(boundDeps, k) && boundDeps[k] !== v) {
+          throw new Error(`APPROVAL_DEP_DRIFT: ${k} expected=${v} actual=${boundDeps[k]}`);
+        }
+        boundDeps[k] = v;
+      }
+      if (Object.keys(boundDeps).length > 0) await this.assertExpectedDepShasTx(tx, boundDeps);
       const rows = (await tx`
         INSERT INTO approval_pauses (
           decision_id, approved_ir_schema_version, approved_contract_sha256, risk, status, non_omittable_risks,
@@ -614,7 +636,7 @@ export class PgOverlayStore {
         VALUES (
           ${params.decision_id}, ${params.approved_ir_schema_version}, ${params.approved_contract_sha256},
           ${params.risk}::risk_tier, 'PENDING', ${[...params.non_omittable_risks]}, ${params.render_sha256.trim()},
-          ${[...params.shown_order]}, ${canonicalJson(params.expected_dep_shas ?? {})}::jsonb, ${params.author_model_family.trim()}
+          ${[...params.shown_order]}, ${canonicalJson(boundDeps)}::jsonb, ${params.author_model_family.trim()}
         ) RETURNING pause_id::text
       `) as Array<{ pause_id: string }>;
       return rows[0]!.pause_id;
@@ -655,6 +677,7 @@ export class PgOverlayStore {
       ) {
         throw new Error(`AUTHOR_MODEL_FAMILY_MISMATCH: stored=${p.author_model_family} supplied=${params.author_model_family}`);
       }
+      if (!params.critic_model_family?.trim()) throw new Error("CRITIC_MODEL_FAMILY_REQUIRED");
       const boundAuthor = p.author_model_family ?? params.author_model_family ?? null;
       if (params.status === "APPROVED") {
         if (!boundAuthor?.trim()) throw new Error("AUTHOR_MODEL_FAMILY_REQUIRED");
@@ -669,15 +692,13 @@ export class PgOverlayStore {
           throw new Error(`APPROVAL_DEP_DRIFT: ${k} bound=${v} supplied=${params.expected_dep_shas[k]}`);
         }
       }
-      // Stored expected_dep_shas from pause creation ALWAYS win over caller overrides!
-      const mergedDeps = { ...(params.expected_dep_shas ?? {}), ...storedDeps };
       if (params.status === "APPROVED") {
         if ((p.risk === "R2" || p.risk === "R3") && params.worst_downside_ack !== true) throw new Error(`WORST_DOWNSIDE_ACK_REQUIRED: ${p.risk}`);
         if (!p.render_sha256 || params.render_sha256 !== p.render_sha256) throw new Error("RENDER_SHA_MISMATCH");
         if (!p.shown_order || p.shown_order.length === 0 || JSON.stringify(p.shown_order) !== JSON.stringify([...params.shown_order])) {
           throw new Error("SHOWN_ORDER_MISMATCH");
         }
-        if (Object.keys(mergedDeps).length > 0) await this.assertExpectedDepShasTx(tx, mergedDeps);
+        if (Object.keys(storedDeps).length > 0) await this.assertExpectedDepShasTx(tx, storedDeps);
         await this.assertContractEligibleTx(tx, p.approved_contract_sha256);
       }
       await tx`UPDATE approval_pauses SET status = ${params.status}, resolved_at = clock_timestamp() WHERE decision_id = ${params.decision_id} AND status = 'PENDING'`;
@@ -690,8 +711,8 @@ export class PgOverlayStore {
         VALUES (
           ${params.decision_id}, ${params.reviewer_id}, ${p.approved_ir_schema_version}, ${p.approved_contract_sha256},
           ${[...params.shown_order]}, ${params.chosen_option_id}, ${params.status_quo_baseline_ref},
-          ${params.decision_context_snapshot_sha}, ${params.critic_model_family}, ${params.independent_family}, ${p.risk}::risk_tier,
-          ${boundAuthor}, ${params.render_sha256 ?? p.render_sha256 ?? null}, ${canonicalJson(mergedDeps)}::jsonb,
+          ${params.decision_context_snapshot_sha}, ${params.critic_model_family.trim()}, ${params.independent_family}, ${p.risk}::risk_tier,
+          ${boundAuthor}, ${p.render_sha256 ?? params.render_sha256 ?? null}, ${canonicalJson(storedDeps)}::jsonb,
           ${params.worst_downside_ack === true}
         ) RETURNING receipt_id::text
       `) as Array<{ receipt_id: string }>;

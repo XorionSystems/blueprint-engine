@@ -266,11 +266,18 @@ describe("PROVISIONAL_HOLD expiry (PG-backed provisional_holds)", () => {
         VALUES (${expiredS1}, 'sub-s1', ${"c".repeat(40)}, 'arm64', 'pkg', 'S1_AUTHORITATIVE'::source_tier, '{}'::jsonb, clock_timestamp() - interval '2 hours', 60, clock_timestamp(), 'FRESH'::trust_state)
       `;
       await expect(holds.resolveS1(h.hold_id, expiredS1)).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
-      // Seed real S1_AUTHORITATIVE FRESH claim bound to the exact same (subject_id, pinned_ref_sha, abi, scope), then resolveS1 succeeds!
+      // Pre-existing S1 claim verified BEFORE hold creation MUST NOT auto-release a newly-created hold (Critic A Round 3 P1)
+      const preHoldS1 = `osv:PREHOLD-${crypto.randomUUID().slice(0, 6)}`;
+      await sql`
+        INSERT INTO s1_claims (claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope, tier, typed_payload_json, verified_at, source_ttl_secs, watcher_heartbeat, state)
+        VALUES (${preHoldS1}, 'sub-s1', ${"c".repeat(40)}, 'arm64', 'pkg', 'S1_AUTHORITATIVE'::source_tier, '{}'::jsonb, clock_timestamp() - interval '30 seconds', 3600, clock_timestamp(), 'FRESH'::trust_state)
+      `;
+      await expect(holds.resolveS1(h.hold_id, preHoldS1)).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
+      // Seed real S1_AUTHORITATIVE FRESH claim verified AFTER hold creation bound to exact (subject_id, pinned_ref_sha, abi, scope), then resolveS1 succeeds!
       const s1RefId = `osv:OSV-1-${crypto.randomUUID().slice(0, 6)}`;
       await sql`
         INSERT INTO s1_claims (claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope, tier, typed_payload_json, verified_at, source_ttl_secs, watcher_heartbeat, state)
-        VALUES (${s1RefId}, 'sub-s1', ${"c".repeat(40)}, 'arm64', 'pkg', 'S1_AUTHORITATIVE'::source_tier, '{}'::jsonb, clock_timestamp(), 3600, clock_timestamp(), 'FRESH'::trust_state)
+        VALUES (${s1RefId}, 'sub-s1', ${"c".repeat(40)}, 'arm64', 'pkg', 'S1_AUTHORITATIVE'::source_tier, '{}'::jsonb, clock_timestamp() + interval '1 second', 3600, clock_timestamp(), 'FRESH'::trust_state)
       `;
       const res = await holds.resolveS1(h.hold_id, s1RefId);
       expect(res.state).toBe("RESOLVED_S1");

@@ -49,6 +49,7 @@ BEGIN
       OR (
         author_model_family IS NOT NULL
         AND length(trim(author_model_family)) > 0
+        AND length(trim(critic_model_family)) > 0
         AND lower(trim(critic_model_family)) <> lower(trim(author_model_family))
       )
     ) NOT VALID;

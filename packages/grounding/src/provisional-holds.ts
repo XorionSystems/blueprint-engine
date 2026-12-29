@@ -43,7 +43,7 @@ function mapHoldRow(r: RawHoldRow): PersistedHoldRecord {
       : r.is_expired ? "ESCALATED_EXPIRED" : "ACTIVE";
   return {
     hold_id: r.hold_id, claim_id: r.claim_id, mode: r.mode, state,
-    consumers_paused: state === "ACTIVE" || state === "ESCALATED_EXPIRED",
+    consumers_paused: r.mode === "PAUSE_CONSUMERS" && (state === "ACTIVE" || state === "ESCALATED_EXPIRED"),
     expires_at: toIso(r.expires_at), resolved_by: r.resolved_by,
     resolved_at: r.resolved_at === null ? null : toIso(r.resolved_at), audit: parseAudit(r.audit_json),
   };
@@ -104,8 +104,8 @@ export class PgProvisionalHoldStore {
     opts: { nextStatus: string; action: HoldAuditEntry["action"]; actor: string; detail: string; requireHuman: boolean; verifyS1ClaimId?: string; renewTtlMs?: number; setResolved?: boolean },
   ): Promise<PersistedHoldRecord> {
     return this.sql.begin(async (tx) => {
-      const cur = (await tx`SELECT claim_id, status, audit_json, allowed_humans FROM provisional_holds WHERE hold_id = ${holdId}::uuid FOR UPDATE`) as Array<{
-        claim_id: string; status: string; audit_json: unknown; allowed_humans: string[] | null;
+      const cur = (await tx`SELECT claim_id, status, audit_json, allowed_humans, created_at FROM provisional_holds WHERE hold_id = ${holdId}::uuid FOR UPDATE`) as Array<{
+        claim_id: string; status: string; audit_json: unknown; allowed_humans: string[] | null; created_at: Date | string;
       }>;
       if (cur.length === 0) throw new Error(`HOLD_NOT_FOUND: ${holdId}`);
       if (opts.verifyS1ClaimId) {
@@ -116,6 +116,7 @@ export class PgProvisionalHoldStore {
           WHERE s1.claim_id = ${opts.verifyS1ClaimId}
             AND s1.tier = 'S1_AUTHORITATIVE'::source_tier
             AND s1.state = 'FRESH'::trust_state
+            AND s1.verified_at > ${cur[0]!.created_at}::timestamptz
             AND clock_timestamp() < s1.verified_at + make_interval(secs => s1.source_ttl_secs)
             AND clock_timestamp() < s1.watcher_heartbeat + make_interval(secs => s1.source_ttl_secs)
             AND (
