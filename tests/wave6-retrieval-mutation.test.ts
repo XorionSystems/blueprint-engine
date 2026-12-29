@@ -249,11 +249,19 @@ describe("S25-10 — Disjoint Evidence-Root Provenance across Truths 1-4", () =>
       "https://github.com/org/rep%2525256f",
       "git+https://github.com/org/repo.git",
       "git+ssh://git@github.com/org/repo",
+      "git:github.com/org/repo",
+      "ssh:git@github.com:org/repo",
       "ftp://github.com/org/repo",
       "github.com\\org\\repo",
+      "https://github.com/org/repo/\uFF052e\uFF052e/repo",
+      "https://github.com/org/repo/%\u200B2e%\u200B2e/repo",
       "ｇｉｔｈｕｂ．ｃｏｍ／ｏｒｇ／ｒｅｐｏ",
     ];
     for (const alias of urlAliases) expect(canonicalizeEvidenceRoot(alias)).toBe("github-com-org-repo");
+    // Critic B Round 6 P1 #1: 65-layer over-encoded root fails closed (empty canonical root -> EMPTY_CANONICAL_ROOT violation)
+    const overEncoded = `https://github.com/org/repo/%${"25".repeat(65)}2e`;
+    expect(canonicalizeEvidenceRoot(overEncoded)).toBe("");
+    expect(verifyDisjointEvidenceRoots([{ truth: "TRUTH_1_STATIC", root_id: overEncoded, generator_family: "clang", artifact_sha256: sha("ee") }]).ok).toBe(false);
 
     const good = verifyDisjointEvidenceRoots([
       { truth: "TRUTH_1_STATIC", root_id: "clang-scip-ast", generator_family: "llvm-clang-19", artifact_sha256: sha("11") },

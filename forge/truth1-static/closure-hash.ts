@@ -328,7 +328,7 @@ function isNumericDigitSeparator(src: string, idx: number): boolean {
  * Handles C++14/23 digit separators (`1'000`), C++ raw strings (`R"d(...)d"`),
  * JS/TS template literals (`` `...` `` when `allowBacktick` is true), and line/block comments without desyncing.
  */
-export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true): string {
+export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false): string {
   let out = "";
   let i = 0;
   const n = src.length;
@@ -345,7 +345,7 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
     if (c === "/" && d === "*") {
       out += "  ";
       i += 2;
-      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) (out += src[i] === "\n" ? "\n" : " "), i++;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) (out += src[i] === "\n" && !collapseCommentNl ? "\n" : " "), i++;
       if (i < n) (out += "  "), (i += 2);
       continue;
     }
@@ -426,7 +426,7 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
   return out;
 }
 
-const MACRO_INCLUDE_RE = /^\s*(?:#|%:)\s*(?:include|include_next|import|embed)\s+(?![<"])\S/;
+const MACRO_INCLUDE_RE = /^\s*(?:#|%:|\?\?=)\s*(?:include|include_next|import|embed)\s+(?![<"])\S/;
 const DL_RES: Array<[IncompleteReason, RegExp]> = [
   ["DLOPEN", /\b(?:dlopen|dlmopen)\s*\(/g],
   ["DLSYM", /\b(?:dlsym|dlvsym)\s*\(/g],
@@ -455,10 +455,10 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
   }
   const origLineAt = (off: number) => {
     let ln = lineOfOffset(spliced, off);
-    for (const sp of splicePos) if (sp < off) ln++; else break;
+    for (const sp of splicePos) if (sp <= off) ln++; else break;
     return ln;
   };
-  const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick);
+  const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true);
   const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick);
 
   const wsLines = withStrings.split("\n");

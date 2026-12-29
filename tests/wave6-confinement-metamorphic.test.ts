@@ -309,6 +309,13 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     const wpIso2 = computeClosureHash(makeClosure(["-Wp,-isystem,/inc2", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
     expect(wpIso.closure_hash).not.toBe(wpIso2.closure_hash);
     expect(scanIncompleteClosure("d.cpp", "%:include DYNAMIC_HDR\n").some((f) => f.reason === "MACRO_INCLUDE")).toBe(true);
+    expect(scanIncompleteClosure("t.cpp", "??=include DYNAMIC_HDR\n").some((f) => f.reason === "MACRO_INCLUDE")).toBe(true);
+    // Critic B Round 6 P1 #2 + P2: multi-line block comment in #include, post-comment line number, and splice-at-token line number
+    expect(scanIncompleteClosure("mc1.cpp", "#include /*\n*/ FOO\n").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(1);
+    expect(scanIncompleteClosure("mc2.cpp", "# /*\n*/ include /*\n*/ FOO\n").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(1);
+    expect(scanIncompleteClosure("mc3.cpp", "/*\n*/\n#include FOO\n").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(3);
+    expect(scanIncompleteClosure("mc4.cpp", '#include /*\n*/ "ok.h"\n').some((f) => f.reason === "MACRO_INCLUDE")).toBe(false);
+    expect(scanIncompleteClosure("sp2.cpp", 'x = \\\ndlopen("a");').find((f) => f.reason === "DLOPEN")?.line).toBe(2);
     expect(scanIncompleteClosure("sw.cpp", "void f(int x){switch(x){case'a': dlopen(\"x\",0);}}").some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("bt.cpp", "#if 0\n`\n#endif\nvoid g(){dlopen(\"x\",0);}").some((f) => f.reason === "DLOPEN")).toBe(true);
     const spLines = scanIncompleteClosure("ln.cpp", "int a = 1 + \\\n2;\n#include DYN\ndlopen(\"x\",0);\n");

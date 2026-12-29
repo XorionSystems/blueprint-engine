@@ -61,7 +61,7 @@ const isUnsafeWpOrWl = (a: string): boolean => {
   if (a.startsWith("-Wl,")) {
     return a.slice(4).split(",").some((t) =>
       t === "--plugin" || t.startsWith("--plugin=") || t === "-plugin" || t.startsWith("-plugin=") ||
-      t.startsWith("--plugin-opt") || t.startsWith("--load-pass-plugin") || t.startsWith("-load-pass-plugin") || t.startsWith("@"));
+      t.startsWith("--plugin-opt") || t.startsWith("-plugin-opt") || t.startsWith("--load-pass-plugin") || t.startsWith("-load-pass-plugin") || t.startsWith("@"));
   }
   return false;
 };

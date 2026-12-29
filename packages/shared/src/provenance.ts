@@ -26,15 +26,17 @@ function collapseDotSegments(p: string): string {
 
 export function canonicalizeEvidenceRoot(raw: string): string {
   let s = raw.trim();
+  let converged = false;
   for (let i = 0; i < 64; i++) {
-    const dec = s.replace(/(?:%[0-9a-fA-F]{2})+/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
-    if (dec === s) break;
-    s = dec;
+    const step = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").replace(/(?:%[0-9a-fA-F]{2})+/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+    if (step === s) { converged = true; break; }
+    s = step;
   }
-  s = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").replace(/\\/g, "/").trim().toLowerCase().replace(/[?#].*$/, "");
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]+@)?/, "").replace(/^[a-z0-9._-]+@([^/:]+):/, "$1/");
+  if (!converged) return "";
+  s = s.replace(/\\/g, "/").trim().toLowerCase().replace(/[?#].*$/, "");
+  s = s.replace(/^(?:[a-z][a-z0-9+.-]*:\/\/|(?:git|ssh):(?=\S+[/:]))/, "").replace(/^(?:[^/@]+@)(?=[^/:]+(?::\d+)?\/)/, "").replace(/^[a-z0-9._-]+@([^/:]+):/, "$1/");
   s = s.replace(/^www\.([^/]+\.[^/]+)(\/|$)/, "$1$2").replace(/^([^/:]+\.[^/:]+):\d+(\/|$)/, "$1$2").replace(/\/+$/, "");
-  if (s.includes("/")) s = collapseDotSegments(s).replace(/(\/[^/@]+)@[^/]+$/, "$1");
+  if (s.includes("/")) s = collapseDotSegments(s).replace(/(\/[^/@]+)@[^/]+(?=\/|$)/g, "$1");
   for (let i = 0; i < 4; i++) {
     const next = s.replace(/\/+$/, "").replace(SPLIT_SUFFIX_RE, "");
     if (next === s) break;
