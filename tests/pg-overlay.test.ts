@@ -226,4 +226,56 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
     const blast = await factIdx.semanticBlastRadius("wal_spsc_core::RingBuffer");
     expect(blast).toEqual(["wal_spsc_core::Writer"]);
   });
+
+  test("Claude critic regressions: blocks pause on retracted/tainted contract, blocks retracted resurrection, rejects mismatched lease closure, guards prototype keys", async () => {
+    const base = await overlay.ingestNode(mkNode("crit-base", "9999"), "ingester");
+    await overlay.ingestNode(
+      mkNode("crit-dep", "9998", [{ to_node_id: "crit-base", precision: "COMPILER_EXACT" }]),
+      "ingester",
+    );
+
+    // Mismatched lease closure must fail closed.
+    await expect(
+      overlay.attachLease("crit-base", {
+        level: "ORACLE_VERIFIED",
+        isolation: "MICROVM_ISOLATED",
+        toolchain_sha: "tc-1",
+        env_hw_profile_sha: "hw-1",
+        dep_closure_sha: "wrong-closure",
+        expires_at_iso: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).rejects.toThrow("LEASE_CLOSURE_MISMATCH");
+
+    // Re-ingesting crit-base with changed content must taint crit-dep.
+    await overlay.ingestNode(mkNode("crit-base", "9997"), "ingester");
+    expect(await overlay.getEffectiveState("crit-dep")).toBe("TAINTED_PENDING_REVERIFY");
+
+    // Retracting crit-base blocks creating a new approval pause AND blocks resurrecting via ingestNode.
+    await overlay.retractError("crit-base", "owner");
+    await expect(
+      overlay.createApprovalPause({
+        decision_id: "dec-after-retract",
+        approved_ir_schema_version: "1.0.0",
+        approved_contract_sha256: `sha256:${"9997".padEnd(64, "0")}`,
+        risk: "R2",
+        non_omittable_risks: [],
+      }),
+    ).rejects.toThrow("CONTRACT_INELIGIBLE");
+
+    await expect(overlay.ingestNode(mkNode("crit-base", "9996"), "ingester")).rejects.toThrow(
+      "CANNOT_RESURRECT_RETRACTED_NODE",
+    );
+
+    // Object.prototype key ("toString") cannot bypass MISSING_EXPECTED_DEP_SHA.
+    const cur = await overlay.getCursor();
+    const protoBypass = await overlay.commitWithCrossPlaneCas({
+      expected_cursor: cur,
+      expected_dep_shas: {},
+      node: mkNode("crit-proto", "8888", [{ to_node_id: "toString", precision: "COMPILER_EXACT" }]),
+      actor_id: "agent-1",
+    });
+    expect(protoBypass.ok).toBe(false);
+    if (!protoBypass.ok) expect(protoBypass.code).toBe("MISSING_EXPECTED_DEP_SHA");
+    expect(base.logical_node_id).toBe("crit-base");
+  });
 });

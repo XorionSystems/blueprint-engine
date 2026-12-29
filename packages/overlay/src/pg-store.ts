@@ -195,9 +195,14 @@ export class PgOverlayStore {
       `) as EpochRow[];
       const seq = Number(epRows[0]!.logical_seq);
       const exists = (await tx`
-        SELECT logical_node_id FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR SHARE
-      `) as Array<{ logical_node_id: string }>;
+        SELECT logical_node_id, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR SHARE
+      `) as Array<{ logical_node_id: string; dep_closure_sha: string }>;
       if (exists.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
+      if (exists[0]!.dep_closure_sha !== lease.dep_closure_sha) {
+        throw new Error(
+          `LEASE_CLOSURE_MISMATCH: node=${exists[0]!.dep_closure_sha} lease=${lease.dep_closure_sha}`,
+        );
+      }
 
       const rows = (await tx`
         INSERT INTO verification_leases (
@@ -295,6 +300,23 @@ export class PgOverlayStore {
 
     const taintFlags = initialState === "TAINTED_PENDING_REVERIFY" ? ["ANCESTOR_INELIGIBLE"] : [];
 
+    // Check existing node: prevent silent resurrection of a RETRACTED_NO_REPLACEMENT node,
+    // and track whether content/closure changed so reverse dependents are re-tainted.
+    const prevRows = (await tx`
+      SELECT state, canonical_sha256, dep_closure_sha
+      FROM bp_overlay_nodes
+      WHERE logical_node_id = ${input.logical_node_id}
+      FOR UPDATE
+    `) as Array<{ state: TrustState; canonical_sha256: string; dep_closure_sha: string }>;
+
+    if (prevRows.length > 0 && prevRows[0]!.state === "RETRACTED_NO_REPLACEMENT") {
+      throw new Error(`CANNOT_RESURRECT_RETRACTED_NODE: ${input.logical_node_id}`);
+    }
+    const contentChanged =
+      prevRows.length > 0 &&
+      (prevRows[0]!.canonical_sha256 !== input.canonical_sha256 ||
+        prevRows[0]!.dep_closure_sha !== input.dep_closure_sha);
+
     // Upsert node head synchronously inside the same transaction.
     const nodeRows = (await tx`
       INSERT INTO bp_overlay_nodes (
@@ -346,6 +368,32 @@ export class PgOverlayStore {
       }
     }
 
+    // If an existing node's content or closure changed, mark reverse dependents TAINTED_PENDING_REVERIFY
+    // using UNION (visited-set deduplication — avoids exponential diamond-graph blowup).
+    if (contentChanged) {
+      await tx`
+        WITH RECURSIVE rev_deps(node_id) AS (
+          SELECT e.from_node_id
+          FROM bp_overlay_edges e
+          WHERE e.to_node_id = ${input.logical_node_id} AND e.kind = 'DEPENDS_ON'
+          UNION
+          SELECT e.from_node_id
+          FROM bp_overlay_edges e
+          JOIN rev_deps r ON e.to_node_id = r.node_id
+          WHERE e.kind = 'DEPENDS_ON'
+        )
+        UPDATE bp_overlay_nodes n
+        SET state = 'TAINTED_PENDING_REVERIFY'::trust_state,
+            overlay_seq = ${seq},
+            taint_flags = CASE
+              WHEN 'ANCESTOR_MODIFIED' = ANY(n.taint_flags) THEN n.taint_flags
+              ELSE array_append(n.taint_flags, 'ANCESTOR_MODIFIED')
+            END
+        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps)
+          AND n.state <> 'RETRACTED_NO_REPLACEMENT'
+      `;
+    }
+
     await tx`
       INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
       VALUES (
@@ -386,7 +434,7 @@ export class PgOverlayStore {
       }
 
       for (const dep of req.node.deps) {
-        if (!(dep.to_node_id in req.expected_dep_shas)) {
+        if (!Object.hasOwn(req.expected_dep_shas, dep.to_node_id)) {
           return {
             ok: false as const,
             code: "MISSING_EXPECTED_DEP_SHA",
@@ -462,17 +510,17 @@ export class PgOverlayStore {
         WHERE logical_node_id = ${logicalNodeId}
       `;
 
-      // Recursive CTE collects all reverse-transitive dependents with cycle protection.
+      // Recursive CTE using UNION (set-deduplicated per iteration — O(V+E), immune to diamond blowup).
       const taintedRows = (await tx`
-        WITH RECURSIVE rev_deps(node_id, path) AS (
-          SELECT e.from_node_id, ARRAY[${logicalNodeId}, e.from_node_id]
+        WITH RECURSIVE rev_deps(node_id) AS (
+          SELECT e.from_node_id
           FROM bp_overlay_edges e
           WHERE e.to_node_id = ${logicalNodeId} AND e.kind = 'DEPENDS_ON'
-          UNION ALL
-          SELECT e.from_node_id, r.path || e.from_node_id
+          UNION
+          SELECT e.from_node_id
           FROM bp_overlay_edges e
           JOIN rev_deps r ON e.to_node_id = r.node_id
-          WHERE e.kind = 'DEPENDS_ON' AND NOT (e.from_node_id = ANY(r.path))
+          WHERE e.kind = 'DEPENDS_ON'
         )
         UPDATE bp_overlay_nodes n
         SET state = 'TAINTED_PENDING_REVERIFY'::trust_state,
@@ -481,7 +529,7 @@ export class PgOverlayStore {
               WHEN 'ANCESTOR_RETRACTED' = ANY(n.taint_flags) THEN n.taint_flags
               ELSE array_append(n.taint_flags, 'ANCESTOR_RETRACTED')
             END
-        WHERE n.logical_node_id IN (SELECT DISTINCT node_id FROM rev_deps)
+        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps)
           AND n.state <> 'RETRACTED_NO_REPLACEMENT'
         RETURNING n.logical_node_id
       `) as Array<{ logical_node_id: string }>;
@@ -511,7 +559,10 @@ export class PgOverlayStore {
     });
   }
 
-  /** Persist a restart-surviving approval pause. */
+  /**
+   * Persist a restart-surviving approval pause.
+   * Serializes under the epoch lock and verifies the target contract exists and is NOT fail-closed.
+   */
   async createApprovalPause(params: {
     decision_id: string;
     approved_ir_schema_version: string;
@@ -519,17 +570,39 @@ export class PgOverlayStore {
     risk: RiskTier;
     non_omittable_risks: ReadonlyArray<NonOmittableRisk>;
   }): Promise<string> {
-    const rows = (await this.sql`
-      INSERT INTO approval_pauses (
-        decision_id, approved_ir_schema_version, approved_contract_sha256, risk, status, non_omittable_risks
-      )
-      VALUES (
-        ${params.decision_id}, ${params.approved_ir_schema_version}, ${params.approved_contract_sha256},
-        ${params.risk}::risk_tier, 'PENDING', ${[...params.non_omittable_risks]}
-      )
-      RETURNING pause_id::text
-    `) as Array<{ pause_id: string }>;
-    return rows[0]!.pause_id;
+    return await this.sql.begin(async (tx) => {
+      await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR SHARE`;
+      await this.assertContractEligibleTx(tx, params.approved_contract_sha256);
+
+      const rows = (await tx`
+        INSERT INTO approval_pauses (
+          decision_id, approved_ir_schema_version, approved_contract_sha256, risk, status, non_omittable_risks
+        )
+        VALUES (
+          ${params.decision_id}, ${params.approved_ir_schema_version}, ${params.approved_contract_sha256},
+          ${params.risk}::risk_tier, 'PENDING', ${[...params.non_omittable_risks]}
+        )
+        RETURNING pause_id::text
+      `) as Array<{ pause_id: string }>;
+      return rows[0]!.pause_id;
+    });
+  }
+
+  private async assertContractEligibleTx(tx: SQL, contractSha: string): Promise<void> {
+    const nodes = (await tx`
+      SELECT logical_node_id FROM bp_overlay_nodes
+      WHERE canonical_sha256 = ${contractSha}
+      FOR SHARE
+    `) as Array<{ logical_node_id: string }>;
+    if (nodes.length === 0) {
+      throw new Error(`CONTRACT_NOT_FOUND: ${contractSha}`);
+    }
+    for (const n of nodes) {
+      const eff = await this.getEffectiveStateTx(tx, n.logical_node_id);
+      if (FAIL_CLOSED_STATES.has(eff)) {
+        throw new Error(`CONTRACT_INELIGIBLE: ${n.logical_node_id} is ${eff}`);
+      }
+    }
   }
 
   async resolveApprovalPause(params: {
@@ -544,17 +617,30 @@ export class PgOverlayStore {
     independent_family: boolean;
   }): Promise<{ pause_status: string; receipt_id: string }> {
     return await this.sql.begin(async (tx) => {
-      const pauseRows = (await tx`
+      await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR UPDATE`;
+      const pendingRows = (await tx`
+        SELECT approved_ir_schema_version, approved_contract_sha256, risk
+        FROM approval_pauses
+        WHERE decision_id = ${params.decision_id} AND status = 'PENDING'
+        FOR UPDATE
+      `) as Array<{ approved_ir_schema_version: string; approved_contract_sha256: string; risk: RiskTier }>;
+
+      if (pendingRows.length === 0) {
+        throw new Error(`APPROVAL_PAUSE_NOT_PENDING: ${params.decision_id}`);
+      }
+      const p = pendingRows[0]!;
+
+      // Before approving, re-verify the contract is STILL present and NOT fail-closed!
+      if (params.status === "APPROVED") {
+        await this.assertContractEligibleTx(tx, p.approved_contract_sha256);
+      }
+
+      await tx`
         UPDATE approval_pauses
         SET status = ${params.status}, resolved_at = now()
         WHERE decision_id = ${params.decision_id} AND status = 'PENDING'
-        RETURNING approved_ir_schema_version, approved_contract_sha256, risk
-      `) as Array<{ approved_ir_schema_version: string; approved_contract_sha256: string; risk: RiskTier }>;
+      `;
 
-      if (pauseRows.length === 0) {
-        throw new Error(`APPROVAL_PAUSE_NOT_PENDING: ${params.decision_id}`);
-      }
-      const p = pauseRows[0]!;
       const recRows = (await tx`
         INSERT INTO decision_receipts (
           decision_id, reviewer_id, approved_ir_schema_version, approved_contract_sha256,

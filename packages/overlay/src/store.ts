@@ -194,7 +194,7 @@ export class OverlayStore {
 
     // Every dependency referenced by the incoming node MUST appear in expected_dep_shas.
     for (const dep of req.node.deps) {
-      if (!(dep.to_node_id in req.expected_dep_shas)) {
+      if (!Object.hasOwn(req.expected_dep_shas, dep.to_node_id)) {
         return {
           ok: false,
           code: "MISSING_EXPECTED_DEP_SHA",

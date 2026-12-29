@@ -79,12 +79,13 @@ export class PgFactIndex {
           totalNodes += 1;
         }
         for (const e of snap.edges) {
-          await tx`
+          const inserted = (await tx`
             INSERT INTO fact_edges (from_node_id, to_node_id, edge_kind, precision_tier)
             VALUES (${e.from_node_id}, ${e.to_node_id}, ${e.edge_kind}, ${e.precision_tier})
             ON CONFLICT DO NOTHING
-          `;
-          totalEdges += 1;
+            RETURNING from_node_id
+          `) as Array<{ from_node_id: string }>;
+          totalEdges += inserted.length;
         }
       }
       return { snapshots: snapshots.length, nodes: totalNodes, edges: totalEdges };
