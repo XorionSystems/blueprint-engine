@@ -55,6 +55,8 @@ export type IncompleteReason =
   | "LOADLIBRARY"
   | "MISSING_RESPONSE_FILE"
   | "RESPONSE_FILE_RECURSION"
+  | "PCH_FLAG_UNSUPPORTED"
+  | "MISSING_FORCED_INCLUDE"
   | "EMPTY_CLOSURE"
   | "MISSING_FIELD";
 
@@ -151,11 +153,11 @@ export function expandResponseFiles(
         problems.push({ reason: "RESPONSE_FILE_RECURSION", file: path, line: 0, evidence: a });
         continue;
       }
-      const body = responseFiles[path];
-      if (body === undefined) {
+      if (!Object.hasOwn(responseFiles, path)) {
         problems.push({ reason: "MISSING_RESPONSE_FILE", file: path, line: 0, evidence: a });
         continue;
       }
+      const body = responseFiles[path]!;
       hashes.push({ path, sha256: sha256Hex(body) });
       walk(tokenizeResponseFile(body), depth + 1, [...stack, path]);
     }
@@ -164,13 +166,29 @@ export function expandResponseFiles(
   return { argv: out, responseFileHashes: hashes, problems };
 }
 
-const VALUE_FLAGS = new Set(["-D", "-U", "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "-target"]);
+const VALUE_FLAGS = new Set([
+  "-D",
+  "-U",
+  "-I",
+  "-isystem",
+  "-iquote",
+  "-idirafter",
+  "-include",
+  "-imacros",
+  "-isysroot",
+  "--sysroot",
+  "-target",
+  "-x",
+  "-Xclang",
+]);
 
-/** Flags that affect semantics. Everything else (-o, -c, -W*, inputs, ...) is dropped. */
+/** Flags that affect semantics/ABI. Everything else (-o, -c, -W*, inputs, ...) is dropped. */
 function isRelevantJoined(a: string): boolean {
   if (a.startsWith("-D") || a.startsWith("-U") || a.startsWith("-I")) return true;
   if (a.startsWith("-isystem") || a.startsWith("-iquote") || a.startsWith("-idirafter")) return true;
-  if (a.startsWith("-std=") || a.startsWith("-isysroot") || a.startsWith("--target=") || a.startsWith("-march=")) return true;
+  if (a.startsWith("-std=") || a.startsWith("-stdlib=") || a.startsWith("-isysroot") || a.startsWith("--sysroot")) return true;
+  if (a.startsWith("--target=") || a.startsWith("-m") || a.startsWith("-x")) return true;
+  if (a === "-nostdinc" || a === "-nostdinc++" || a === "-pthread" || a === "-undef") return true;
   if (a.startsWith("-f") && !/^-f(color-diagnostics|no-color-diagnostics|diagnostics-|message-length|caret-diagnostics|no-caret-diagnostics)/.test(a)) return true;
   return false;
 }
@@ -178,31 +196,54 @@ function isRelevantJoined(a: string): boolean {
 export interface NormalizedArgv {
   normalized_argv: string[];
   forced_includes: string[];
+  problems: IncompleteFinding[];
 }
 
 /**
- * Normalize to the semantic flag set: -D/-U (order kept), -I/-isystem/-iquote (search order kept),
- * -std=, -f*, -include (forced includes, order kept). Split forms (`-D X`) are joined (`-DX`).
+ * Normalize to the semantic/ABI flag set: -D/-U, -I/-isystem/-iquote/-idirafter,
+ * -std=/-stdlib=, -m*, --sysroot/-isysroot, -x, -Xclang, -f*, -include/-imacros.
+ * Fails closed on -include-pch (PCH is unsupported for exact SCIP closure).
  */
 export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
   const norm: string[] = [];
   const forced: string[] = [];
+  const problems: IncompleteFinding[] = [];
   for (let i = 0; i < expanded.length; i++) {
     const a = expanded[i]!;
-    if (a === "-include-pch" || a === "-Xclang" || a === "-o" || a === "-MF" || a === "-MT" || a === "-x") {
-      i++; // flag + value; handled elsewhere / irrelevant
+    if (a === "-o" || a === "-MF" || a === "-MT" || a === "-MQ") {
+      i++;
       continue;
     }
-    if (a === "-include") {
+    if (a === "-include-pch" || a.startsWith("-include-pch=")) {
+      const v = a === "-include-pch" ? (expanded[++i] ?? "") : a.slice("-include-pch=".length);
+      problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `-include-pch ${v}`.trim() });
+      continue;
+    }
+    if (a === "-include" || a === "-imacros") {
       const v = expanded[++i];
       if (v !== undefined) {
-        forced.push(v);
-        norm.push(`-include${v}`);
+        if (/\.(pch|gch)$/.test(v)) {
+          problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `${a} ${v}` });
+        } else {
+          forced.push(v);
+          norm.push(`${a}${v}`);
+        }
       }
       continue;
     }
     if (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-")) {
-      forced.push(a.slice("-include".length));
+      const v = a.slice("-include".length);
+      if (/\.(pch|gch)$/.test(v)) {
+        problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: a });
+      } else {
+        forced.push(v);
+        norm.push(a);
+      }
+      continue;
+    }
+    if (a.startsWith("-imacros") && a.length > "-imacros".length) {
+      const v = a.slice("-imacros".length);
+      forced.push(v);
       norm.push(a);
       continue;
     }
@@ -213,14 +254,22 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
     }
     if (isRelevantJoined(a)) norm.push(a);
   }
-  return { normalized_argv: norm, forced_includes: forced };
+  return { normalized_argv: norm, forced_includes: forced, problems };
 }
 
 // ---------------------------------------------------------------------------
 // Incomplete / unprovable closure detection
 // ---------------------------------------------------------------------------
 
-/** Replace comments with spaces (keeps line numbers). String literals are blanked unless `keepStrings`. */
+function isHexOrDecDigit(ch: string | undefined): boolean {
+  return ch !== undefined && /[0-9A-Fa-f]/.test(ch);
+}
+
+/**
+ * Fail-closed comment & string lexer preserving line numbers.
+ * Handles C++14/23 digit separators (`1'000`), C++ raw strings (`R"d(...)d"`),
+ * JS/TS template literals (`` `...` ``), and line/block comments without desyncing.
+ */
 export function stripCommentsAndStrings(src: string, keepStrings = false): string {
   let out = "";
   let i = 0;
@@ -228,14 +277,76 @@ export function stripCommentsAndStrings(src: string, keepStrings = false): strin
   while (i < n) {
     const c = src[i]!;
     const d = src[i + 1];
+
+    // Line comment
     if (c === "/" && d === "/") {
       while (i < n && src[i] !== "\n") (out += " "), i++;
-    } else if (c === "/" && d === "*") {
+      continue;
+    }
+    // Block comment
+    if (c === "/" && d === "*") {
       out += "  ";
       i += 2;
       while (i < n && !(src[i] === "*" && src[i + 1] === "/")) (out += src[i] === "\n" ? "\n" : " "), i++;
       if (i < n) (out += "  "), (i += 2);
-    } else if (c === '"' || c === "'") {
+      continue;
+    }
+    // C++ raw string literal: optional prefix (u8|u|U|L) + R"delim(...)delim"
+    if (c === "R" && d === '"' && (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]!) || (i >= 1 && (src[i - 1] === "L" || src[i - 1] === "u" || src[i - 1] === "U" || (i >= 2 && src.slice(i - 2, i) === "u8"))))) {
+      const openParen = src.indexOf("(", i + 2);
+      if (openParen !== -1 && openParen - (i + 2) <= 16 && !/[\s)\\]/.test(src.slice(i + 2, openParen))) {
+        const delim = src.slice(i + 2, openParen);
+        const endMarker = `)${delim}"`;
+        const closeIdx = src.indexOf(endMarker, openParen + 1);
+        const endPos = closeIdx === -1 ? n : closeIdx + endMarker.length;
+        const slice = src.slice(i, endPos);
+        if (keepStrings) {
+          out += slice;
+        } else {
+          out += slice.replace(/[^\n]/g, " ");
+        }
+        i = endPos;
+        continue;
+      }
+    }
+    // JS/TS template literal (`...`)
+    if (c === "`") {
+      out += "`";
+      i++;
+      while (i < n && src[i] !== "`") {
+        if (src[i] === "\\" && i + 1 < n) {
+          const nxt = src[i + 1]!;
+          out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  ";
+          i += 2;
+          continue;
+        }
+        if (src[i] === "$" && src[i + 1] === "{") {
+          // Keep ${...} code expression intact so dynamic expressions inside templates are visible!
+          out += "${";
+          i += 2;
+          let depth = 1;
+          while (i < n && depth > 0) {
+            if (src[i] === "{") depth++;
+            else if (src[i] === "}") depth--;
+            out += src[i]!;
+            i++;
+          }
+          continue;
+        }
+        out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " ";
+        i++;
+      }
+      if (i < n && src[i] === "`") (out += "`"), i++;
+      continue;
+    }
+    // C++14/23 digit separator: `1'000` or `0xFF'FF` is NOT a char literal!
+    if (c === "'" && isHexOrDecDigit(src[i - 1]) && isHexOrDecDigit(src[i + 1])) {
+      out += c;
+      i++;
+      continue;
+    }
+    // Standard single or double quoted literal
+    if (c === '"' || c === "'") {
       const q = c;
       out += q;
       i++;
@@ -249,33 +360,51 @@ export function stripCommentsAndStrings(src: string, keepStrings = false): strin
         i++;
       }
       if (i < n && src[i] === q) (out += q), i++;
-    } else {
-      out += c;
-      i++;
+      continue;
     }
+    out += c;
+    i++;
   }
   return out;
 }
 
 const MACRO_INCLUDE_RE = /^\s*#\s*(?:include|include_next|import)\s+(?![<"])\S/;
 const DL_RES: Array<[IncompleteReason, RegExp]> = [
-  ["DLOPEN", /\bdlopen\s*\(/],
-  ["DLSYM", /\bdlsym\s*\(/],
-  ["LOADLIBRARY", /\b(?:LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\s*\(/],
+  ["DLOPEN", /\b(?:dlopen|dlmopen)\s*\(/g],
+  ["DLSYM", /\b(?:dlsym|dlvsym)\s*\(/g],
+  ["LOADLIBRARY", /\b(?:LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\s*\(/g],
 ];
+
+function lineOfOffset(src: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset && i < src.length; i++) {
+    if (src[i] === "\n") line++;
+  }
+  return line;
+}
 
 export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
   const findings: IncompleteFinding[] = [];
-  const withStrings = stripCommentsAndStrings(source, true).split("\n");
-  const noStrings = stripCommentsAndStrings(source, false).split("\n");
-  for (let i = 0; i < withStrings.length; i++) {
-    const line = withStrings[i]!;
+  // Normalize backslash-newline line splices for preprocessor directives while keeping line offsets.
+  const spliced = source.replace(/\\\r?\n/g, "  ");
+  const withStrings = stripCommentsAndStrings(spliced, true);
+  const noStrings = stripCommentsAndStrings(spliced, false);
+
+  const wsLines = withStrings.split("\n");
+  for (let i = 0; i < wsLines.length; i++) {
+    const line = wsLines[i]!;
     if (MACRO_INCLUDE_RE.test(line)) {
       findings.push({ reason: "MACRO_INCLUDE", file: path, line: i + 1, evidence: line.trim() });
     }
-    const code = noStrings[i]!;
-    for (const [reason, re] of DL_RES) {
-      if (re.test(code)) findings.push({ reason, file: path, line: i + 1, evidence: line.trim() });
+  }
+  // Scan whole-buffer `noStrings` so multiline calls like `dlopen\n("x.so", 0)` are caught!
+  const rawLines = source.split("\n");
+  for (const [reason, re] of DL_RES) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(noStrings)) !== null) {
+      const lineNo = lineOfOffset(noStrings, m.index);
+      findings.push({ reason, file: path, line: lineNo, evidence: (rawLines[lineNo - 1] ?? m[0]).trim() });
     }
   }
   return findings;
@@ -287,15 +416,20 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
 
 export function computeClosureHash(input: ClosureInput): ClosureHashResult {
   const expanded = expandResponseFiles(input.argv, input.responseFiles ?? {});
-  const { normalized_argv, forced_includes } = normalizeArgv(expanded.argv);
+  const { normalized_argv, forced_includes, problems: argvProblems } = normalizeArgv(expanded.argv);
 
   const transitive_file_hashes: Record<string, string> = {};
-  const incomplete: IncompleteFinding[] = [...expanded.problems];
+  const incomplete: IncompleteFinding[] = [...expanded.problems, ...argvProblems];
   for (const path of Object.keys(input.transitiveFiles).sort()) {
     const body = input.transitiveFiles[path]!;
     transitive_file_hashes[path] = sha256Hex(body);
     const text = typeof body === "string" ? body : new TextDecoder().decode(body);
     incomplete.push(...scanIncompleteClosure(path, text));
+  }
+  for (const fi of forced_includes) {
+    if (!Object.hasOwn(input.transitiveFiles, fi)) {
+      incomplete.push({ reason: "MISSING_FORCED_INCLUDE", file: fi, line: 0, evidence: fi });
+    }
   }
   if (Object.keys(transitive_file_hashes).length === 0) {
     incomplete.push({ reason: "EMPTY_CLOSURE", file: "", line: 0, evidence: "no transitive files" });

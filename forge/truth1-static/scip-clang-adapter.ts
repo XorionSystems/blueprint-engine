@@ -7,9 +7,9 @@
  * - clang++ -MM / -Xclang -ast-dump=json extraction with cache-line (alignas) verification.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
-import type { PrecisionTier } from "../../packages/overlay/src/types.ts";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
+import type { IsolationTier, PrecisionTier } from "../../packages/overlay/src/types.ts";
 import { tokenizeResponseFile } from "./closure-hash.ts";
 
 // ---------------------------------------------------------------------------
@@ -39,7 +39,7 @@ export interface PchStripReport {
   problems: string[];
 }
 
-const PATH_VALUE_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot"]);
+const PATH_VALUE_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot", "-o"]);
 const ORDER_FLAGS = ["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros"];
 
 function argvOf(e: CompileCommand): string[] {
@@ -57,7 +57,7 @@ export function headerOrderSignature(args: readonly string[]): string[] {
       sig.push(`${flag} ${args[++i] ?? ""}`);
       continue;
     }
-    const joined = ORDER_FLAGS.find((f) => f !== "-include" && f !== "-imacros" && a.startsWith(f) && a.length > f.length);
+    const joined = ORDER_FLAGS.find((f) => a.startsWith(f) && a.length > f.length && !a.startsWith("-include-"));
     if (joined) sig.push(`${joined} ${a.slice(joined.length)}`);
   }
   return sig;
@@ -65,6 +65,60 @@ export function headerOrderSignature(args: readonly string[]): string[] {
 
 function absolutize(p: string, dir: string): string {
   return isAbsolute(p) ? p : resolve(dir, p);
+}
+
+function lookupPchHeader(
+  map: Readonly<Record<string, string>> | undefined,
+  key: string,
+): string | undefined {
+  if (!map || !Object.hasOwn(map, key)) return undefined;
+  return map[key];
+}
+
+/** Compute expected header order independently from original argv before stripping PCH. */
+function computePreStripExpectedOrder(
+  args: readonly string[],
+  origDir: string,
+  pchSourceHeaders: Readonly<Record<string, string>> | undefined,
+): string[] {
+  const expected: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-include-pch" || a.startsWith("-include-pch=")) {
+      const val = a === "-include-pch" ? (args[++i] ?? "") : a.slice("-include-pch=".length);
+      const header = lookupPchHeader(pchSourceHeaders, val);
+      if (header) expected.push(`-include ${absolutize(header, origDir)}`);
+      continue;
+    }
+    if (a === "-Xclang" && args[i + 1] === "-include-pch") {
+      i += 2;
+      if (args[i] === "-Xclang") i++;
+      const val = args[i] ?? "";
+      const header = lookupPchHeader(pchSourceHeaders, val);
+      if (header) expected.push(`-include ${absolutize(header, origDir)}`);
+      continue;
+    }
+    if (a === "-include" || (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-"))) {
+      const val = a === "-include" ? (args[++i] ?? "") : a.slice("-include".length);
+      if (/\.(pch|gch)$/.test(val)) {
+        const header = lookupPchHeader(pchSourceHeaders, val);
+        if (header) expected.push(`-include ${absolutize(header, origDir)}`);
+      } else {
+        expected.push(`-include ${absolutize(val, origDir)}`);
+      }
+      continue;
+    }
+    const flag = ORDER_FLAGS.find((f) => a === f);
+    if (flag) {
+      expected.push(`${flag} ${absolutize(args[++i] ?? "", origDir)}`);
+      continue;
+    }
+    const joined = ORDER_FLAGS.find((f) => a.startsWith(f) && a.length > f.length && !a.startsWith("-include-"));
+    if (joined) {
+      expected.push(`${joined} ${absolutize(a.slice(joined.length), origDir)}`);
+    }
+  }
+  return expected;
 }
 
 export function stripPch(
@@ -80,21 +134,19 @@ export function stripPch(
 
   for (const e of entries) {
     const origDir = absolutize(e.directory, projectRoot);
+    const origFileAbs = absolutize(e.file, origDir);
     const args = argvOf(e);
+    const expected = computePreStripExpectedOrder(args, origDir, opts.pchSourceHeaders);
     const out: string[] = [];
-    // expected signature = original signature with PCH entries replaced / dropped
-    const expected: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
       const a = args[i]!;
       if (a === "-include-pch" || a.startsWith("-include-pch=")) {
         const val = a === "-include-pch" ? (args[++i] ?? "") : a.slice("-include-pch=".length);
         removed.add("-include-pch");
-        const header = opts.pchSourceHeaders?.[val];
+        const header = lookupPchHeader(opts.pchSourceHeaders, val);
         if (header) {
-          const abs = absolutize(header, origDir);
-          out.push("-include", abs);
-          expected.push(`-include ${abs}`);
+          out.push("-include", absolutize(header, origDir));
           replaced.push(val);
         }
         continue;
@@ -113,41 +165,76 @@ export function stripPch(
         continue;
       }
       if (a === "-Xclang" && (args[i + 1] === "-emit-pch" || args[i + 1] === "-include-pch")) {
-        removed.add(`-Xclang ${args[i + 1]}`);
-        i += args[i + 1] === "-include-pch" ? 2 : 1;
-        // `-Xclang -include-pch -Xclang file`: drop the trailing -Xclang too
-        if (args[i] === "-Xclang") i++;
+        const sub = args[i + 1]!;
+        removed.add(`-Xclang ${sub}`);
+        if (sub === "-include-pch") {
+          i += 2;
+          if (args[i] === "-Xclang") i++;
+          const val = args[i] ?? "";
+          const header = lookupPchHeader(opts.pchSourceHeaders, val);
+          if (header) {
+            out.push("-include", absolutize(header, origDir));
+            replaced.push(val);
+          }
+        } else {
+          i += 1;
+        }
         continue;
       }
       if (a === "-emit-pch") {
         removed.add(a);
         continue;
       }
-      // `-include foo.pch/.gch` is a PCH include in disguise
       if (a === "-include" && /\.(pch|gch)$/.test(args[i + 1] ?? "")) {
         removed.add("-include *.pch");
         const val = args[++i]!;
-        const header = opts.pchSourceHeaders?.[val];
+        const header = lookupPchHeader(opts.pchSourceHeaders, val);
         if (header) {
-          const abs = absolutize(header, origDir);
-          out.push("-include", abs);
-          expected.push(`-include ${abs}`);
+          out.push("-include", absolutize(header, origDir));
           replaced.push(val);
         }
         continue;
       }
+      // Joined `-include<path>` / `-imacros<path>` (including joined `-include*.pch`)
+      if (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-")) {
+        const val = a.slice("-include".length);
+        if (/\.(pch|gch)$/.test(val)) {
+          removed.add("-include *.pch");
+          const header = lookupPchHeader(opts.pchSourceHeaders, val);
+          if (header) {
+            out.push("-include", absolutize(header, origDir));
+            replaced.push(val);
+          }
+        } else {
+          out.push("-include", absolutize(val, origDir));
+        }
+        continue;
+      }
+      if (a.startsWith("-imacros") && a.length > "-imacros".length) {
+        out.push("-imacros", absolutize(a.slice("-imacros".length), origDir));
+        continue;
+      }
+      if (a.startsWith("--sysroot=")) {
+        out.push(`--sysroot=${absolutize(a.slice("--sysroot=".length), origDir)}`);
+        continue;
+      }
+      if (a.startsWith("@") && a.length > 1) {
+        out.push(`@${absolutize(a.slice(1), origDir)}`);
+        continue;
+      }
       if (PATH_VALUE_FLAGS.has(a)) {
         const v = args[++i] ?? "";
-        const abs = absolutize(v, origDir);
-        out.push(a, abs);
-        if (ORDER_FLAGS.includes(a)) expected.push(`${a} ${abs}`);
+        out.push(a, absolutize(v, origDir));
         continue;
       }
       const joined = ["-I", "-isystem", "-iquote", "-idirafter"].find((f) => a.startsWith(f) && a.length > f.length);
       if (joined) {
-        const abs = absolutize(a.slice(joined.length), origDir);
-        out.push(joined, abs);
-        expected.push(`${joined} ${abs}`);
+        out.push(joined, absolutize(a.slice(joined.length), origDir));
+        continue;
+      }
+      // Rebase relative source file argument matching entry.file or trailing relative C/C++ source path
+      if (i > 0 && !a.startsWith("-") && (a === e.file || absolutize(a, origDir) === origFileAbs)) {
+        out.push(origFileAbs);
         continue;
       }
       out.push(a);
@@ -159,7 +246,7 @@ export function stripPch(
       problems.push(`header order changed for ${e.file}`);
     }
     const { command: _drop, ...rest } = e;
-    outEntries.push({ ...rest, directory: projectRoot, file: absolutize(e.file, origDir), arguments: out });
+    outEntries.push({ ...rest, directory: projectRoot, file: origFileAbs, arguments: out });
   }
 
   return {
@@ -204,10 +291,11 @@ export function detectScipClang(searchPath: string = process.env.PATH ?? ""): Sc
     const candidate = join(dir, "scip-clang");
     try {
       if (existsSync(candidate) && statSync(candidate).isFile()) {
+        accessSync(candidate, constants.X_OK);
         return { status: "SCIP_CLANG_AVAILABLE", binary: candidate, precision_tier: "COMPILER_EXACT" };
       }
     } catch {
-      /* ignore */
+      /* ignore non-executable or inaccessible */
     }
   }
   return { status: "SCIP_CLANG_NOT_INSTALLED", binary: null, precision_tier: "LEXICAL_CANDIDATE" };
@@ -220,17 +308,32 @@ export interface ScipRunResult {
   detail?: string;
 }
 
+const DEFAULT_SUBPROCESS_TIMEOUT_MS = 15_000;
+const MAX_SUBPROCESS_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB cap (never 1 GiB)
+
 /** Run scip-clang from the project root. Never reports COMPILER_EXACT unless the binary ran and exited 0. */
-export function runScipClang(projectRoot: string, compdbPath: string, searchPath?: string): ScipRunResult {
+export function runScipClang(
+  projectRoot: string,
+  compdbPath: string,
+  searchPath?: string,
+  timeoutMs = DEFAULT_SUBPROCESS_TIMEOUT_MS,
+): ScipRunResult {
   const det = detectScipClang(searchPath);
   if (det.status === "SCIP_CLANG_NOT_INSTALLED") {
     return { status: "SCIP_CLANG_NOT_INSTALLED", precision_tier: "LEXICAL_CANDIDATE", detail: "scip-clang binary not found on PATH" };
   }
   const root = resolve(projectRoot);
   const indexPath = join(root, "index.scip");
-  const r = spawnSync(det.binary, [`--compdb-path=${compdbPath}`, `--index-output-path=${indexPath}`], { cwd: root, encoding: "utf8" });
-  if (r.status !== 0) {
-    return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail: (r.stderr ?? "").slice(0, 500) };
+  const r = spawnSync(det.binary, [`--compdb-path=${compdbPath}`, `--index-output-path=${indexPath}`], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: MAX_SUBPROCESS_BUFFER_BYTES,
+  });
+  if (r.error || r.status !== 0) {
+    const errMsg = r.error ? String(r.error.message ?? r.error) : "";
+    const detail = (r.stderr || errMsg || `exit ${r.status}`).slice(0, 500);
+    return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail };
   }
   return { status: "SCIP_CLANG_OK", precision_tier: "COMPILER_EXACT", index_path: indexPath };
 }
@@ -284,6 +387,7 @@ export interface CacheLineWarning {
 
 export interface ClangExtraction {
   ok: boolean;
+  isolation_tier: IsolationTier;
   clang_version: string;
   exit_code: number | null;
   diagnostics: string;
@@ -302,7 +406,39 @@ export interface ExtractOptions {
   defines?: readonly string[];
   clang?: string;
   cwd?: string;
+  projectRoot?: string;
+  timeoutMs?: number;
   targets?: CacheLineTargets;
+}
+
+const ALLOWED_CLANG_BASENAME = /^clang(\+\+)?(-(1[6-9]|2[0-9]))?$/;
+
+export function isAllowedClangBinary(bin: string): boolean {
+  const base = basename(bin.trim());
+  return ALLOWED_CLANG_BASENAME.test(base);
+}
+
+/** Reject absolute-path `#include "/..."` or `#embed` directives escaping `projectRoot`. */
+export function hasUnsafeHostPathDirective(source: string, projectRoot: string): string | null {
+  const absRoot = resolve(projectRoot);
+  const re = /^\s*#\s*(?:include|include_next|import|embed)\s*["<]([^">]+)[">]/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(source)) !== null) {
+    const target = m[1]!;
+    if (isAbsolute(target)) {
+      const resolved = resolve(target);
+      if (resolved !== absRoot && !resolved.startsWith(absRoot + "/")) {
+        return `UNSAFE_INCLUDE_OR_EMBED: ${target}`;
+      }
+    }
+    if (/^\s*#\s*embed\b/.test(m[0])) {
+      const resolved = resolve(absRoot, target);
+      if (resolved !== absRoot && !resolved.startsWith(absRoot + "/")) {
+        return `UNSAFE_INCLUDE_OR_EMBED: ${target}`;
+      }
+    }
+  }
+  return null;
 }
 
 /** Parse `clang++ -MM` output (`a.o: a.cpp b.h \`) into the dependency list (excluding the TU itself). */
@@ -333,6 +469,7 @@ interface AstNode {
   completeDefinition?: boolean;
   isImplicit?: boolean;
   loc?: AstLoc;
+  range?: { begin?: AstLoc; end?: AstLoc };
   value?: string | number;
   inner?: AstNode[];
 }
@@ -354,45 +491,77 @@ function alignFromAttr(attr: AstNode): number | null {
   return null;
 }
 
+function maxAlignFromNodes(nodes: readonly AstNode[] | undefined): number | null {
+  let best: number | null = null;
+  for (const c of nodes ?? []) {
+    if (c.kind === "AlignedAttr") {
+      const v = alignFromAttr(c);
+      if (v !== null && (best === null || v > best)) best = v;
+    }
+  }
+  return best;
+}
+
 /**
- * Walk the clang JSON AST in source order, tracking the "current file" the way clang's JSON dumper
- * elides repeated file names, and keep only declarations located in `mainFile`.
+ * Walk the clang JSON AST in source order, tracking the "current file" across
+ * expansionLoc, spellingLoc, and range.begin so macro-expanded declarations in
+ * `mainFile` are preserved, and compute max() across multiple `alignas` attrs.
  */
-export function extractFromAst(ast: AstNode, mainFile: string): { records: ExtractedRecord[]; functions: Array<{ name: string; line: number | null }> } {
+export function extractFromAst(
+  ast: AstNode,
+  mainFile: string,
+  baseDir: string = process.cwd(),
+): { records: ExtractedRecord[]; functions: Array<{ name: string; line: number | null }> } {
   const records: ExtractedRecord[] = [];
   const functions: Array<{ name: string; line: number | null }> = [];
+  const absMain = resolve(baseDir, mainFile);
   let curFile = "";
   let curLine: number | null = null;
-  const track = (loc: AstLoc | undefined): void => {
-    if (!loc) return;
-    const l = loc.expansionLoc ?? loc;
-    if (l.file !== undefined) curFile = l.file;
-    if (l.line !== undefined) curLine = l.line;
+
+  const isMainFile = (f: string | undefined): boolean => {
+    if (!f) return false;
+    return f === mainFile || resolve(baseDir, f) === absMain;
   };
-  const inMain = (): boolean => curFile === mainFile || resolve(curFile) === resolve(mainFile);
+
+  const track = (loc: AstLoc | undefined, rangeBegin?: AstLoc): boolean => {
+    const candidates = [loc?.expansionLoc, loc, loc?.spellingLoc, rangeBegin?.expansionLoc, rangeBegin, rangeBegin?.spellingLoc];
+    for (const c of candidates) {
+      if (c?.file !== undefined) {
+        curFile = c.file;
+        break;
+      }
+    }
+    for (const c of candidates) {
+      if (c?.line !== undefined) {
+        curLine = c.line;
+        break;
+      }
+    }
+    // Check if ANY loc candidate explicitly names mainFile (handles macro-expanded decls).
+    if (candidates.some((c) => isMainFile(c?.file))) return true;
+    return isMainFile(curFile);
+  };
 
   const visit = (n: AstNode): void => {
-    track(n.loc);
-    if (n.kind === "CXXRecordDecl" && n.completeDefinition && n.name && !n.isImplicit && inMain()) {
-      const rec: ExtractedRecord = {
+    const inMain = track(n.loc, n.range?.begin);
+    if (n.kind === "CXXRecordDecl" && n.completeDefinition && n.name && !n.isImplicit && inMain) {
+      const recAlign = maxAlignFromNodes(n.inner);
+      const fields: ExtractedField[] = [];
+      for (const c of n.inner ?? []) {
+        if (c.kind === "FieldDecl") {
+          fields.push({ name: c.name ?? "", alignas: maxAlignFromNodes(c.inner) });
+        }
+      }
+      const all = [recAlign, ...fields.map((f) => f.alignas)].filter((x): x is number => x !== null);
+      records.push({
         name: n.name,
         kind: (n.tagUsed as ExtractedRecord["kind"]) ?? "struct",
         line: curLine,
-        alignas: null,
-        effective_alignas: null,
-        fields: [],
-      };
-      for (const c of n.inner ?? []) {
-        if (c.kind === "AlignedAttr") rec.alignas = alignFromAttr(c);
-        else if (c.kind === "FieldDecl") {
-          const attr = (c.inner ?? []).find((x) => x.kind === "AlignedAttr");
-          rec.fields.push({ name: c.name ?? "", alignas: attr ? alignFromAttr(attr) : null });
-        }
-      }
-      const all = [rec.alignas, ...rec.fields.map((f) => f.alignas)].filter((x): x is number => x !== null);
-      rec.effective_alignas = all.length ? Math.max(...all) : null;
-      records.push(rec);
-    } else if (n.kind === "FunctionDecl" && n.name && !n.isImplicit && inMain()) {
+        alignas: recAlign,
+        effective_alignas: all.length ? Math.max(...all) : null,
+        fields,
+      });
+    } else if (n.kind === "FunctionDecl" && n.name && !n.isImplicit && inMain) {
       functions.push({ name: n.name, line: curLine });
     }
     for (const c of n.inner ?? []) visit(c);
@@ -423,25 +592,68 @@ export function checkCacheLines(records: readonly ExtractedRecord[], targets: Ca
 
 export function extractWithClang(opts: ExtractOptions): ClangExtraction {
   const clang = opts.clang ?? "clang++";
-  const file = resolve(opts.cwd ?? process.cwd(), opts.file);
+  const baseDir = opts.cwd ?? process.cwd();
+  const file = resolve(baseDir, opts.file);
+  const projectRoot = resolve(opts.projectRoot ?? baseDir);
+  const timeout = opts.timeoutMs ?? DEFAULT_SUBPROCESS_TIMEOUT_MS;
+
+  if (!isAllowedClangBinary(clang)) {
+    return {
+      ok: false,
+      isolation_tier: "HOST_CONFINED",
+      clang_version: "",
+      exit_code: null,
+      diagnostics: `DISALLOWED_COMPILER_BINARY: ${clang}`,
+      transitive_headers: [],
+      records: [],
+      functions: [],
+      cache_line_warnings: [],
+      precision_tier: "LEXICAL_CANDIDATE",
+    };
+  }
+
+  if (existsSync(file)) {
+    const srcText = readFileSync(file, "utf8");
+    const unsafe = hasUnsafeHostPathDirective(srcText, projectRoot);
+    if (unsafe) {
+      return {
+        ok: false,
+        isolation_tier: "HOST_CONFINED",
+        clang_version: "",
+        exit_code: null,
+        diagnostics: unsafe,
+        transitive_headers: [],
+        records: [],
+        functions: [],
+        cache_line_warnings: [],
+        precision_tier: "LEXICAL_CANDIDATE",
+      };
+    }
+  }
+
   const common = [
     `-std=${opts.std ?? "c++23"}`,
     ...(opts.includeDirs ?? []).map((d) => `-I${d}`),
     ...(opts.defines ?? []).map((d) => `-D${d}`),
   ];
   const run = (extra: string[]) =>
-    spawnSync(clang, [...common, ...extra, file], { cwd: opts.cwd, encoding: "utf8", maxBuffer: 1 << 30 });
+    spawnSync(clang, [...common, ...extra, file], {
+      cwd: baseDir,
+      encoding: "utf8",
+      timeout,
+      maxBuffer: MAX_SUBPROCESS_BUFFER_BYTES,
+    });
 
-  const ver = spawnSync(clang, ["--version"], { encoding: "utf8" });
+  const ver = spawnSync(clang, ["--version"], { encoding: "utf8", timeout: 5_000, maxBuffer: 1024 * 1024 });
   const mm = run(["-MM"]);
   const ast = run(["-fsyntax-only", "-Xclang", "-ast-dump=json"]);
 
   let records: ExtractedRecord[] = [];
   let functions: Array<{ name: string; line: number | null }> = [];
   let parsed = false;
-  if (ast.stdout) {
+  if (ast.stdout && !ast.error) {
     try {
-      const r = extractFromAst(JSON.parse(ast.stdout) as AstNode, file);
+      const r = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir);
       records = r.records;
       functions = r.functions;
       parsed = true;
@@ -449,13 +661,15 @@ export function extractWithClang(opts: ExtractOptions): ClangExtraction {
       parsed = false;
     }
   }
-  const ok = mm.status === 0 && ast.status === 0 && parsed;
+  const ok = !mm.error && !ast.error && mm.status === 0 && ast.status === 0 && parsed;
+  const errNote = [mm.error?.message, ast.error?.message].filter(Boolean).join("; ");
   return {
     ok,
+    isolation_tier: "HOST_CONFINED",
     clang_version: (ver.stdout ?? "").split("\n")[0] ?? "",
     exit_code: ast.status,
-    diagnostics: `${mm.stderr ?? ""}${ast.stderr ?? ""}`.slice(0, 4000),
-    transitive_headers: mm.status === 0 ? parseMakeDeps(mm.stdout ?? "") : [],
+    diagnostics: `${errNote ? errNote + "\n" : ""}${mm.stderr ?? ""}${ast.stderr ?? ""}`.slice(0, 4000),
+    transitive_headers: !mm.error && mm.status === 0 ? parseMakeDeps(mm.stdout ?? "") : [],
     records,
     functions,
     cache_line_warnings: checkCacheLines(records, opts.targets),
