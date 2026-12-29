@@ -43,7 +43,9 @@ ALTER TABLE decision_receipts
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'chk_decision_receipt_independent_family'
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'chk_decision_receipt_independent_family'
+      AND connamespace = current_schema()::regnamespace
   ) THEN
     ALTER TABLE decision_receipts
       ADD CONSTRAINT chk_decision_receipt_independent_family CHECK (
@@ -89,7 +91,9 @@ ALTER TABLE fetch_ticket_ledger
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint WHERE conname = 'chk_fetch_ticket_budget'
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'chk_fetch_ticket_budget'
+      AND connamespace = current_schema()::regnamespace
   ) THEN
     ALTER TABLE fetch_ticket_ledger
       ADD CONSTRAINT chk_fetch_ticket_budget CHECK (used >= 0 AND cap > 0 AND used <= cap);
