@@ -14,12 +14,33 @@
  *   - Paired gates: s25.false_fresh < v5.false_fresh AND s25.false_stale_rate <= v5.false_stale_rate
  *   - Complexity gate: live-measured disk custom_loc(S25) < custom_loc(v5) / 3
  */
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { computeClosureHash, sha256Hex } from "../forge/truth1-static/closure-hash.ts";
 import { VerifyingMemoKernel } from "../packages/memo-kernel/src/kernel.ts";
-import { OverlayStore } from "../packages/overlay/src/store.ts";
+
+/** Minimal pre-S25 v5 baseline harness (in-memory, no output-hash retraction table) after SUB-03 deleted packages/overlay/src/store.ts. */
+class PreS25BaselineOverlay {
+  private readonly states = new Map<string, string>();
+  private readonly revDeps = new Map<string, Set<string>>();
+  ingestNode(input: { logical_node_id: string; deps: ReadonlyArray<{ to_node_id: string }> }, _actor: string) {
+    this.states.set(input.logical_node_id, "FRESH");
+    for (const d of input.deps) {
+      const s = this.revDeps.get(d.to_node_id) ?? new Set<string>();
+      s.add(input.logical_node_id);
+      this.revDeps.set(d.to_node_id, s);
+    }
+    return { state: "FRESH" };
+  }
+  retractError(id: string, _actor: string, repl: string | null) {
+    this.states.set(id, repl ? "STALE" : "RETRACTED_NO_REPLACEMENT");
+    for (const c of this.revDeps.get(id) ?? []) this.states.set(c, "TAINTED_PENDING_REVERIFY");
+  }
+  getEffectiveState(id: string) {
+    return this.states.get(id) ?? "STALE";
+  }
+}
 
 export type MutationClass =
   | "comment_only"
@@ -102,7 +123,8 @@ const stripComments = (src: string) =>
 const INCLUDE_DIRS = ["inc_override", "inc_base"] as const;
 
 function countLines(relPath: string): number {
-  return readFileSync(resolve(import.meta.dir, "..", relPath), "utf8").split("\n").length;
+  const abs = resolve(import.meta.dir, "..", relPath);
+  return existsSync(abs) ? readFileSync(abs, "utf8").split("\n").length : 0;
 }
 
 const ALL_CLASSES: MutationClass[] = [
@@ -239,7 +261,7 @@ function runV5Arm(casesPerClass: number): ArmScore {
 
     // 7. delete_dependency (SYMMETRIC with S25: ingest parent+child FRESH, then retract/delete parent, evaluate child!)
     total++;
-    const store = new OverlayStore();
+    const store = new PreS25BaselineOverlay();
     const depId = `hdr-${v.structName}-${i}`;
     const childId = `tu-${v.structName}-${i}`;
     store.ingestNode(
@@ -281,7 +303,7 @@ function runV5Arm(casesPerClass: number): ArmScore {
 
     // 8. revert_after_retract: retract v1 with replacement, then revert/re-ingest same retracted content hash!
     total++;
-    const sRev = new OverlayStore();
+    const sRev = new PreS25BaselineOverlay();
     const badSha = `sha256:${sha256Hex("retracted-v1-" + v.structName + i)}`;
     sRev.ingestNode(
       {

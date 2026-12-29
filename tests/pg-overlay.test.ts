@@ -151,6 +151,7 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
         decision_context_snapshot_sha: "sha256:00",
         critic_model_family: "claude",
         independent_family: true,
+        worst_downside_ack: true,
       }),
     ).rejects.toThrow("APPROVAL_PAUSE_NOT_PENDING");
   });

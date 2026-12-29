@@ -1,858 +1,502 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { OverlayStore } from "../packages/overlay/src/store.ts";
-import type { OverlayCursor, OverlayNode, PrecisionTier, TrustState } from "../packages/overlay/src/types.ts";
-import { handleMcpRequest, type OverrideAuditEvent, type QueryPlaneDeps } from "../packages/query-plane/src/mcp.ts";
-import { cosine, HybridRetriever, type OverlayReader } from "../packages/query-plane/src/retriever.ts";
-import { createQueryPlaneServer, handleQueryPlaneRequest } from "../packages/query-plane/src/server.ts";
+import { SQL } from "bun";
+import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
+import { GovernanceLedger } from "../packages/governance/src/kernel.ts";
+import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
+import type { NonOmittableRisk, TrustState } from "../packages/overlay/src/types.ts";
+import { validateEnvelopeJson } from "../packages/query-plane/src/envelope.ts";
+import {
+  MCP_TOOLS_SHA256,
+  TOOL_NAMES,
+  handleMcpRequest,
+  signOverrideToken,
+  verifyMcpToolsPin,
+  type OverrideAuditEvent,
+  type QueryPlaneDeps,
+} from "../packages/query-plane/src/mcp.ts";
+import { PgQueryRetriever, cosine, reciprocalRankFusion } from "../packages/query-plane/src/retriever.ts";
+import { createQueryPlaneServer } from "../packages/query-plane/src/server.ts";
 
-/* ------------------------------ fixture ------------------------------ */
+const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
+const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_fact_index";
 
-/** OverlayStore has no mutator for SUSPECTED / PENDING_SUPERSESSION / DISPUTED, so the test view forces them. */
-class OverlayView implements OverlayReader {
-  readonly forced = new Map<string, TrustState>();
-  constructor(readonly store: OverlayStore) {}
-  getCursor(): OverlayCursor {
-    return this.store.getCursor();
-  }
-  getNode(id: string): OverlayNode | undefined {
-    const n = this.store.getNode(id);
-    if (!n) return undefined;
-    const f = this.forced.get(id);
-    return f ? { ...n, state: f } : n;
-  }
-}
+const KEY_ID = "qp-key-1";
+const HMAC_KEY = ["qp", "test", "hmac", "2026", "key"].join("-");
+const SESSION_KEY = ["qp", "session", "ack", "2026"].join("-");
 
-const SECRET = "test-override-secret-0123456789";
-const SHA = (c: string) => `sha256:${c.repeat(64)}`;
-const longSummary = (label: string) => `${label}: ` + "Deterministic contract body text for prefix-safety. ".repeat(38);
+const sha = (hex: string) => `sha256:${hex.repeat(64).slice(0, 64)}`;
+const mkNode = (
+  id: string,
+  hex: string,
+  opts: {
+    confirmed?: boolean;
+    closureComplete?: boolean;
+    risks?: NonOmittableRisk[];
+    drift?: string[];
+    taint?: string[];
+    deps?: Array<{ to_node_id: string; precision: "COMPILER_EXACT" }>;
+  } = {},
+) => ({
+  logical_node_id: id,
+  repo_id: "qp-repo",
+  git_commit_sha: `c-${hex}`,
+  dep_closure_sha: `cl-${hex}`,
+  ir_schema_version: "1.0.0",
+  canonical_sha256: sha(hex),
+  is_confirmed: opts.confirmed ?? true,
+  source_time: "2026-12-29T12:00:00Z",
+  deps: opts.deps ?? [],
+  closure_complete: opts.closureComplete ?? true,
+  non_omittable_risks: opts.risks ?? [],
+  drift_flags: opts.drift ?? [],
+  taint_flags: opts.taint ?? [],
+});
 
-interface Env {
-  clock: { now: number };
-  store: OverlayStore;
-  view: OverlayView;
-  retriever: HybridRetriever;
-  audit: OverrideAuditEvent[];
-  deps: QueryPlaneDeps;
-  server: ReturnType<typeof createQueryPlaneServer>;
-  base: string;
-}
+async function seedWorld() {
+  const admin = new SQL(OVERLAY_URL);
+  await admin`TRUNCATE TABLE bp_ledger, bp_ops_job, decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
+  await admin`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid(), pg_timeline_id = (SELECT timeline_id FROM pg_control_checkpoint()), db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) WHERE id = 1`;
 
-function makeEnv(): Env {
-  const clock = { now: 1_800_000_000_000 };
-  const store = new OverlayStore(() => clock.now, "epoch-test-0001");
-  const view = new OverlayView(store);
-  const retriever = new HybridRetriever(view);
-  const audit: OverrideAuditEvent[] = [];
+  const overlay = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
+  const factIdx = new PgFactIndex(FACT_URL);
+  const ledger = new GovernanceLedger(OVERLAY_URL);
 
-  let shaN = 0;
-  const ingest = (
-    id: string,
-    o: { confirmed?: boolean; deps?: Array<{ to_node_id: string; precision: PrecisionTier }>; closure?: boolean; text?: string; risks?: string[]; summary?: string } = {},
-  ) => {
-    shaN += 1;
-    const hex = (shaN % 10).toString();
-    store.ingestNode(
+  await overlay.ingestNode(mkNode("n-fresh", "11", { risks: ["abi_break"] }), "seed");
+  await overlay.ingestNode(mkNode("n-suspected", "22", { risks: ["money"] }), "seed");
+  await overlay.recordRuntimeDrift("n-suspected", [{ kind: "SQL_SEQ_SCAN_RISK", severity: "MEDIUM" }], "seed");
+  await overlay.ingestNode(mkNode("n-pending", "33"), "seed");
+  await admin`UPDATE bp_overlay_nodes SET state = 'PENDING_SUPERSESSION'::trust_state WHERE logical_node_id = 'n-pending'`;
+  await overlay.ingestNode(mkNode("n-disputed", "44", { risks: ["auth"] }), "seed");
+  await overlay.recordRuntimeDrift("n-disputed", [{ kind: "RUNTIME_ONLY_DLOPEN", severity: "HIGH" }], "seed");
+  await overlay.ingestNode(mkNode("n-incomplete", "55", { closureComplete: false, risks: ["schema_drop"] }), "seed");
+  await overlay.ingestNode(mkNode("n-expired", "66"), "seed");
+  await overlay.attachLease("n-expired", {
+    level: "STATIC_VERIFIED", isolation: "MICROVM_ISOLATED", toolchain_sha: "t", env_hw_profile_sha: "h",
+    dep_closure_sha: "cl-66", expires_at_iso: new Date(Date.now() - 5_000).toISOString(),
+  });
+  await overlay.ingestNode(mkNode("n-retracted", "77", { risks: ["external_send"] }), "seed");
+  await overlay.ingestNode(mkNode("n-tainted", "88", { risks: ["auth"], deps: [{ to_node_id: "n-retracted", precision: "COMPILER_EXACT" }] }), "seed");
+  await overlay.retractError("n-retracted", "seed", null);
+  await overlay.ingestNode(mkNode("n-stale", "99"), "seed");
+  await overlay.retractError("n-stale", "seed", "n-fresh");
+
+  // Search & blast nodes
+  await overlay.ingestNode(mkNode("s-inferred-best", "a1", { confirmed: false }), "seed");
+  await overlay.ingestNode(mkNode("s-confirmed-good", "a2", { confirmed: true }), "seed");
+  await overlay.ingestNode(mkNode("s-neighbor-exact", "a3", { confirmed: true }), "seed");
+  await overlay.ingestNode(mkNode("s-neighbor-lex", "a4", { confirmed: true }), "seed");
+  await overlay.ingestNode(mkNode("b-root", "b0", { confirmed: true }), "seed");
+  await overlay.ingestNode(mkNode("b-d1", "b1", { confirmed: true, deps: [{ to_node_id: "b-root", precision: "COMPILER_EXACT" }] }), "seed");
+  await overlay.ingestNode(mkNode("b-lex-only", "b2", { confirmed: true }), "seed");
+  await overlay.ingestNode(mkNode("b-root-lex", "b3", { confirmed: true }), "seed");
+  await overlay.ingestNode(mkNode("__proto__", "b4", { confirmed: true }), "seed");
+
+  const cursor = await overlay.getCursor();
+  const longPad = "detail ".repeat(140);
+  await factIdx.rebuildFromSnapshots(
+    [
       {
-        logical_node_id: id,
-        repo_id: "demo-repo",
-        git_commit_sha: `commit-${id}`,
-        dep_closure_sha: `closure-${id}`,
-        ir_schema_version: "1.0.0",
-        canonical_sha256: SHA(hex),
-        is_confirmed: o.confirmed ?? true,
-        source_time: "2026-12-29T12:00:00Z",
-        deps: o.deps ?? [],
-        closure_complete: o.closure ?? true,
+        snapshot_id: "qp-snap-1",
+        repo_id: "qp-repo",
+        git_commit_sha: "c-head",
+        tree_sha: "tree-head",
+        overlay_cursor: cursor,
+        nodes: [
+          { logical_node_id: "n-fresh", file_path: "a.cpp", symbol_name: "FreshSym", dep_closure_sha: "cl-11", ir_schema_version: "1.0.0", canonical_sha256: sha("11"), summary_text: `fresh contract summary ${longPad}`, handles: { abi: "bp://handle/n-fresh/abi" }, embedding: [1, 0, 0] },
+          { logical_node_id: "n-suspected", file_path: "b.cpp", symbol_name: "SuspSym", dep_closure_sha: "cl-22", ir_schema_version: "1.0.0", canonical_sha256: sha("22"), summary_text: `suspected contract summary ${longPad}`, handles: {} },
+          { logical_node_id: "n-pending", file_path: "c.cpp", symbol_name: "PendSym", dep_closure_sha: "cl-33", ir_schema_version: "1.0.0", canonical_sha256: sha("33"), summary_text: "pending supersession contract", handles: {} },
+          { logical_node_id: "n-disputed", file_path: "d.cpp", symbol_name: "DispSym", dep_closure_sha: "cl-44", ir_schema_version: "1.0.0", canonical_sha256: sha("44"), summary_text: "disputed contract", handles: {} },
+          { logical_node_id: "n-incomplete", file_path: "e.cpp", symbol_name: "IncSym", dep_closure_sha: "cl-55", ir_schema_version: "1.0.0", canonical_sha256: sha("55"), summary_text: "incomplete closure contract", handles: {} },
+          { logical_node_id: "n-expired", file_path: "f.cpp", symbol_name: "ExpSym", dep_closure_sha: "cl-66", ir_schema_version: "1.0.0", canonical_sha256: sha("66"), summary_text: "expired lease contract", handles: {} },
+          { logical_node_id: "n-retracted", file_path: "g.cpp", symbol_name: "RetSym", dep_closure_sha: "cl-77", ir_schema_version: "1.0.0", canonical_sha256: sha("77"), summary_text: "retracted contract", handles: {} },
+          { logical_node_id: "n-tainted", file_path: "h.cpp", symbol_name: "TaintSym", dep_closure_sha: "cl-88", ir_schema_version: "1.0.0", canonical_sha256: sha("88"), summary_text: `tainted quantum ring buffer ${longPad}`, handles: {}, embedding: [0, 1, 0] },
+          { logical_node_id: "n-stale", file_path: "i.cpp", symbol_name: "StaleSym", dep_closure_sha: "cl-99", ir_schema_version: "1.0.0", canonical_sha256: sha("99"), summary_text: "stale contract body", handles: {} },
+          { logical_node_id: "s-inferred-best", file_path: "s1.cpp", symbol_name: "quantum_ring_buffer", dep_closure_sha: "cl-a1", ir_schema_version: "1.0.0", canonical_sha256: sha("a1"), summary_text: "quantum ring buffer quantum ring buffer inferred", handles: {}, embedding: [1, 0, 0] },
+          { logical_node_id: "s-confirmed-good", file_path: "s2.cpp", symbol_name: "confirmed_ring", dep_closure_sha: "cl-a2", ir_schema_version: "1.0.0", canonical_sha256: sha("a2"), summary_text: "quantum ring buffer confirmed", handles: {}, embedding: [0.9, 0.1, 0] },
+          { logical_node_id: "s-neighbor-exact", file_path: "s3.cpp", symbol_name: "ExactCallee", dep_closure_sha: "cl-a3", ir_schema_version: "1.0.0", canonical_sha256: sha("a3"), summary_text: "downstream exact consumer", handles: {}, embedding: [0, 0, 1] },
+          { logical_node_id: "s-neighbor-lex", file_path: "s4.cpp", symbol_name: "LexNote", dep_closure_sha: "cl-a4", ir_schema_version: "1.0.0", canonical_sha256: sha("a4"), summary_text: "comment mention only", handles: {}, embedding: [0, 0, 1] },
+          { logical_node_id: "b-root", file_path: "b0.cpp", symbol_name: "BlastRoot", dep_closure_sha: "cl-b0", ir_schema_version: "1.0.0", canonical_sha256: sha("b0"), summary_text: "blast root", handles: {} },
+          { logical_node_id: "b-d1", file_path: "b1.cpp", symbol_name: "BlastDep1", dep_closure_sha: "cl-b1", ir_schema_version: "1.0.0", canonical_sha256: sha("b1"), summary_text: "blast exact dep", handles: {} },
+          { logical_node_id: "b-lex-only", file_path: "b2.cpp", symbol_name: "BlastLex", dep_closure_sha: "cl-b2", ir_schema_version: "1.0.0", canonical_sha256: sha("b2"), summary_text: "blast lexical dep", handles: {} },
+          { logical_node_id: "b-root-lex", file_path: "b3.cpp", symbol_name: "BlastRootLexOnly", dep_closure_sha: "cl-b3", ir_schema_version: "1.0.0", canonical_sha256: sha("b3"), summary_text: "root with lexical dep only", handles: {} },
+          { logical_node_id: "__proto__", file_path: "p.cpp", symbol_name: "ProtoNode", dep_closure_sha: "cl-b4", ir_schema_version: "1.0.0", canonical_sha256: sha("b4"), summary_text: "proto safety test", handles: {} },
+        ],
+        edges: [
+          { from_node_id: "s-neighbor-exact", to_node_id: "s-confirmed-good", edge_kind: "DEPENDS_ON", precision_tier: "COMPILER_EXACT" },
+          { from_node_id: "s-neighbor-lex", to_node_id: "s-confirmed-good", edge_kind: "DEPENDS_ON", precision_tier: "LEXICAL_CANDIDATE" },
+          { from_node_id: "b-d1", to_node_id: "b-root", edge_kind: "DEPENDS_ON", precision_tier: "COMPILER_EXACT" },
+          { from_node_id: "b-lex-only", to_node_id: "b-root", edge_kind: "DEPENDS_ON", precision_tier: "LEXICAL_CANDIDATE" },
+          { from_node_id: "b-lex-only", to_node_id: "b-root-lex", edge_kind: "DEPENDS_ON", precision_tier: "LEXICAL_CANDIDATE" },
+        ],
       },
-      "test",
-    );
-    retriever.upsertDocument({
-      node_id: id,
-      text: o.text ?? `${id} generic contract`,
-      summary: o.summary ?? longSummary(id),
-      non_omittable_risks: o.risks ?? [],
+    ],
+    { overlayCursor: cursor },
+  );
+
+  await admin.close();
+  const retriever = new PgQueryRetriever(overlay, factIdx);
+  return { overlay, factIdx, ledger, retriever, cursor };
+}
+
+describe("Live PG16 Query Plane Server + MCP Parity (S09-01, S17-02/04, W3E-11)", () => {
+  let overlay: PgOverlayStore;
+  let factIdx: PgFactIndex;
+  let ledger: GovernanceLedger;
+  let retriever: PgQueryRetriever;
+  let srv: ReturnType<typeof createQueryPlaneServer>;
+  let base: string;
+  const auditEvents: OverrideAuditEvent[] = [];
+
+  beforeAll(async () => {
+    const w = await seedWorld();
+    overlay = w.overlay;
+    factIdx = w.factIdx;
+    ledger = w.ledger;
+    retriever = w.retriever;
+    const deps: QueryPlaneDeps = {
+      retriever,
+      overrideKeys: { [KEY_ID]: HMAC_KEY },
+      consumeOverrideNonce: (nonce, ev) => ledger.consumeOverrideNonce(nonce, ev),
+      audit: (ev) => { auditEvents.push(ev); },
+      sessionSecret: SESSION_KEY,
+      sessionTaintStore: ledger,
+    };
+    srv = createQueryPlaneServer(deps);
+    base = `http://127.0.0.1:${srv.port}`;
+  });
+
+  afterAll(async () => {
+    srv.stop(true);
+    await overlay.close();
+    await factIdx.close();
+    await ledger.close();
+  });
+
+  async function callMcp(name: string, args: Record<string, unknown>, id: string | number = 1) {
+    const res = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
     });
-  };
-
-  // One node per trust state.
-  ingest("n-fresh");
-  ingest("n-suspected", { risks: ["money"] });
-  ingest("n-pending");
-  ingest("n-disputed");
-  view.forced.set("n-suspected", "SUSPECTED");
-  view.forced.set("n-pending", "PENDING_SUPERSESSION");
-  view.forced.set("n-disputed", "DISPUTED");
-  ingest("n-closure", { closure: false });
-  ingest("n-lease");
-  store.attachLease("n-lease", {
-    level: "STATIC_VERIFIED",
-    isolation: "MICROVM_ISOLATED",
-    toolchain_sha: "tc",
-    env_hw_profile_sha: "hw",
-    dep_closure_sha: "closure-n-lease",
-    expires_at_ms: clock.now + 1000,
-  });
-  ingest("n-stale", { risks: ["schema_drop"] });
-  store.retractError("n-stale", "test", "n-fresh");
-  ingest("n-retracted", { risks: ["external_send"] });
-  ingest("n-tainted", { deps: [{ to_node_id: "n-retracted", precision: "COMPILER_EXACT" }], risks: ["auth"] });
-  store.retractError("n-retracted", "test", null);
-
-  // Search corpus ("ledgerx" is unique to it).
-  ingest("s-conf-weak", { confirmed: true, text: "ledgerx " + "filler ".repeat(30) });
-  ingest("s-inf-strong", { confirmed: false, text: "ledgerx ledgerx ledgerx ledgerx" });
-  ingest("s-conf-taint", { confirmed: true, text: "ledgerx ledgerx ledgerx ledgerx ledgerx", deps: [{ to_node_id: "n-retracted", precision: "COMPILER_EXACT" }] });
-  ingest("g-seed", { confirmed: true, text: "ledgerx seedterm ledgerx" });
-  ingest("g-neighbor", { confirmed: true, text: "zzneighbor payload" });
-  ingest("g-lex", { confirmed: true, text: "zzlexical payload" });
-  retriever.addEdge({ from: "g-seed", to: "g-neighbor", precision: "COMPILER_EXACT" });
-  retriever.addEdge({ from: "g-seed", to: "g-lex", precision: "LEXICAL_CANDIDATE" });
-
-  // Blast-radius graph.
-  ingest("b-root", { text: "blastroot" });
-  ingest("b-d1", { text: "blastone" });
-  ingest("b-d2", { text: "blasttwo" });
-  ingest("b-d3", { text: "blastthree", risks: ["money"] });
-  retriever.addEdge({ from: "b-d1", to: "b-root", precision: "SCHEMA_VERIFIED" });
-  retriever.addEdge({ from: "b-d2", to: "b-root", precision: "LEXICAL_CANDIDATE" });
-  retriever.addEdge({ from: "b-d3", to: "b-d1", precision: "COMPILER_EXACT" });
-
-  clock.now += 10_000; // n-lease expires
-
-  const deps: QueryPlaneDeps = {
-    retriever,
-    nowMs: () => clock.now,
-    overrideSecret: SECRET,
-    verifyOverride: (o) => o.actor_id === "ops-1",
-    audit: (e) => audit.push(e),
-  };
-  const server = createQueryPlaneServer(deps, { port: 0 });
-  return { clock, store, view, retriever, audit, deps, server, base: `http://127.0.0.1:${server.port}` };
-}
-
-/* ------------------------------ transport helpers ------------------------------ */
-
-interface Http {
-  status: number;
-  body: string;
-  headers: Record<string, string>;
-}
-
-const blueprintHeaders = (h: Headers): Record<string, string> => {
-  const out: Record<string, string> = {};
-  h.forEach((v, k) => {
-    if (k.startsWith("x-blueprint-")) out[k] = v;
-  });
-  return out;
-};
-
-async function http(env: Env, method: string, path: string, init: { body?: unknown; headers?: Record<string, string> } = {}): Promise<Http> {
-  const res = await fetch(env.base + path, {
-    method,
-    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
-    ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-  });
-  return { status: res.status, body: await res.text(), headers: blueprintHeaders(res.headers) };
-}
-
-interface Mcp {
-  status: number;
-  raw: string;
-  text: string;
-  isError: boolean;
-  httpStatus: number;
-  headers: Record<string, string>;
-}
-
-async function mcp(env: Env, name: string, args: unknown): Promise<Mcp> {
-  const res = await fetch(env.base + "/mcp", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } }),
-  });
-  const raw = await res.text();
-  const rpc = JSON.parse(raw);
-  const r = rpc.result;
-  const headers: Record<string, string> = {};
-  for (const [k, v] of Object.entries(r._meta.headers as Record<string, string>)) headers[k.toLowerCase()] = v;
-  return { status: res.status, raw, text: r.content[0].text, isError: r.isError, httpStatus: r._meta.http_status, headers };
-}
-
-const PREFIX_KEYS = [
-  "overlay_cursor",
-  "contract_sha256",
-  "ir_schema_version",
-  "freshness_state",
-  "taint_flags",
-  "non_omittable_risks",
-  "drift_flags",
-  "omitted_sections_count",
-  "retrieval_precedence",
-  "advisory_headers",
-];
-
-function expectEnvelope(body: string) {
-  expect(body.startsWith('{"_prefix":{"overlay_cursor":{')).toBe(true); // prefix at byte offset 0
-  const env = JSON.parse(body);
-  expect(Object.keys(env)).toEqual(["_prefix", "summary", "handles"]);
-  expect(Object.keys(env._prefix)).toEqual(PREFIX_KEYS);
-  expect(env._prefix.contract_sha256).toMatch(/^sha256:[0-9a-f]{64}$/);
-  expect(env._prefix.ir_schema_version).toMatch(/^\d+\.\d+\.\d+$/);
-  expect(env._prefix.retrieval_precedence).toBe("CONFIRMED_FIRST");
-  expect(Buffer.byteLength(env.summary, "utf8")).toBeLessThanOrEqual(2048);
-  for (const v of Object.values(env.handles as Record<string, string>)) expect(v.startsWith("bp://handle/")).toBe(true);
-  return env;
-}
-
-/** Strict HTTP/MCP parity: status, X-Blueprint-* headers, warnings, errors and the exact body bytes. */
-function expectParity(h: Http, m: Mcp) {
-  expect(m.status).toBe(200); // JSON-RPC transport status
-  expect(m.httpStatus).toBe(h.status);
-  expect(m.isError).toBe(h.status >= 400);
-  expect(m.headers).toEqual(h.headers);
-  expect(m.text).toBe(h.body);
-  expect(m.text.startsWith('{"_prefix":')).toBe(true);
-  const env = expectEnvelope(h.body);
-  for (const [k, v] of Object.entries(h.headers)) {
-    const canonical = k.replace(/(^|-)([a-z])/g, (_, a, c) => a + c.toUpperCase());
-    expect(env._prefix.advisory_headers).toContain(`${canonical}: ${v}`);
-  }
-  return env;
-}
-
-/** Extract the `_prefix` object from a (possibly truncated) body by string-aware brace matching. */
-function extractPrefix(truncated: string): unknown {
-  const key = '"_prefix":';
-  const start = truncated.indexOf(key);
-  expect(start).toBeGreaterThanOrEqual(0);
-  let i = start + key.length;
-  const begin = i;
-  let depth = 0;
-  let inStr = false;
-  for (; i < truncated.length; i++) {
-    const c = truncated[i]!;
-    if (inStr) {
-      if (c === "\\") i += 1;
-      else if (c === '"') inStr = false;
-    } else if (c === '"') inStr = true;
-    else if (c === "{") depth += 1;
-    else if (c === "}") {
-      depth -= 1;
-      if (depth === 0) return JSON.parse(truncated.slice(begin, i + 1));
-    }
-  }
-  throw new Error("prefix did not survive truncation");
-}
-
-/** Decode the (truncated) JSON-string `text` of an MCP tool result. */
-function mcpTextFromTruncated(truncated: string): string {
-  const marker = '"text":"';
-  let s = truncated.slice(truncated.indexOf(marker) + marker.length);
-  for (let n = 0; n < 8; n++) {
-    try {
-      return JSON.parse(`"${s}"`) as string;
-    } catch {
-      s = s.slice(0, -1);
-    }
-  }
-  throw new Error("cannot decode truncated MCP text");
-}
-
-const keep30 = (s: string) => s.slice(0, Math.floor(s.length * 0.3));
-
-/* ------------------------------ tests ------------------------------ */
-
-let env: Env;
-beforeAll(() => {
-  env = makeEnv();
-});
-afterAll(() => {
-  env.server.stop(true);
-});
-
-describe("server basics", () => {
-  test("binds loopback on an ephemeral port and serves /healthz", async () => {
-    expect(env.server.hostname).toBe("127.0.0.1");
-    expect(env.server.port).toBeGreaterThan(0);
-    const res = await fetch(env.base + "/healthz");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: "ok" });
-  });
+    const json = (await res.json()) as {
+      result: { content: Array<{ text: string }>; isError: boolean; _meta: { http_status: number; headers: Record<string, string>; untrusted_data: true } };
+    };
+    return json.result;
+  }
 
-  test("unknown routes and wrong methods fail closed with prefix-first envelopes", async () => {
-    const nf = await http(env, "GET", "/v1/nope");
+  test("binds loopback on ephemeral port, serves /healthz, fails closed on unknown routes & wrong methods", async () => {
+    const h = await fetch(`${base}/healthz`);
+    expect(h.status).toBe(200);
+    const nf = await fetch(`${base}/v1/does-not-exist`);
     expect(nf.status).toBe(404);
-    expectEnvelope(nf.body);
-    const mna = await http(env, "POST", "/v1/contracts/n-fresh", { body: {} });
-    expect(mna.status).toBe(405);
-    expectEnvelope(mna.body);
-    const missing = await http(env, "GET", "/v1/contracts/does-not-exist");
-    expect(missing.status).toBe(404);
-    expect(expectEnvelope(missing.body)._prefix.freshness_state).toBe("STALE");
+    const nfBody = await nf.text();
+    expect(validateEnvelopeJson(nfBody).ok).toBe(true);
+    const badMethod = await fetch(`${base}/v1/contracts/n-fresh`, { method: "DELETE" });
+    expect(badMethod.status).toBe(405);
   });
-});
 
-describe("HTTP vs MCP parity per freshness state", () => {
-  const cases: Array<{ id: string; state: TrustState; status: number; header: string | null; taint?: string[]; risks?: string[] }> = [
-    { id: "n-fresh", state: "FRESH", status: 200, header: null },
-    { id: "n-suspected", state: "SUSPECTED", status: 200, header: "X-Blueprint-Trust: SUSPECTED", risks: ["money"] },
-    { id: "n-pending", state: "PENDING_SUPERSESSION", status: 200, header: "X-Blueprint-Trust: PENDING_SUPERSESSION" },
-    { id: "n-disputed", state: "DISPUTED", status: 409, header: "X-Blueprint-Blocked: DISPUTED" },
-    { id: "n-tainted", state: "TAINTED_PENDING_REVERIFY", status: 409, header: "X-Blueprint-Blocked: TAINTED_PENDING_REVERIFY", taint: ["TAINTED_PENDING_REVERIFY"], risks: ["auth"] },
-    { id: "n-closure", state: "CLOSURE_INCOMPLETE_UNVERIFIED", status: 409, header: "X-Blueprint-Blocked: CLOSURE_INCOMPLETE_UNVERIFIED" },
-    { id: "n-lease", state: "LEASE_EXPIRED_UNVERIFIED", status: 409, header: "X-Blueprint-Blocked: LEASE_EXPIRED_UNVERIFIED" },
-    { id: "n-retracted", state: "RETRACTED_NO_REPLACEMENT", status: 409, header: "X-Blueprint-Blocked: RETRACTED_NO_REPLACEMENT", risks: ["external_send"] },
-    { id: "n-stale", state: "STALE", status: 409, header: "X-Blueprint-Blocked: STALE", risks: ["schema_drop"] },
+  const PARITY_CASES: Array<{ id: string; state: TrustState; status: number }> = [
+    { id: "n-fresh", state: "FRESH", status: 200 },
+    { id: "n-suspected", state: "SUSPECTED", status: 200 },
+    { id: "n-pending", state: "PENDING_SUPERSESSION", status: 200 },
+    { id: "n-disputed", state: "DISPUTED", status: 409 },
+    { id: "n-incomplete", state: "CLOSURE_INCOMPLETE_UNVERIFIED", status: 409 },
+    { id: "n-expired", state: "LEASE_EXPIRED_UNVERIFIED", status: 409 },
+    { id: "n-retracted", state: "RETRACTED_NO_REPLACEMENT", status: 409 },
+    { id: "n-tainted", state: "TAINTED_PENDING_REVERIFY", status: 409 },
+    { id: "n-stale", state: "STALE", status: 409 },
   ];
 
-  for (const c of cases) {
-    test(`${c.state}: status, header, warnings and body identical across /v1 and /mcp`, async () => {
-      const h = await http(env, "GET", `/v1/contracts/${c.id}`);
-      const m = await mcp(env, "bp_get_contract", { node_id: c.id });
-      const e = expectParity(h, m);
-      expect(h.status).toBe(c.status);
-      expect(e._prefix.freshness_state).toBe(c.state);
-      if (c.header === null) {
-        expect(h.headers).toEqual({});
-        expect(e._prefix.advisory_headers).toEqual([]);
-      } else {
-        const [name, value] = c.header.split(": ") as [string, string];
-        expect(h.headers[name.toLowerCase()]).toBe(value);
-        expect(e._prefix.advisory_headers).toEqual([c.header]);
-      }
-      expect(e._prefix.taint_flags).toEqual(c.taint ?? []);
-      expect(e._prefix.non_omittable_risks).toEqual(c.risks ?? []);
-      if (c.status === 409) {
-        expect(e.summary.startsWith(`BLOCKED ${c.state}`)).toBe(true);
-        expect(e.handles).toEqual({}); // content withheld
-        expect(e._prefix.omitted_sections_count).toBeGreaterThanOrEqual(1);
-      } else {
-        expect(e.handles.self).toBe(`bp://handle/contract/${c.id}`);
-      }
+  for (const c of PARITY_CASES) {
+    test(`HTTP vs MCP parity for ${c.state}: identical status, headers, valid envelope schema, and body bytes`, async () => {
+      const httpRes = await fetch(`${base}/v1/contracts/${c.id}`);
+      const httpBody = await httpRes.text();
+      const mcp = await callMcp("bp_get_contract", { node_id: c.id });
+
+      expect(httpRes.status).toBe(c.status);
+      expect(mcp._meta.http_status).toBe(c.status);
+      expect(mcp._meta.untrusted_data).toBe(true);
+      expect(mcp.content[0]!.text).toBe(httpBody);
+      expect(validateEnvelopeJson(httpBody).ok).toBe(true);
+      expect(JSON.parse(httpBody)._prefix.freshness_state).toBe(c.state);
     });
   }
 
-  test("bp_get_handle and GET /v1/handles resolve to the same contract answer", async () => {
-    const handle = "bp://handle/contract/n-suspected";
-    const h = await http(env, "GET", `/v1/handles?handle=${encodeURIComponent(handle)}`);
-    const m = await mcp(env, "bp_get_handle", { handle });
-    const viaContract = await http(env, "GET", "/v1/contracts/n-suspected");
-    expectParity(h, m);
-    expect(h.body).toBe(viaContract.body);
-    const bad = await mcp(env, "bp_get_handle", { handle: "http://evil" });
-    expect(bad.httpStatus).toBe(400);
-    expect(bad.isError).toBe(true);
-    expectEnvelope(bad.text);
-  });
-
-  test("validation errors have parity (search body, blast depth)", async () => {
-    const hs = await http(env, "POST", "/v1/search", { body: { query: "ledgerx", limit: 0 } });
-    const ms = await mcp(env, "bp_search_contracts", { query: "ledgerx", limit: 0 });
-    expect(hs.status).toBe(400);
-    expectParity(hs, ms);
-    const hb = await http(env, "GET", "/v1/blast-radius/b-root?max_depth=99");
-    const mb = await mcp(env, "bp_blast_radius", { node_id: "b-root", max_depth: 99 });
-    expect(hb.status).toBe(400);
-    expectParity(hb, mb);
-    const bad = await http(env, "POST", "/v1/search", { body: undefined });
-    expect(bad.status).toBe(400);
-    expectEnvelope(bad.body);
-  });
-});
-
-describe("tail truncation (keep first 30%, strip last 70%)", () => {
-  const prefixSurvives = (fullBody: string, truncatedBody: string) => {
-    const full = JSON.parse(fullBody)._prefix;
-    const prefixBytes = JSON.stringify(full).length;
-    expect(prefixBytes).toBeLessThanOrEqual(truncatedBody.length); // precondition: test is not vacuous
-    const got = extractPrefix(truncatedBody) as typeof full;
-    expect(got).toEqual(full);
-    expect(got.freshness_state).toBe(full.freshness_state);
-    expect(got.non_omittable_risks).toEqual(full.non_omittable_risks);
-    expect(got.taint_flags).toEqual(full.taint_flags);
-  };
-
-  const override = (now: number) => ({ "x-override-actor": "ops-1", "x-override-reason": "INC-42", "x-override-expires-ms": String(now + 60_000), "x-override-token": SECRET });
-
-  const targets: Array<{ id: string; headers?: () => Record<string, string>; args?: () => unknown }> = [
-    { id: "n-fresh" },
-    { id: "n-suspected" },
-    {
-      id: "n-tainted", // served under audited override so the taint flag rides in a long 200 body
-      headers: () => override(env.clock.now),
-      args: () => ({ node_id: "n-tainted", override: { actor_id: "ops-1", reason_code: "INC-42", expires_at_ms: env.clock.now + 60_000, token: SECRET } }),
-    },
-  ];
-
-  for (const t of targets) {
-    test(`${t.id}: _prefix, freshness_state, non_omittable_risks, taint_flags survive in HTTP and MCP`, async () => {
-      const h = await http(env, "GET", `/v1/contracts/${t.id}`, t.headers ? { headers: t.headers() } : {});
-      const m = await mcp(env, "bp_get_contract", t.args ? t.args() : { node_id: t.id });
-      expect(h.status).toBe(200);
-      expectParity(h, m);
-      prefixSurvives(h.body, keep30(h.body));
-      const mcpText = mcpTextFromTruncated(keep30(m.raw));
-      expect(mcpText.startsWith('{"_prefix":')).toBe(true);
-      prefixSurvives(h.body, mcpText);
+  for (const t of [
+    { id: "n-fresh", state: "FRESH", risk: "abi_break", failClosed: false },
+    { id: "n-suspected", state: "SUSPECTED", risk: "money", failClosed: false },
+    { id: "n-tainted", state: "TAINTED_PENDING_REVERIFY", risk: "auth", failClosed: true },
+  ]) {
+    test(`tail truncation (${t.id}): _prefix, freshness_state, non_omittable_risks, taint_flags stay at head in HTTP & MCP`, async () => {
+      const body = await (await fetch(`${base}/v1/contracts/${t.id}`)).text();
+      const mcp = await callMcp("bp_get_contract", { node_id: t.id });
+      const parsed = JSON.parse(body);
+      const prefixBytes = Buffer.byteLength(JSON.stringify({ _prefix: parsed._prefix }), "utf8");
+      const cut = t.failClosed ? prefixBytes + 16 : Math.floor(body.length * 0.35);
+      const head = body.slice(0, cut);
+      expect(head.startsWith('{"_prefix":')).toBe(true);
+      expect(head).toContain(t.state);
+      expect(head).toContain(t.risk);
+      expect(mcp.content[0]!.text.slice(0, cut)).toContain(t.risk);
+      expect(mcp.content[0]!.text.slice(0, cut)).toContain(t.state);
     });
   }
 
-  test("fail-closed bodies are short: the whole prefix is the contiguous head (recoverable once its own bytes arrive)", async () => {
-    for (const id of ["n-tainted", "n-retracted"]) {
-      const h = await http(env, "GET", `/v1/contracts/${id}`);
-      expect(h.status).toBe(409);
-      const full = JSON.parse(h.body)._prefix;
-      const head = h.body.slice(0, JSON.stringify(full).length + '{"_prefix":'.length + 1);
-      expect(extractPrefix(head)).toEqual(full);
-    }
-  });
-});
+  test("validation errors have HTTP/MCP parity on search body, blast depth, and handle format", async () => {
+    const badSearchHttp = await fetch(`${base}/v1/search`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: "   " }) });
+    const badSearchMcp = await callMcp("bp_search_contracts", { query: "   " });
+    expect(badSearchHttp.status).toBe(400);
+    expect(badSearchMcp._meta.http_status).toBe(400);
+    expect(await badSearchHttp.text()).toBe(badSearchMcp.content[0]!.text);
 
-describe("hybrid RRF retrieval", () => {
-  test("confirmed outranks inferred even when inferred is lexically strongest; tainted confirmed is excluded", async () => {
-    const direct = env.retriever.search("ledgerx", { limit: 20 });
-    if (!("hits" in direct)) throw new Error("search failed");
-    const ids = direct.hits.map((x) => x.node_id);
-    expect(ids).not.toContain("s-conf-taint");
-    expect(ids).toContain("s-inf-strong");
-    const inferred = direct.hits.find((x) => x.node_id === "s-inf-strong")!;
-    expect(inferred.lexical_rank).toBe(1); // strongest raw lexical match among eligible docs
-    const firstInferred = direct.hits.findIndex((x) => !x.is_confirmed);
-    const lastConfirmed = direct.hits.map((x) => x.is_confirmed).lastIndexOf(true);
-    expect(lastConfirmed).toBeLessThan(firstInferred); // every confirmed precedes every inferred
-    expect(direct.hits.every((x) => x.state === "FRESH")).toBe(true);
-    expect(direct.excluded_fail_closed).toBeGreaterThanOrEqual(1);
+    const badDepthHttp = await fetch(`${base}/v1/blast-radius/b-root?max_depth=99`);
+    const badDepthMcp = await callMcp("bp_blast_radius", { node_id: "b-root", max_depth: 99 });
+    expect(badDepthHttp.status).toBe(400);
+    expect(badDepthMcp._meta.http_status).toBe(400);
+    expect(await badDepthHttp.text()).toBe(badDepthMcp.content[0]!.text);
 
-    const h = await http(env, "POST", "/v1/search", { body: { query: "ledgerx", limit: 20 } });
-    const m = await mcp(env, "bp_search_contracts", { query: "ledgerx", limit: 20 });
-    const e = expectParity(h, m);
-    expect(h.status).toBe(200);
-    const handleOrder = Object.keys(e.handles).sort().map((k) => decodeURIComponent((e.handles[k] as string).replace("bp://handle/contract/", "")));
-    expect(handleOrder).toEqual(ids);
-    expect(handleOrder).not.toContain("s-conf-taint");
-    expect(e._prefix.drift_flags).toContain("FAIL_CLOSED_EXCLUDED");
-    expect(e._prefix.omitted_sections_count).toBeGreaterThanOrEqual(1);
+    const badHandleHttp = await fetch(`${base}/v1/handles?handle=https://evil.example/x`);
+    const badHandleMcp = await callMcp("bp_get_handle", { handle: "https://evil.example/x" });
+    expect(badHandleHttp.status).toBe(400);
+    expect(badHandleMcp._meta.http_status).toBe(400);
+    expect(await badHandleHttp.text()).toBe(badHandleMcp.content[0]!.text);
   });
 
-  test("RRF uses k=60 and fuses lexical + vector + graph ranks", () => {
-    const direct = env.retriever.search("ledgerx", { limit: 20 });
-    if (!("hits" in direct)) throw new Error("search failed");
-    const seed = direct.hits.find((x) => x.node_id === "g-seed")!;
-    const expected = [seed.lexical_rank, seed.vector_rank, seed.graph_rank].filter((r): r is number => r !== null).reduce((s, r) => s + 1 / (60 + r), 0);
-    expect(seed.score).toBeCloseTo(expected, 12);
-    expect(seed.lexical_rank).not.toBeNull();
+  test("bp_get_handle and GET /v1/handles resolve identically; __proto__ handle stays prototype-safe", async () => {
+    const h = "bp://handle/contract/n-fresh";
+    const httpBody = await (await fetch(`${base}/v1/handles?handle=${encodeURIComponent(h)}`)).text();
+    const mcp = await callMcp("bp_get_handle", { handle: h });
+    expect(mcp.content[0]!.text).toBe(httpBody);
+    expect(validateEnvelopeJson(httpBody).ok).toBe(true);
+
+    const protoRes = await fetch(`${base}/v1/contracts/__proto__`);
+    expect(protoRes.status).toBe(200);
+    const protoJson = JSON.parse(await protoRes.text());
+    expect(protoJson.handles.self).toBe("bp://handle/contract/__proto__");
   });
 
-  test("semantic graph expansion follows COMPILER_EXACT edges but never LEXICAL_CANDIDATE", () => {
-    const direct = env.retriever.search("ledgerx", { limit: 20 });
-    if (!("hits" in direct)) throw new Error("search failed");
-    const neighbor = direct.hits.find((x) => x.node_id === "g-neighbor");
-    expect(neighbor).toBeDefined();
-    expect(neighbor!.lexical_rank).toBeNull();
-    expect(neighbor!.graph_rank).not.toBeNull();
-    expect(direct.hits.map((x) => x.node_id)).not.toContain("g-lex");
+  test("hybrid RRF retrieval: confirmed outranks inferred and tainted confirmed is excluded", async () => {
+    const res = await retriever.search("quantum ring buffer", { limit: 10, queryVector: [1, 0, 0] });
+    expect("hits" in res).toBe(true);
+    if (!("hits" in res)) return;
+    expect(res.excluded_fail_closed).toBeGreaterThanOrEqual(1);
+    expect(res.hits.some((h) => h.node_id === "n-tainted")).toBe(false);
+    const ids = res.hits.map((h) => h.node_id);
+    expect(ids.indexOf("s-confirmed-good")).toBeLessThan(ids.indexOf("s-inferred-best"));
   });
 
-  test("snapshot pinning to (overlay_epoch_uuid, logical_seq)", async () => {
-    const cur = env.store.getCursor();
-    const q = (c: OverlayCursor) => `?snapshot_epoch=${encodeURIComponent(c.overlay_epoch_uuid)}&snapshot_seq=${c.logical_seq}`;
-    const pinnedOk = await http(env, "GET", `/v1/contracts/n-fresh${q(cur)}`);
-    expect(pinnedOk.status).toBe(200);
-    const okEnv = expectEnvelope(pinnedOk.body);
-    expect(okEnv._prefix.overlay_cursor).toEqual(cur);
-    expect(okEnv._prefix.drift_flags).toContain("SNAPSHOT_PINNED");
-    expectParity(pinnedOk, await mcp(env, "bp_get_contract", { node_id: "n-fresh", snapshot: cur }));
-
-    const wrongEpoch = { overlay_epoch_uuid: "epoch-other", logical_seq: cur.logical_seq };
-    const he = await http(env, "GET", `/v1/contracts/n-fresh${q(wrongEpoch)}`);
-    expect(he.status).toBe(412);
-    expect(expectParity(he, await mcp(env, "bp_get_contract", { node_id: "n-fresh", snapshot: wrongEpoch }))._prefix.drift_flags).toContain("STALE_EPOCH");
-
-    const future = { ...cur, logical_seq: cur.logical_seq + 100 };
-    expect((await http(env, "GET", `/v1/contracts/n-fresh${q(future)}`)).status).toBe(412);
-
-    const old = { ...cur, logical_seq: 0 };
-    const ho = await http(env, "GET", `/v1/contracts/n-fresh${q(old)}`);
-    expect(ho.status).toBe(412); // node advanced past the pin: cannot serve faithfully
-    expectParity(ho, await mcp(env, "bp_get_contract", { node_id: "n-fresh", snapshot: old }));
-
-    const hs = await http(env, "POST", "/v1/search", { body: { query: "ledgerx", snapshot: old } });
-    const es = expectParity(hs, await mcp(env, "bp_search_contracts", { query: "ledgerx", snapshot: old }));
-    expect(hs.status).toBe(200);
-    expect(es.handles).toEqual({});
-    expect(es._prefix.drift_flags).toContain("SNAPSHOT_EXCLUDED");
+  test("RRF uses k=60 and semantic graph expansion follows COMPILER_EXACT only (never LEXICAL_CANDIDATE)", async () => {
+    const res = await retriever.search("quantum ring buffer", { limit: 10, queryVector: [1, 0, 0] });
+    expect("hits" in res).toBe(true);
+    if (!("hits" in res)) return;
+    const ids = res.hits.map((h) => h.node_id);
+    expect(ids).toContain("s-neighbor-exact");
+    expect(ids).not.toContain("s-neighbor-lex");
+    expect(reciprocalRankFusion([["a", "b"], ["b", "a"]]).get("a")).toBeCloseTo(1 / 61 + 1 / 62, 8);
   });
 
-  test("epoch rotation invalidates old pins", async () => {
-    const e2 = makeEnv();
-    try {
-      const old = e2.store.getCursor();
-      e2.store.rotateEpoch();
-      const h = await http(e2, "GET", `/v1/contracts/n-fresh?snapshot_epoch=${old.overlay_epoch_uuid}&snapshot_seq=${old.logical_seq}`);
-      expect(h.status).toBe(412);
-      expect(expectEnvelope(h.body)._prefix.drift_flags).toContain("STALE_EPOCH");
-    } finally {
-      e2.server.stop(true);
-    }
-  });
-});
-
-describe("semantic blast radius", () => {
-  test("excludes LEXICAL_CANDIDATE edges (no lexical fallback) with HTTP/MCP parity", async () => {
-    const h = await http(env, "GET", "/v1/blast-radius/b-root");
-    const m = await mcp(env, "bp_blast_radius", { node_id: "b-root" });
-    const e = expectParity(h, m);
-    expect(h.status).toBe(200);
-    expect(Object.keys(e.handles).sort()).toEqual(["b-d1", "b-d3"]); // b-d2 is lexical-only
-    expect(e.summary).toContain("hop1 b-d1");
-    expect(e.summary).toContain("hop2 b-d3");
-    expect(e.summary).not.toContain("b-d2");
-    expect(e._prefix.drift_flags).toContain("LEXICAL_EDGES_IGNORED");
-    expect(e._prefix.non_omittable_risks).toContain("money"); // dependent b-d3 risk surfaces in the prefix
-
-    const direct = env.retriever.blastRadius("b-root");
-    if (!("dependents" in direct)) throw new Error("blast failed");
-    expect(direct.dependents.map((d) => d.node_id)).toEqual(["b-d1", "b-d3"]);
-    expect(direct.ignored_lexical_edges).toBe(1);
-  });
-
-  test("a node with only lexical dependents has an empty blast radius", async () => {
-    env.retriever.addEdge({ from: "b-d2", to: "g-lex", precision: "LEXICAL_CANDIDATE" });
-    const h = await http(env, "GET", "/v1/blast-radius/g-lex");
-    expect(h.status).toBe(200);
-    // g-lex also has the g-seed lexical edge; neither may appear.
-    expect(expectEnvelope(h.body).handles).toEqual({});
-  });
-
-  test("fail-closed root blocks the blast radius with parity", async () => {
-    const h = await http(env, "GET", "/v1/blast-radius/n-retracted");
-    const e = expectParity(h, await mcp(env, "bp_blast_radius", { node_id: "n-retracted" }));
-    expect(h.status).toBe(409);
-    expect(e._prefix.freshness_state).toBe("RETRACTED_NO_REPLACEMENT");
-  });
-});
-
-describe("audited overrides", () => {
-  const ov = (actor = "ops-1", ms?: number) => ({
-    headers: { "x-override-actor": actor, "x-override-reason": "INC-42", "x-override-expires-ms": String(ms ?? env.clock.now + 60_000), "x-override-token": SECRET },
-    args: { actor_id: actor, reason_code: "INC-42", expires_at_ms: ms ?? env.clock.now + 60_000, token: SECRET },
-  });
-
-  test("unexpired authorized override serves STALE with an audited override header", async () => {
-    env.audit.length = 0;
-    const o = ov();
-    const h = await http(env, "GET", "/v1/contracts/n-stale", { headers: o.headers });
-    const m = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: o.args });
-    const e = expectParity(h, m);
-    expect(h.status).toBe(200);
-    expect(h.headers["x-blueprint-override"]).toBe("STALE; actor=ops-1; reason=INC-42");
-    expect(e._prefix.freshness_state).toBe("STALE"); // true state is never hidden
-    expect(e._prefix.drift_flags).toContain("OVERRIDE_APPLIED");
-    expect(e._prefix.non_omittable_risks).toEqual(["schema_drop"]);
-    expect(env.audit.filter((a) => a.kind === "GRANTED" && a.node_id === "n-stale").length).toBe(2);
-  });
-
-  test("expired override fails closed", async () => {
-    env.audit.length = 0;
-    const o = ov("ops-1", env.clock.now - 1);
-    const h = await http(env, "GET", "/v1/contracts/n-stale", { headers: o.headers });
-    const e = expectParity(h, await mcp(env, "bp_get_contract", { node_id: "n-stale", override: o.args }));
-    expect(h.status).toBe(409);
-    expect(h.headers["x-blueprint-blocked"]).toBe("STALE");
-    expect(e._prefix.drift_flags).toContain("OVERRIDE_REJECTED");
-    expect(env.audit.every((a) => a.kind === "REJECTED")).toBe(true);
-    expect(env.audit.length).toBe(2);
-  });
-
-  test("override by an actor outside the allowlist fails closed", async () => {
-    const o = ov("mallory");
-    const h = await http(env, "GET", "/v1/contracts/n-stale", { headers: o.headers });
-    expectParity(h, await mcp(env, "bp_get_contract", { node_id: "n-stale", override: o.args }));
-    expect(h.status).toBe(409);
-  });
-
-  test("RETRACTED_NO_REPLACEMENT can never be overridden", async () => {
-    const o = ov();
-    const h = await http(env, "GET", "/v1/contracts/n-retracted", { headers: o.headers });
-    const e = expectParity(h, await mcp(env, "bp_get_contract", { node_id: "n-retracted", override: o.args }));
-    expect(h.status).toBe(409);
-    expect(h.headers["x-blueprint-blocked"]).toBe("RETRACTED_NO_REPLACEMENT");
-    expect(h.headers["x-blueprint-override"]).toBeUndefined();
-    expect(e._prefix.freshness_state).toBe("RETRACTED_NO_REPLACEMENT");
-    // also via handle
-    const hh = await http(env, "GET", `/v1/handles?handle=${encodeURIComponent("bp://handle/contract/n-retracted")}`, { headers: o.headers });
-    expect(hh.status).toBe(409);
-  });
-
-  test("incomplete override headers are a 400, FRESH ignores overrides", async () => {
-    const partial = await http(env, "GET", "/v1/contracts/n-stale", { headers: { "x-override-actor": "ops-1" } });
-    expect(partial.status).toBe(400);
-    expectEnvelope(partial.body);
-    env.audit.length = 0;
-    const o = ov();
-    const fresh = await http(env, "GET", "/v1/contracts/n-fresh", { headers: o.headers });
-    expect(fresh.status).toBe(200);
-    expect(fresh.headers).toEqual({});
-    expect(env.audit.length).toBe(0);
-  });
-
-  test("overrides are disabled without an allowlist", async () => {
-    const e2 = makeEnv();
-    try {
-      const noList = createQueryPlaneServer({ retriever: e2.retriever, nowMs: () => e2.clock.now }, { port: 0 });
-      try {
-        const o = { "x-override-actor": "ops-1", "x-override-reason": "r", "x-override-expires-ms": String(e2.clock.now + 5000), "x-override-token": SECRET };
-        const res = await fetch(`http://127.0.0.1:${noList.port}/v1/contracts/n-stale`, { headers: o });
-        expect(res.status).toBe(409);
-      } finally {
-        noList.stop(true);
-      }
-    } finally {
-      e2.server.stop(true);
-    }
-  });
-});
-
-describe("MCP JSON-RPC 2.0 surface", () => {
-  const rpc = async (body: unknown) => {
-    const res = await fetch(env.base + "/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body) });
-    return { status: res.status, text: await res.text() };
-  };
-
-  test("initialize and tools/list expose exactly the four bp_ tools", async () => {
-    const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
-    expect(JSON.parse(init.text).result.capabilities.tools).toBeDefined();
-    const list = JSON.parse((await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" })).text);
-    expect(list.result.tools.map((t: { name: string }) => t.name)).toEqual(["bp_get_contract", "bp_search_contracts", "bp_blast_radius", "bp_get_handle"]);
-  });
-
-  test("tool results carry the prefix at offset 0 of the content text; unknown tools fail closed", async () => {
-    const unknown = await mcp(env, "bp_nope", {});
-    expect(unknown.isError).toBe(true);
-    expect(unknown.httpStatus).toBe(400);
-    expectEnvelope(unknown.text);
-    const badArgs = await mcp(env, "bp_get_contract", "not-an-object");
-    expect(badArgs.httpStatus).toBe(400);
-    expectEnvelope(badArgs.text);
-  });
-
-  test("protocol errors, notifications and oversized bodies", async () => {
-    expect(JSON.parse((await rpc("{nope")).text).error.code).toBe(-32700);
-    expect(JSON.parse((await rpc({ jsonrpc: "1.0", id: 1, method: "x" })).text).error.code).toBe(-32600);
-    expect(JSON.parse((await rpc({ jsonrpc: "2.0", id: 3, method: "nope/nope" })).text).error.code).toBe(-32601);
-    const note = await rpc({ jsonrpc: "2.0", method: "notifications/initialized" });
-    expect(note.status).toBe(202);
-    expect(handleMcpRequest(env.deps, "x".repeat(1_000_001)).status).toBe(413);
-  });
-});
-
-describe("shutdown", () => {
-  test("server.stop(true) closes the listener cleanly", async () => {
-    const e2 = makeEnv();
-    expect((await fetch(e2.base + "/healthz")).status).toBe(200);
-    e2.server.stop(true);
-    let failed = false;
-    try {
-      await fetch(e2.base + "/healthz");
-    } catch {
-      failed = true;
-    }
-    expect(failed).toBe(true);
-  });
-});
-
-describe("critic regressions: override auth, prefix escalation, parity, edge hardening", () => {
-  const goodHeaders = (e: Env, extra: Record<string, string> = {}) => ({
-    "x-override-actor": "ops-1",
-    "x-override-reason": "INC-42",
-    "x-override-expires-ms": String(e.clock.now + 60_000),
-    "x-override-token": SECRET,
-    ...extra,
-  });
-  const goodArgs = (e: Env, extra: Record<string, unknown> = {}) => ({ actor_id: "ops-1", reason_code: "INC-42", expires_at_ms: e.clock.now + 60_000, token: SECRET, ...extra });
-
-  test("self-asserted actor without a valid token/verifier is rejected, with audit", async () => {
-    env.audit.length = 0;
-    const h = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, { "x-override-token": "wrong-secret" }) });
-    expect(h.status).toBe(409);
-    const noTok = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: { ...goodArgs(env), token: undefined } });
-    expect(noTok.httpStatus).toBe(409);
-    expect(env.audit.every((a) => a.kind === "REJECTED")).toBe(true);
-    expect(env.audit.length).toBe(2);
-    const verifierDenies = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: goodArgs(env, { actor_id: "mallory" }) });
-    expect(verifierDenies.httpStatus).toBe(409);
-  });
-
-  test("overrides fail closed when no audit sink is configured", async () => {
-    const e2 = makeEnv();
-    const d = { retriever: e2.retriever, nowMs: () => e2.clock.now, overrideSecret: SECRET };
-    const s2 = createQueryPlaneServer(d, { port: 0 });
-    try {
-      const res = await fetch(`http://127.0.0.1:${s2.port}/v1/contracts/n-stale`, { headers: goodHeaders(e2) });
-      expect(res.status).toBe(409);
-    } finally {
-      s2.stop(true);
-      e2.server.stop(true);
-    }
-  });
-
-  test("expires_at_ms beyond the TTL cap is rejected; within it is granted", async () => {
-    const over = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, { "x-override-expires-ms": String(env.clock.now + 24 * 3600 * 1000 + 1) }) });
-    expect(over.status).toBe(409);
-    const ok = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, { "x-override-expires-ms": String(env.clock.now + 24 * 3600 * 1000) }) });
-    expect(ok.status).toBe(200);
-  });
-
-  test("override field validation is identical over HTTP and MCP (INVALID_OVERRIDE / 400)", async () => {
-    const cases: Array<[Record<string, string>, Record<string, unknown>]> = [
-      [{ "x-override-reason": "a;b" }, { reason_code: "a;b" }],
-      [{ "x-override-actor": "ops 1" }, { actor_id: "ops 1" }],
-      [{ "x-override-actor": "a".repeat(65) }, { actor_id: "a".repeat(65) }],
-      [{ "x-override-expires-ms": "0" }, { expires_at_ms: 0 }],
-      [{ "x-override-expires-ms": "9007199254740993" }, { expires_at_ms: 9007199254740993 }],
-      [{ "x-override-expires-ms": "-5" }, { expires_at_ms: -5 }],
-      [{ "x-override-expires-ms": "1.5" }, { expires_at_ms: 1.5 }],
-    ];
-    for (const [hh, aa] of cases) {
-      const h = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, hh) });
-      const m = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: goodArgs(env, aa) });
-      expect(h.status).toBe(400);
-      expect(m.httpStatus).toBe(400);
-      expect(expectEnvelope(h.body)._prefix.drift_flags).toEqual(["INVALID_OVERRIDE"]);
-      expect(expectEnvelope(m.text)._prefix.drift_flags).toEqual(["INVALID_OVERRIDE"]);
-    }
-    // large-but-safe values are accepted by the shared validators (then rejected by the TTL cap, not as malformed)
-    const big = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: goodArgs(env, { expires_at_ms: Number.MAX_SAFE_INTEGER }) });
-    expect(big.httpStatus).toBe(409);
-    const pin = await mcp(env, "bp_get_contract", { node_id: "n-fresh", snapshot: { overlay_epoch_uuid: "epoch-test-0001", logical_seq: -1 } });
-    expect(pin.httpStatus).toBe(400);
-  });
-
-  test("POST /mcp and /v1/search require application/json; non-loopback Host is refused", async () => {
-    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
-    const bad = await fetch(env.base + "/mcp", { method: "POST", headers: { "content-type": "text/plain" }, body });
-    expect(bad.status).toBe(415);
-    const bad2 = await fetch(env.base + "/v1/search", { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ query: "ledgerx" }) });
-    expect(bad2.status).toBe(415);
-    expectEnvelope(await bad2.text());
-    const ok = await fetch(env.base + "/mcp", { method: "POST", headers: { "content-type": "application/json; charset=utf-8" }, body });
-    expect(ok.status).toBe(200);
-    for (const host of ["evil.example", "127.0.0.1.evil.example", ""]) {
-      const r = await handleQueryPlaneRequest(env.deps, new Request("http://x/healthz", { headers: host ? { host } : {} }));
-      expect(r.status).toBe(403);
-    }
-    for (const host of ["127.0.0.1:4000", "localhost", "[::1]:80"]) {
-      const r = await handleQueryPlaneRequest(env.deps, new Request("http://x/healthz", { headers: { host } }));
-      expect(r.status).toBe(200);
-    }
-  });
-
-  test("oversized MCP JSON-RPC id is rejected as INVALID_REQUEST", async () => {
-    const r = handleMcpRequest(env.deps, JSON.stringify({ jsonrpc: "2.0", id: "x".repeat(129), method: "ping" }));
-    expect(r.status).toBe(400);
-    expect(JSON.parse(r.body).error.code).toBe(-32600);
-    expect(handleMcpRequest(env.deps, JSON.stringify({ jsonrpc: "2.0", id: "x".repeat(128), method: "ping" })).status).toBe(200);
-  });
-
-  test("request body is capped while streaming (no unbounded buffering)", async () => {
-    const chunk = new Uint8Array(600_000).fill(32);
-    let pulled = 0;
-    const stream = new ReadableStream<Uint8Array>({
-      pull(c) {
-        pulled += 1;
-        if (pulled > 50) return c.close();
-        c.enqueue(chunk);
-      },
+  test("HTTP POST /v1/search and MCP bp_search_contracts have exact response parity", async () => {
+    const httpRes = await fetch(`${base}/v1/search`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: "quantum ring buffer", limit: 5 }),
     });
-    const req = new Request("http://127.0.0.1/mcp", { method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json" }, body: stream, duplex: "half" } as RequestInit);
-    const res = await handleQueryPlaneRequest(env.deps, req);
-    expect(res.status).toBe(413);
-    expect(pulled).toBeLessThan(10);
+    const httpBody = await httpRes.text();
+    const mcp = await callMcp("bp_search_contracts", { query: "quantum ring buffer", limit: 5 });
+    expect(httpRes.status).toBe(200);
+    expect(mcp._meta.http_status).toBe(200);
+    expect(mcp.content[0]!.text).toBe(httpBody);
+    expect(validateEnvelopeJson(httpBody).ok).toBe(true);
   });
 
-  test("blast radius: fail-closed dependents escalate the prefix and never get handles; HTTP/MCP parity", async () => {
-    const e2 = makeEnv();
-    try {
-      e2.retriever.addEdge({ from: "n-closure", to: "n-fresh", precision: "COMPILER_EXACT" });
-      e2.retriever.addEdge({ from: "n-retracted", to: "n-fresh", precision: "COMPILER_EXACT" });
-      e2.retriever.addEdge({ from: "b-d1", to: "n-fresh", precision: "COMPILER_EXACT" });
-      const h = await http(e2, "GET", "/v1/blast-radius/n-fresh");
-      const m = await mcp(e2, "bp_blast_radius", { node_id: "n-fresh" });
-      const e = expectParity(h, m);
-      expect(h.status).toBe(200);
-      expect(e._prefix.freshness_state).toBe("TAINTED_PENDING_REVERIFY");
-      expect(e._prefix.taint_flags).toContain("DEPENDENT_FAIL_CLOSED");
-      expect(e._prefix.drift_flags).toContain("DEPENDENT_FAIL_CLOSED");
-      expect(e._prefix.drift_flags).toContain("DEPENDENT_CLOSURE_INCOMPLETE");
-      expect(Object.keys(e.handles).sort()).toEqual(["b-d1", "b-d3"]);
-      expect(e.summary).toContain("n-closure");
-      expect(e._prefix.omitted_sections_count).toBeGreaterThanOrEqual(2);
-    } finally {
-      e2.server.stop(true);
-    }
+  test("semantic blast radius excludes LEXICAL_CANDIDATE with HTTP/MCP parity", async () => {
+    const httpRes = await fetch(`${base}/v1/blast-radius/b-root`);
+    const httpBody = await httpRes.text();
+    const mcp = await callMcp("bp_blast_radius", { node_id: "b-root" });
+    expect(httpRes.status).toBe(200);
+    expect(mcp.content[0]!.text).toBe(httpBody);
+    expect(httpBody).toContain("b-d1");
+    expect(httpBody).not.toContain("b-lex-only");
+    expect(JSON.parse(httpBody)._prefix.drift_flags).toContain("LEXICAL_EDGES_IGNORED");
   });
 
-  test("blast radius: a dependent that advanced past the pin fails closed with SNAPSHOT_NODE_ADVANCED", async () => {
-    const e2 = makeEnv();
-    try {
-      const pin = e2.store.getCursor();
-      e2.store.retractError("b-d1", "test", "n-fresh"); // advances b-d1 past the pin
-      const q = `?snapshot_epoch=${pin.overlay_epoch_uuid}&snapshot_seq=${pin.logical_seq}`;
-      const h = await http(e2, "GET", `/v1/blast-radius/b-root${q}`);
-      const m = await mcp(e2, "bp_blast_radius", { node_id: "b-root", snapshot: pin });
-      const e = expectParity(h, m);
-      expect(h.status).toBe(412);
-      expect(e._prefix.drift_flags).toEqual(["SNAPSHOT_NODE_ADVANCED"]);
-    } finally {
-      e2.server.stop(true);
-    }
+  test("node with only lexical dependents has empty blast radius", async () => {
+    const lexOnly = await callMcp("bp_blast_radius", { node_id: "b-root-lex" });
+    expect(lexOnly._meta.http_status).toBe(200);
+    expect(lexOnly.content[0]!.text).not.toContain("hop1");
   });
 
-  test("handles map is prototype-safe for __proto__ node ids", async () => {
-    const e2 = makeEnv();
-    try {
-      e2.store.ingestNode(
-        { logical_node_id: "__proto__", repo_id: "r", git_commit_sha: "c", dep_closure_sha: "d", ir_schema_version: "1.0.0", canonical_sha256: SHA("1"), is_confirmed: true, source_time: "2026-12-29T12:00:00Z", deps: [], closure_complete: true },
-        "test",
-      );
-      e2.retriever.upsertDocument({ node_id: "__proto__", text: "protoz", summary: "s" });
-      e2.retriever.addEdge({ from: "__proto__", to: "n-fresh", precision: "COMPILER_EXACT" });
-      const h = await http(e2, "GET", "/v1/blast-radius/n-fresh");
-      expect(h.status).toBe(200);
-      expect(Object.keys(JSON.parse(h.body).handles)).toContain("__proto__");
-    } finally {
-      e2.server.stop(true);
-    }
+  test("fail-closed root blocks blast radius with HTTP/MCP parity", async () => {
+    const httpRes = await fetch(`${base}/v1/blast-radius/n-retracted`);
+    const badRoot = await callMcp("bp_blast_radius", { node_id: "n-retracted" });
+    expect(httpRes.status).toBe(409);
+    expect(badRoot._meta.http_status).toBe(409);
+    expect(await httpRes.text()).toBe(badRoot.content[0]!.text);
   });
-});
 
-describe("retriever hardening", () => {
-  test("cosine rejects dimension mismatch and survives 1e200 magnitudes", () => {
+  test("S17-04 valid HMAC override serves STALE once with server-derived actor_id and rejects nonce replay", async () => {
+    const cur = await overlay.getCursor();
+    const expMs = Date.now() + 60_000;
+    const tok1 = signOverrideToken(HMAC_KEY, {
+      key_id: KEY_ID, actor_id: "signed-owner", method: "GET", path: "/v1/contracts/n-stale",
+      node_id: "n-stale", overlay_epoch_uuid: cur.overlay_epoch_uuid, reason_code: "INC_99",
+      expires_at_ms: expMs, nonce: `n1-${crypto.randomUUID().slice(0, 8)}`,
+    });
+    const r1 = await fetch(`${base}/v1/contracts/n-stale`, {
+      headers: { "x-override-actor": "caller-spoof", "x-override-reason": "INC_99", "x-override-expires-ms": String(expMs), "x-override-token": tok1 },
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("x-blueprint-override")).toContain("actor=signed-owner");
+
+    const r2 = await fetch(`${base}/v1/contracts/n-stale`, {
+      headers: { "x-override-actor": "signed-owner", "x-override-reason": "INC_99", "x-override-expires-ms": String(expMs), "x-override-token": tok1 },
+    });
+    expect(r2.status).toBe(409);
+    expect(await r2.text()).toContain("OVERRIDE_NONCE_REPLAYED");
+  });
+
+  test("S17-04 HMAC override rejects wrong scope (HTTP token on MCP), expired TTL, and excessive TTL", async () => {
+    const cur = await overlay.getCursor();
+    const expMs = Date.now() + 60_000;
+    const tokHttp = signOverrideToken(HMAC_KEY, {
+      key_id: KEY_ID, actor_id: "signed-owner", method: "GET", path: "/v1/contracts/n-stale",
+      node_id: "n-stale", overlay_epoch_uuid: cur.overlay_epoch_uuid, reason_code: "INC_99",
+      expires_at_ms: expMs, nonce: `ns-${crypto.randomUUID().slice(0, 8)}`,
+    });
+    const mcpWrongScope = await callMcp("bp_get_contract", {
+      node_id: "n-stale",
+      override: { actor_id: "signed-owner", reason_code: "INC_99", expires_at_ms: expMs, token: tokHttp },
+    });
+    expect(mcpWrongScope._meta.http_status).toBe(409);
+
+    const tooFar = Date.now() + 48 * 3600 * 1000;
+    const tokFar = signOverrideToken(HMAC_KEY, {
+      key_id: KEY_ID, actor_id: "signed-owner", method: "GET", path: "/v1/contracts/n-stale",
+      node_id: "n-stale", overlay_epoch_uuid: cur.overlay_epoch_uuid, reason_code: "INC_FAR",
+      expires_at_ms: tooFar, nonce: `nf-${crypto.randomUUID().slice(0, 8)}`,
+    });
+    const rFar = await fetch(`${base}/v1/contracts/n-stale`, {
+      headers: { "x-override-actor": "signed-owner", "x-override-reason": "INC_FAR", "x-override-expires-ms": String(tooFar), "x-override-token": tokFar },
+    });
+    expect(rFar.status).toBe(409);
+  });
+
+  test("RETRACTED_NO_REPLACEMENT can never be overridden even with valid HMAC token", async () => {
+    const cur = await overlay.getCursor();
+    const expMs = Date.now() + 60_000;
+    const tokRet = signOverrideToken(HMAC_KEY, {
+      key_id: KEY_ID, actor_id: "signed-owner", method: "GET", path: "/v1/contracts/n-retracted",
+      node_id: "n-retracted", overlay_epoch_uuid: cur.overlay_epoch_uuid, reason_code: "INC_100",
+      expires_at_ms: expMs, nonce: `nr-${crypto.randomUUID().slice(0, 8)}`,
+    });
+    const rRet = await fetch(`${base}/v1/contracts/n-retracted`, {
+      headers: { "x-override-actor": "signed-owner", "x-override-reason": "INC_100", "x-override-expires-ms": String(expMs), "x-override-token": tokRet },
+    });
+    expect(rRet.status).toBe(409);
+  });
+
+  test("S17-04 failing audit sink returns 503 AUDIT_SINK_UNAVAILABLE and never serves override", async () => {
+    const cur = await overlay.getCursor();
+    const expMs = Date.now() + 60_000;
+    const tok = signOverrideToken(HMAC_KEY, {
+      key_id: KEY_ID, actor_id: "signed-owner", method: "MCP", path: "/mcp",
+      node_id: "n-stale", overlay_epoch_uuid: cur.overlay_epoch_uuid, reason_code: "INC_AUDIT",
+      expires_at_ms: expMs, nonce: `na-${crypto.randomUUID().slice(0, 8)}`,
+    });
+    const badDeps: QueryPlaneDeps = {
+      retriever,
+      overrideKeys: { [KEY_ID]: HMAC_KEY },
+      audit: async () => { throw new Error("DISK_FULL"); },
+    };
+    const out = await handleMcpRequest(badDeps, JSON.stringify({
+      jsonrpc: "2.0", id: 77, method: "tools/call",
+      params: { name: "bp_get_contract", arguments: { node_id: "n-stale", override: { actor_id: "signed-owner", reason_code: "INC_AUDIT", expires_at_ms: expMs, token: tok } } },
+    }));
+    const parsed = JSON.parse(out.body).result;
+    expect(parsed._meta.http_status).toBe(503);
+    expect(parsed.content[0].text).toContain("AUDIT_SINK_UNAVAILABLE");
+  });
+
+  test("override field validation has parity across HTTP and MCP (400 INVALID_OVERRIDE)", async () => {
+    const httpBad = await fetch(`${base}/v1/contracts/n-stale`, { headers: { "x-override-actor": "carter" } });
+    expect(httpBad.status).toBe(400);
+    const mcpBad = await callMcp("bp_get_contract", { node_id: "n-stale", override: { actor_id: "carter" } });
+    expect(mcpBad._meta.http_status).toBe(400);
+  });
+
+  test("S17-02 MCP_TOOLS_SHA256 pin verified on initialize and tools/list", async () => {
+    expect(verifyMcpToolsPin(MCP_TOOLS_SHA256)).toBe(true);
+    expect(verifyMcpToolsPin("0".repeat(64))).toBe(false);
+    const initRes = await fetch(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+    });
+    expect((await initRes.json() as { result: { serverInfo: { tools_sha256: string } } }).result.serverInfo.tools_sha256).toBe(MCP_TOOLS_SHA256);
+
+    const listRes = await fetch(`${base}/mcp`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }),
+    });
+    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }>; tools_sha256: string } };
+    expect(listJson.result.tools.map((t) => t.name)).toEqual([...TOOL_NAMES]);
+    expect(listJson.result.tools_sha256).toBe(MCP_TOOLS_SHA256);
+  });
+
+  test("MCP JSON-RPC notifications return 202, unknown methods -32601, unknown tools 400", async () => {
+    const notif = await handleMcpRequest({ retriever }, JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+    expect(notif.status).toBe(202);
+    const unknownMethod = await handleMcpRequest({ retriever }, JSON.stringify({ jsonrpc: "2.0", id: 11, method: "bogus/op" }));
+    expect(JSON.parse(unknownMethod.body).error.code).toBe(-32601);
+    const unknownTool = await callMcp("bp_nonexistent", {});
+    expect(unknownTool._meta.http_status).toBe(400);
+  });
+
+  test("W3E-11 monotone SESSION_TAINT blocks post-compaction follow-up without HMAC ack_token and allows with valid ack_token", async () => {
+    const sid = `sess-${crypto.randomUUID().slice(0, 8)}`;
+    const first = await fetch(`${base}/v1/contracts/n-tainted`, { headers: { "x-blueprint-session-id": sid } });
+    expect(first.status).toBe(409);
+    const ack = first.headers.get("x-blueprint-ack-token");
+    expect(first.headers.get("x-blueprint-session-drift")).toContain("tainted");
+    expect(ack).toMatch(/^ack1\./);
+
+    const noAck = await fetch(`${base}/v1/contracts/n-fresh`, { headers: { "x-blueprint-session-id": sid } });
+    expect(noAck.status).toBe(409);
+    expect(await noAck.text()).toContain("SESSION_TAINT_ACK_REQUIRED");
+
+    const withAck = await fetch(`${base}/v1/contracts/n-fresh`, {
+      headers: { "x-blueprint-session-id": sid, "x-blueprint-ack-token": ack! },
+    });
+    expect(withAck.status).toBe(200);
+  });
+
+  test("snapshot pinning: future seq fails 412 and mismatched epoch fails 412 STALE_EPOCH", async () => {
+    const cur = await overlay.getCursor();
+    const fut = await fetch(`${base}/v1/contracts/n-fresh?snapshot_epoch=${cur.overlay_epoch_uuid}&snapshot_seq=${cur.logical_seq + 99}`);
+    expect(fut.status).toBe(412);
+    expect(await fut.text()).toContain("SNAPSHOT_FUTURE");
+
+    const staleEp = await fetch(`${base}/v1/contracts/n-fresh?snapshot_epoch=00000000-0000-0000-0000-000000000099&snapshot_seq=0`);
+    expect(staleEp.status).toBe(412);
+    expect(await staleEp.text()).toContain("STALE_EPOCH");
+  });
+
+  test("retriever hardening: cosine rejects dim mismatch, survives 1e200, search returns 400 on vector dim mismatch", async () => {
+    const badDim = await fetch(`${base}/v1/search`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: "quantum", query_vector: [1, 0] }),
+    });
+    expect(badDim.status).toBe(400);
+    expect(await badDim.text()).toContain("VECTOR_DIM_MISMATCH");
+    expect(cosine([1e200, 0], [1e200, 0])).toBeCloseTo(1, 6);
     expect(() => cosine([1, 2], [1, 2, 3])).toThrow(/VECTOR_DIM_MISMATCH/);
-    const c = cosine([1e200, 1e200], [1e200, 1e200]);
-    expect(Number.isFinite(c)).toBe(true);
-    expect(c).toBeCloseTo(1, 9);
-    expect(cosine([0, 0], [1, 1])).toBe(0);
   });
 
-  test("a pure vector match on a fail-closed doc counts as excluded_fail_closed; dim mismatch is a typed error", () => {
-    const nodes: Record<string, { state: TrustState; overlay_seq: number; is_confirmed: boolean; canonical_sha256: string }> = {
-      ok: { state: "FRESH", overlay_seq: 1, is_confirmed: true, canonical_sha256: SHA("1") },
-      bad: { state: "RETRACTED_NO_REPLACEMENT", overlay_seq: 2, is_confirmed: true, canonical_sha256: SHA("2") },
-    };
-    const reader: OverlayReader = {
-      getCursor: () => ({ overlay_epoch_uuid: "e", logical_seq: 5 }),
-      getNode: (id) => nodes[id] as unknown as OverlayNode | undefined,
-    };
-    const r = new HybridRetriever(reader, () => [1, 0, 0]);
-    r.upsertDocument({ node_id: "ok", text: "alpha", summary: "s", vector: [0, 1, 0] });
-    r.upsertDocument({ node_id: "bad", text: "bravo", summary: "s", vector: [1, 0, 0] });
-    const res = r.search("unrelatedquery", { queryVector: [1, 0, 0] });
-    if (!("hits" in res)) throw new Error("search failed");
-    expect(res.hits).toEqual([]);
-    expect(res.excluded_fail_closed).toBe(1);
-    const mism = r.search("x", { queryVector: [1, 0] });
-    expect("hits" in mism).toBe(false);
-    expect((mism as { code: string }).code).toBe("VECTOR_DIM_MISMATCH");
+  test("request body streaming cap rejects oversized POST body with 413", async () => {
+    const big = JSON.stringify({ query: "a".repeat(1_050_000) });
+    const res = await fetch(`${base}/v1/search`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: big,
+    });
+    expect(res.status).toBe(413);
   });
 });

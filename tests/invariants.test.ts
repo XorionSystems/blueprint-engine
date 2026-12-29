@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { SQL } from "bun";
 import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
 import {
-  FetchTicketLimiter,
+  PgFetchTicketLimiter,
   canAutoPromoteR0DigestBump,
   canPromoteCanaryToStable,
   canSourceTierSetFresh,
@@ -9,102 +10,117 @@ import {
   handleAdvisoryScanResult,
   resolveMaxOfMinFixes,
 } from "../packages/grounding/src/policy.ts";
-import {
-  OverlayStore,
-  evaluateIsolationGate,
-  evaluateNonPassReceipt,
-} from "../packages/overlay/src/store.ts";
+import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
 import {
   evaluateReadContract,
   rankEligibleCandidates,
   serializePrefixSafeEnvelope,
 } from "../packages/query-plane/src/envelope.ts";
+import { evaluateIsolationGate, evaluateNonPassReceipt } from "../packages/shared/src/receipt-policy.ts";
 
-const baseNode = (id: string, sha = "sha-1", deps: Array<{ to_node_id: string; precision: "COMPILER_EXACT" }> = []) => ({
+const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
+
+const uniq = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+const hex64 = (seed: string) => `sha256:${seed.replace(/[^0-9a-f]/g, "a").padEnd(64, "0").slice(0, 64)}`;
+
+const baseNode = (id: string, sha = "1111", deps: Array<{ to_node_id: string; precision: "COMPILER_EXACT" }> = []) => ({
   logical_node_id: id,
   repo_id: "demo-repo",
   git_commit_sha: sha,
   dep_closure_sha: `closure-${sha}`,
   ir_schema_version: "1.0.0",
-  canonical_sha256: `sha256:${"a".repeat(64)}`,
+  canonical_sha256: hex64(`${id.replace(/[^0-9a-f]/g, "")}${sha}`),
   is_confirmed: true,
   source_time: "2026-12-29T12:00:00Z",
   deps,
   closure_complete: true,
 });
 
-describe("OverlayStore invariants (Wave 4)", () => {
-  test("cross-plane CAS rejects stale overlay_epoch_uuid after PITR rotation", () => {
-    const store = new OverlayStore();
-    const oldCursor = store.getCursor();
-    store.rotateEpoch();
+describe("OverlayStore live PG16 invariants", () => {
+  let store: PgOverlayStore;
+  let limiterSql: SQL;
 
-    const res = store.commitWithCrossPlaneCas({
+  beforeAll(async () => {
+    store = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
+    limiterSql = new SQL(OVERLAY_URL);
+    await store.rotateEpoch("invariants-init");
+  });
+
+  afterAll(async () => {
+    await store.close();
+    await limiterSql.close();
+  });
+
+  test("cross-plane CAS rejects stale overlay_epoch_uuid after PITR rotation", async () => {
+    const oldCursor = await store.getCursor();
+    await store.rotateEpoch("test-pitr");
+
+    const res = await store.commitWithCrossPlaneCas({
       expected_cursor: oldCursor,
       expected_dep_shas: {},
-      node: baseNode("n1"),
+      node: baseNode(uniq("inv-n1")),
       actor_id: "agent-1",
     });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe("STALE_EPOCH");
   });
 
-  test("cross-plane CAS rejects logical_seq mismatch within same epoch", () => {
-    const store = new OverlayStore();
-    const staleCursor = store.getCursor();
-    store.ingestNode(baseNode("n1"), "ingester");
+  test("cross-plane CAS rejects logical_seq mismatch within same epoch", async () => {
+    const staleCursor = await store.getCursor();
+    await store.ingestNode(baseNode(uniq("inv-n1")), "ingester");
 
-    const res = store.commitWithCrossPlaneCas({
+    const res = await store.commitWithCrossPlaneCas({
       expected_cursor: staleCursor,
       expected_dep_shas: {},
-      node: baseNode("n2"),
+      node: baseNode(uniq("inv-n2")),
       actor_id: "agent-1",
     });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe("CAS_CONFLICT");
   });
 
-  test("RETRACTS_ERROR reverse-transitively taints dependents AND blocks new ingest referencing tainted ancestor", () => {
-    const store = new OverlayStore();
-    store.ingestNode(baseNode("root"), "ingester");
-    store.ingestNode(baseNode("mid", "sha-2", [{ to_node_id: "root", precision: "COMPILER_EXACT" }]), "ingester");
-    store.ingestNode(baseNode("leaf", "sha-3", [{ to_node_id: "mid", precision: "COMPILER_EXACT" }]), "ingester");
+  test("RETRACTS_ERROR reverse-transitively taints dependents AND blocks new ingest referencing tainted ancestor", async () => {
+    const r = uniq("inv-root");
+    const m = uniq("inv-mid");
+    const l = uniq("inv-leaf");
+    const late = uniq("inv-late");
+    await store.ingestNode(baseNode(r, "aa01"), "ingester");
+    await store.ingestNode(baseNode(m, "aa02", [{ to_node_id: r, precision: "COMPILER_EXACT" }]), "ingester");
+    await store.ingestNode(baseNode(l, "aa03", [{ to_node_id: m, precision: "COMPILER_EXACT" }]), "ingester");
 
-    const tainted = store.retractError("root", "owner");
-    expect(tainted.sort()).toEqual(["leaf", "mid"]);
-    expect(store.getEffectiveState("root")).toBe("RETRACTED_NO_REPLACEMENT");
-    expect(store.getEffectiveState("mid")).toBe("TAINTED_PENDING_REVERIFY");
-    expect(store.getEffectiveState("leaf")).toBe("TAINTED_PENDING_REVERIFY");
+    const tainted = await store.retractError(r, "owner");
+    expect(tainted.sort()).toEqual([l, m].sort());
+    expect(await store.getEffectiveState(r)).toBe("RETRACTED_NO_REPLACEMENT");
+    expect(await store.getEffectiveState(m)).toBe("TAINTED_PENDING_REVERIFY");
+    expect(await store.getEffectiveState(l)).toBe("TAINTED_PENDING_REVERIFY");
 
-    const late = store.ingestNode(
-      baseNode("late", "sha-4", [{ to_node_id: "root", precision: "COMPILER_EXACT" }]),
+    const lateNode = await store.ingestNode(
+      baseNode(late, "aa04", [{ to_node_id: r, precision: "COMPILER_EXACT" }]),
       "ingester",
     );
-    expect(late.state).toBe("TAINTED_PENDING_REVERIFY");
+    expect(lateNode.state).toBe("TAINTED_PENDING_REVERIFY");
   });
 
-  test("incomplete closure fails closed to CLOSURE_INCOMPLETE_UNVERIFIED", () => {
-    const store = new OverlayStore();
-    const n = store.ingestNode({ ...baseNode("incomplete"), closure_complete: false }, "ingester");
+  test("incomplete closure fails closed to CLOSURE_INCOMPLETE_UNVERIFIED", async () => {
+    const n = await store.ingestNode({ ...baseNode(uniq("inv-inc")), closure_complete: false }, "ingester");
     expect(n.state).toBe("CLOSURE_INCOMPLETE_UNVERIFIED");
   });
 
-  test("inline authoritative UTC lease expiry demotes node without async sweeper", () => {
-    let nowMs = 1_000_000;
-    const store = new OverlayStore(() => nowMs);
-    store.ingestNode(baseNode("n1"), "ingester");
-    store.attachLease("n1", {
+  test("inline authoritative Postgres UTC clock lease expiry demotes node without async sweeper", async () => {
+    const id = uniq("inv-lease");
+    await store.ingestNode(baseNode(id, "bb01"), "ingester");
+    await store.attachLease(id, {
       level: "ORACLE_VERIFIED",
       isolation: "MICROVM_ISOLATED",
       toolchain_sha: "tc-1",
       env_hw_profile_sha: "hw-1",
-      dep_closure_sha: "closure-sha-1",
-      expires_at_ms: nowMs + 5_000,
+      dep_closure_sha: "closure-bb01",
+      expires_at_iso: new Date(Date.now() + 60_000).toISOString(),
     });
+    expect(await store.getEffectiveState(id)).toBe("FRESH");
 
-    expect(store.getEffectiveState("n1")).toBe("FRESH");
-    nowMs += 5_000;
-    expect(store.getEffectiveState("n1")).toBe("LEASE_EXPIRED_UNVERIFIED");
+    await limiterSql`UPDATE verification_leases SET expires_at = clock_timestamp() - interval '2 seconds' WHERE logical_node_id = ${id}`;
+    expect(await store.getEffectiveState(id)).toBe("LEASE_EXPIRED_UNVERIFIED");
   });
 
   test("isolation gate rejects HOST_CONFINED for untrusted PR and release gates", () => {
@@ -167,7 +183,7 @@ describe("Query Plane prefix-safe envelope & precedence", () => {
   });
 });
 
-describe("Grounding, R0, canary, and Fetch Ticket defenses", () => {
+describe("Grounding, R0, canary, and PG-backed Fetch Ticket defenses", () => {
   test("advisory scanner fails closed with 503 on upstream error (never clean [])", () => {
     const res = handleAdvisoryScanResult(false, null, "OSV_TIMEOUT");
     expect(res.ok).toBe(false);
@@ -253,15 +269,20 @@ describe("Grounding, R0, canary, and Fetch Ticket defenses", () => {
     ).toBe(true);
   });
 
-  test("Fetch Ticket limiter blocks 1-byte reproducer mutation storm while preserving emergency lane", () => {
-    const limiter = new FetchTicketLimiter(2, 10);
-    expect(limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h1" })).toBe("ALLOW");
-    expect(limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h1" })).toBe("DEDUPED");
-    expect(limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h2" })).toBe("ALLOW");
-    expect(limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h3" })).toBe("RATE_LIMITED_CLAIM");
-    expect(
-      limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h9", isEmergencyOperatorOrS1: true }),
-    ).toBe("ALLOW");
+  test("PgFetchTicketLimiter blocks 1-byte reproducer mutation storm while preserving emergency lane", async () => {
+    const limiter = new PgFetchTicketLimiter(OVERLAY_URL, 2, 10);
+    const win = uniq("win");
+    try {
+      expect(await limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
+      expect(await limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h1", windowBucket: win })).toBe("DEDUPED");
+      expect(await limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h2", windowBucket: win })).toBe("ALLOW");
+      expect(await limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h3", windowBucket: win })).toBe("RATE_LIMITED_CLAIM");
+      expect(
+        await limiter.request({ tenantId: "t1", claimId: "c1", abi: "arm64", reproducerHash: "h9", windowBucket: win, isEmergencyOperatorOrS1: true }),
+      ).toBe("ALLOW");
+    } finally {
+      await limiter.close();
+    }
   });
 
   test("S2_WEB_DISCOVERY cannot set FRESH state", () => {
@@ -357,65 +378,68 @@ describe("Decision Card informed-consent & bias controls", () => {
   });
 });
 
-describe("Blind critic regression tests (P1/P2 fixes)", () => {
-  test("commitWithCrossPlaneCas rejects omitted dependency from expected_dep_shas", () => {
-    const store = new OverlayStore();
-    store.ingestNode(baseNode("dep-a"), "ingester");
-    const res = store.commitWithCrossPlaneCas({
-      expected_cursor: store.getCursor(),
+describe("Blind critic regression tests (P1/P2 fixes — live PG16)", () => {
+  let store: PgOverlayStore;
+
+  beforeAll(() => {
+    store = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
+  });
+  afterAll(async () => {
+    await store.close();
+  });
+
+  test("commitWithCrossPlaneCas rejects omitted dependency from expected_dep_shas", async () => {
+    const dep = uniq("dep-a");
+    await store.ingestNode(baseNode(dep, "cc01"), "ingester");
+    const res = await store.commitWithCrossPlaneCas({
+      expected_cursor: await store.getCursor(),
       expected_dep_shas: {},
-      node: baseNode("child", "sha-2", [{ to_node_id: "dep-a", precision: "COMPILER_EXACT" }]),
+      node: baseNode(uniq("child"), "cc02", [{ to_node_id: dep, precision: "COMPILER_EXACT" }]),
       actor_id: "agent-1",
     });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe("MISSING_EXPECTED_DEP_SHA");
   });
 
-  test("ingestNode taints new node if ancestor is missing", () => {
-    const store = new OverlayStore();
-    const withMissing = store.ingestNode(
-      baseNode("n-missing", "sha-1", [{ to_node_id: "does-not-exist", precision: "COMPILER_EXACT" }]),
+  test("ingestNode taints new node if ancestor is missing", async () => {
+    const withMissing = await store.ingestNode(
+      baseNode(uniq("n-missing"), "dd01", [{ to_node_id: uniq("does-not-exist"), precision: "COMPILER_EXACT" }]),
       "ingester",
     );
     expect(withMissing.state).toBe("TAINTED_PENDING_REVERIFY");
   });
 
-  test("retractError with replacement transitions to STALE (matches SQL CHECK)", () => {
-    const store = new OverlayStore();
-    store.ingestNode(baseNode("old"), "ingester");
-    store.retractError("old", "owner", "new-id");
-    const old = store.getNode("old")!;
+  test("retractError with replacement transitions to STALE (matches SQL CHECK)", async () => {
+    const oldId = uniq("old");
+    await store.ingestNode(baseNode(oldId, "ee01"), "ingester");
+    await store.retractError(oldId, "owner", "new-id");
+    const old = (await store.getNode(oldId))!;
     expect(old.state).toBe("STALE");
     expect(old.replaced_by_node_id).toBe("new-id");
   });
 
-  test("re-ingest cleans stale reverse edges and invalidates leases for old dep_closure_sha", () => {
-    const store = new OverlayStore();
-    store.ingestNode(baseNode("a"), "ingester");
-    store.ingestNode(baseNode("b", "sha-2", [{ to_node_id: "a", precision: "COMPILER_EXACT" }]), "ingester");
-    store.attachLease("b", {
+  test("re-ingest cleans stale reverse edges and invalidates leases for old dep_closure_sha", async () => {
+    const a = uniq("reing-a");
+    const b = uniq("reing-b");
+    await store.ingestNode(baseNode(a, "f101"), "ingester");
+    await store.ingestNode(baseNode(b, "f102", [{ to_node_id: a, precision: "COMPILER_EXACT" }]), "ingester");
+    await store.attachLease(b, {
       level: "ORACLE_VERIFIED",
       isolation: "MICROVM_ISOLATED",
       toolchain_sha: "tc-1",
       env_hw_profile_sha: "hw-1",
-      dep_closure_sha: "closure-sha-2",
-      expires_at_ms: Date.now() + 60_000,
+      dep_closure_sha: "closure-f102",
+      expires_at_iso: new Date(Date.now() + 60_000).toISOString(),
     });
-    store.ingestNode(baseNode("b", "sha-3", []), "ingester");
-    const tainted = store.retractError("a", "owner");
+    await store.ingestNode(baseNode(b, "f103", []), "ingester");
+    const tainted = await store.retractError(a, "owner");
     expect(tainted).toEqual([]);
-    expect(store.getEffectiveState("b")).toBe("FRESH");
+    expect(await store.getEffectiveState(b)).toBe("FRESH");
   });
 
   test("resolveMaxOfMinFixes handles v-prefix, prerelease ordering, and throws on invalid semver", () => {
-    expect(resolveMaxOfMinFixes("1.0.0", ["v2.0.0", "1.5.0"])).toEqual({
-      targetVersion: "v2.0.0",
-      breakingUpgrade: true,
-    });
-    expect(resolveMaxOfMinFixes("1.2.3", ["1.2.4-rc.1", "1.2.4"])).toEqual({
-      targetVersion: "1.2.4",
-      breakingUpgrade: false,
-    });
+    expect(resolveMaxOfMinFixes("1.0.0", ["v2.0.0", "1.5.0"])).toEqual({ targetVersion: "v2.0.0", breakingUpgrade: true });
+    expect(resolveMaxOfMinFixes("1.2.3", ["1.2.4-rc.1", "1.2.4"])).toEqual({ targetVersion: "1.2.4", breakingUpgrade: false });
     expect(() => resolveMaxOfMinFixes("bad", ["1.0.0"])).toThrow("INVALID_SEMVER");
   });
 
@@ -438,18 +462,10 @@ describe("Blind critic regression tests (P1/P2 fixes)", () => {
 
   test("evaluateReadContract refuses override on RETRACTED_NO_REPLACEMENT and requires valid override auth", () => {
     expect(
-      evaluateReadContract(
-        "RETRACTED_NO_REPLACEMENT",
-        { actor_id: "carter", reason_code: "HOTFIX", expires_at_ms: Date.now() + 10_000 },
-        Date.now(),
-      ).action,
+      evaluateReadContract("RETRACTED_NO_REPLACEMENT", { actor_id: "carter", reason_code: "HOTFIX", expires_at_ms: Date.now() + 10_000 }, Date.now()).action,
     ).toBe("FAIL_CLOSED");
     expect(
-      evaluateReadContract(
-        "STALE",
-        { actor_id: "carter", reason_code: "HOTFIX", expires_at_ms: Date.now() + 10_000 },
-        Date.now(),
-      ).action,
+      evaluateReadContract("STALE", { actor_id: "carter", reason_code: "HOTFIX", expires_at_ms: Date.now() + 10_000 }, Date.now()).action,
     ).toBe("SERVE_WITH_WARN_HEADER");
   });
 
@@ -474,10 +490,15 @@ describe("Blind critic regression tests (P1/P2 fixes)", () => {
     ).toThrow("SUMMARY_TOO_LARGE");
   });
 
-  test("FetchTicketLimiter isolates tenants and avoids '|' delimiter collision", () => {
-    const limiter = new FetchTicketLimiter(5, 10);
-    expect(limiter.request({ tenantId: "t1", claimId: "a|b", abi: "c", reproducerHash: "h1" })).toBe("ALLOW");
-    expect(limiter.request({ tenantId: "t1", claimId: "a", abi: "b|c", reproducerHash: "h1" })).toBe("ALLOW");
-    expect(limiter.request({ tenantId: "t2", claimId: "a|b", abi: "c", reproducerHash: "h1" })).toBe("ALLOW");
+  test("PgFetchTicketLimiter isolates tenants and avoids '|' delimiter collision", async () => {
+    const limiter = new PgFetchTicketLimiter(OVERLAY_URL, 5, 10);
+    const win = uniq("win-delim");
+    try {
+      expect(await limiter.request({ tenantId: "t1", claimId: "a|b", abi: "c", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
+      expect(await limiter.request({ tenantId: "t1", claimId: "a", abi: "b|c", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
+      expect(await limiter.request({ tenantId: "t2", claimId: "a|b", abi: "c", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
+    } finally {
+      await limiter.close();
+    }
   });
 });

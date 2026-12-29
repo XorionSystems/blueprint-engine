@@ -6,11 +6,11 @@
  *   never promoted to COMPILER_EXACT.
  * - clang++ -MM / -Xclang -ast-dump=json extraction with cache-line (alignas) verification.
  */
-import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join, relative, resolve } from "node:path";
 import type { IsolationTier, PrecisionTier } from "../../packages/overlay/src/types.ts";
-import { tokenizeResponseFile } from "./closure-hash.ts";
+import { spawnIsolatedGroup } from "../../packages/shared/src/proc.ts";
+import { parseClangNegativeDepProbes, tokenizeResponseFile } from "./closure-hash.ts";
 
 // ---------------------------------------------------------------------------
 // PCH-disabled compile_commands.json preset
@@ -158,21 +158,29 @@ export function stripPch(
           problems.push(`UNSAFE_RESPONSE_FILE_UNREADABLE rejected for ${e.file}: ${tok}`);
           continue;
         }
-        const realRsp = realpathSync(rspAbs);
-        const relReal = relative(realProjectRoot, realRsp);
-        if (relReal.startsWith("..") || isAbsolute(relReal)) {
+        let realRsp: string;
+        let expandedTokens: string[];
+        try {
+          realRsp = realpathSync(rspAbs);
+          const relReal = relative(realProjectRoot, realRsp);
+          if (relReal.startsWith("..") || isAbsolute(relReal)) {
+            removed.add("@rsp");
+            problems.push(`UNSAFE_RESPONSE_FILE_SYMLINK_ESCAPE rejected for ${e.file}: ${tok}`);
+            continue;
+          }
+          const st = statSync(realRsp);
+          if (!st.isFile() || st.size > MAX_RSP_BYTES || rspExpansions >= MAX_RSP_EXPANSIONS) {
+            removed.add("@rsp");
+            problems.push(`UNSAFE_RESPONSE_FILE_LIMIT rejected for ${e.file}: ${tok}`);
+            continue;
+          }
+          expandedTokens = tokenizeResponseFile(readFileSync(realRsp, "utf8"));
+        } catch {
           removed.add("@rsp");
-          problems.push(`UNSAFE_RESPONSE_FILE_SYMLINK_ESCAPE rejected for ${e.file}: ${tok}`);
-          continue;
-        }
-        const st = statSync(realRsp);
-        if (!st.isFile() || st.size > MAX_RSP_BYTES || rspExpansions >= MAX_RSP_EXPANSIONS) {
-          removed.add("@rsp");
-          problems.push(`UNSAFE_RESPONSE_FILE_LIMIT rejected for ${e.file}: ${tok}`);
+          problems.push(`UNSAFE_RESPONSE_FILE_UNREADABLE rejected for ${e.file}: ${tok}`);
           continue;
         }
         rspExpansions++;
-        const expandedTokens = tokenizeResponseFile(readFileSync(realRsp, "utf8"));
         rawQueue.splice(q + 1, 0, ...expandedTokens);
         continue;
       }
@@ -381,28 +389,26 @@ export interface ScipRunResult {
 const DEFAULT_SUBPROCESS_TIMEOUT_MS = 15_000;
 const MAX_SUBPROCESS_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB cap (never 1 GiB)
 
-/** Run scip-clang from the project root. Never reports COMPILER_EXACT unless the binary ran and exited 0. */
-export function runScipClang(
+/** Run scip-clang from the project root in an isolated process group. Never reports COMPILER_EXACT unless exit 0. */
+export async function runScipClang(
   projectRoot: string,
   compdbPath: string,
   searchPath?: string,
   timeoutMs = DEFAULT_SUBPROCESS_TIMEOUT_MS,
-): ScipRunResult {
+): Promise<ScipRunResult> {
   const det = detectScipClang(searchPath);
   if (det.status === "SCIP_CLANG_NOT_INSTALLED") {
     return { status: "SCIP_CLANG_NOT_INSTALLED", precision_tier: "LEXICAL_CANDIDATE", detail: "scip-clang binary not found on PATH" };
   }
   const root = resolve(projectRoot);
   const indexPath = join(root, "index.scip");
-  const r = spawnSync(det.binary, [`--compdb-path=${compdbPath}`, `--index-output-path=${indexPath}`], {
+  const r = await spawnIsolatedGroup(det.binary, [`--compdb-path=${compdbPath}`, `--index-output-path=${indexPath}`], {
     cwd: root,
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: MAX_SUBPROCESS_BUFFER_BYTES,
+    timeoutMs,
+    maxOutputBytes: MAX_SUBPROCESS_BUFFER_BYTES,
   });
-  if (r.error || r.status !== 0) {
-    const errMsg = r.error ? String(r.error.message ?? r.error) : "";
-    const detail = (r.stderr || errMsg || `exit ${r.status}`).slice(0, 500);
+  if (r.errorCode || r.timedOut || r.exitCode !== 0) {
+    const detail = (r.stderr || r.errorCode || (r.timedOut ? "TIMEOUT" : `exit ${r.exitCode}`)).slice(0, 500);
     return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail };
   }
   return { status: "SCIP_CLANG_OK", precision_tier: "COMPILER_EXACT", index_path: indexPath };
@@ -462,6 +468,7 @@ export interface ClangExtraction {
   exit_code: number | null;
   diagnostics: string;
   transitive_headers: string[];
+  negative_dep_probes: string[];
   records: ExtractedRecord[];
   functions: Array<{ name: string; line: number | null }>;
   cache_line_warnings: CacheLineWarning[];
@@ -676,7 +683,7 @@ export function checkCacheLines(records: readonly ExtractedRecord[], targets: Ca
   return out;
 }
 
-export function extractWithClang(opts: ExtractOptions): ClangExtraction {
+export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtraction> {
   const clang = opts.clang ?? "clang++";
   const baseDir = opts.cwd ?? process.cwd();
   const file = resolve(baseDir, opts.file);
@@ -691,6 +698,7 @@ export function extractWithClang(opts: ExtractOptions): ClangExtraction {
       exit_code: null,
       diagnostics: `DISALLOWED_COMPILER_BINARY: ${clang}`,
       transitive_headers: [],
+      negative_dep_probes: [],
       records: [],
       functions: [],
       cache_line_warnings: [],
@@ -709,6 +717,7 @@ export function extractWithClang(opts: ExtractOptions): ClangExtraction {
         exit_code: null,
         diagnostics: unsafe,
         transitive_headers: [],
+        negative_dep_probes: [],
         records: [],
         functions: [],
         cache_line_warnings: [],
@@ -723,21 +732,23 @@ export function extractWithClang(opts: ExtractOptions): ClangExtraction {
     ...(opts.defines ?? []).map((d) => `-D${d}`),
   ];
   const run = (extra: string[]) =>
-    spawnSync(clang, [...common, ...extra, file], {
+    spawnIsolatedGroup(clang, [...common, ...extra, file], {
       cwd: baseDir,
-      encoding: "utf8",
-      timeout,
-      maxBuffer: MAX_SUBPROCESS_BUFFER_BYTES,
+      timeoutMs: timeout,
+      maxOutputBytes: MAX_SUBPROCESS_BUFFER_BYTES,
     });
 
-  const ver = spawnSync(clang, ["--version"], { encoding: "utf8", timeout: 5_000, maxBuffer: 1024 * 1024 });
-  const mm = run(["-MM"]);
-  const ast = run(["-fsyntax-only", "-Xclang", "-ast-dump=json"]);
+  const [ver, mm, ast, neg] = await Promise.all([
+    spawnIsolatedGroup(clang, ["--version"], { timeoutMs: 5_000, maxOutputBytes: 1024 * 1024 }),
+    run(["-MM"]),
+    run(["-fsyntax-only", "-Xclang", "-ast-dump=json"]),
+    run(["-fsyntax-only", "-H", "-v"]),
+  ]);
 
   let records: ExtractedRecord[] = [];
   let functions: Array<{ name: string; line: number | null }> = [];
   let parsed = false;
-  if (ast.stdout && !ast.error) {
+  if (ast.stdout && !ast.errorCode && !ast.timedOut) {
     try {
       const r = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir);
       records = r.records;
@@ -747,15 +758,17 @@ export function extractWithClang(opts: ExtractOptions): ClangExtraction {
       parsed = false;
     }
   }
-  const ok = !mm.error && !ast.error && mm.status === 0 && ast.status === 0 && parsed;
-  const errNote = [mm.error?.message, ast.error?.message].filter(Boolean).join("; ");
+  const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && mm.exitCode === 0 && ast.exitCode === 0 && parsed;
+  const errNote = [mm.errorCode, ast.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null].filter(Boolean).join("; ");
+  const negativeProbes = !neg.errorCode && !neg.timedOut && neg.exitCode === 0 ? parseClangNegativeDepProbes(neg.stderr, { projectRoot }) : [];
   return {
     ok,
     isolation_tier: "HOST_CONFINED",
-    clang_version: (ver.stdout ?? "").split("\n")[0] ?? "",
-    exit_code: ast.status,
-    diagnostics: `${errNote ? errNote + "\n" : ""}${mm.stderr ?? ""}${ast.stderr ?? ""}`.slice(0, 4000),
-    transitive_headers: !mm.error && mm.status === 0 ? parseMakeDeps(mm.stdout ?? "") : [],
+    clang_version: ver.stdout.split("\n")[0] ?? "",
+    exit_code: ast.exitCode,
+    diagnostics: `${errNote ? errNote + "\n" : ""}${mm.stderr}${ast.stderr}`.slice(0, 4000),
+    transitive_headers: !mm.errorCode && !mm.timedOut && mm.exitCode === 0 ? parseMakeDeps(mm.stdout) : [],
+    negative_dep_probes: negativeProbes,
     records,
     functions,
     cache_line_warnings: checkCacheLines(records, opts.targets),

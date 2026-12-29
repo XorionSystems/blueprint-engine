@@ -39,7 +39,7 @@ describe("Phase 5 Gauntlet — Differential C++ & JS/TS Lexer / Compiler Fuzzing
     }
   });
 
-  test("differential check against live clang++: nested/macro/template alignas and PCH-disabled compilation", () => {
+  test("differential check against live clang++: nested/macro/template alignas and PCH-disabled compilation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bp-gauntlet-clang-"));
     try {
       const srcPath = join(dir, "torture.cpp");
@@ -63,7 +63,7 @@ describe("Phase 5 Gauntlet — Differential C++ & JS/TS Lexer / Compiler Fuzzing
       ].join("\n");
       writeFileSync(srcPath, cpp);
 
-      const res = extractWithClang({ file: srcPath, cwd: dir, projectRoot: dir });
+      const res = await extractWithClang({ file: srcPath, cwd: dir, projectRoot: dir });
       expect(res.ok).toBe(true);
       expect(res.precision_tier).toBe("COMPILER_EXACT");
 
@@ -85,7 +85,7 @@ describe("Phase 5 Gauntlet — Differential C++ & JS/TS Lexer / Compiler Fuzzing
       // #embed path traversal fails closed before invoking clang++
       const embedEscape = join(dir, "embed_bad.cpp");
       writeFileSync(embedEscape, 'const unsigned char k[] = {\n#embed "../../../../../etc/passwd"\n};\n');
-      const blocked = extractWithClang({ file: embedEscape, cwd: dir, projectRoot: dir });
+      const blocked = await extractWithClang({ file: embedEscape, cwd: dir, projectRoot: dir });
       expect(blocked.ok).toBe(false);
       expect(blocked.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
     } finally {

@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { runQualityBenchmark } from "../benchmarks/run_quality_benchmark.ts";
 
-describe("Phase 4 Market-Beating Quality Benchmark Harness", () => {
-  test("blueprint_forge_v5 measurably beats raw_repo, treesitter_rag, and static_scip_only with 0% stale citations and lower token budget", () => {
-    const report = runQualityBenchmark();
+describe("Phase 4 Market-Beating Quality Benchmark Harness (Live PG16)", () => {
+  test("blueprint_forge_v5 measurably beats raw_repo, treesitter_rag, and static_scip_only with 0% stale citations and lower token budget", async () => {
+    const report = await runQualityBenchmark();
     expect(report.v5_beats_all_baselines_on_quality).toBe(true);
+    expect(report.v5_beats_null_policies_on_quality_and_fp).toBe(true);
     expect(report.v5_zero_stale_citations).toBe(true);
     expect(report.v5_token_budget_beats_raw_and_rag).toBe(true);
 

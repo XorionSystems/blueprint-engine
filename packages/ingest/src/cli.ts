@@ -1,12 +1,16 @@
 /**
  * bp-ingest — Track 1 pipeline: repo + databases + migrations + codebase => deterministic IngestBundle.
- * bundle_sha256 depends only on content (commit, schema, migration, frontend facts) — never on wall-clock.
+ * Binds live `PgOverlayStore` cursor (and optional Fact Index write) when `--overlay-url` is supplied;
+ * otherwise emits explicit `UNBOUND_LOCAL_SNAPSHOT` cursor rejected by actuation gates (W3E-08).
  */
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
-import { serializePrefixSafeEnvelope, type CanonicalEnvelope } from "../../query-plane/src/envelope.ts";
+import { PgFactIndex } from "../../fact-index/src/pg-fact-index.ts";
+import { PgOverlayStore } from "../../overlay/src/pg-store.ts";
+import type { OverlayCursor } from "../../overlay/src/types.ts";
+import { serializePrefixSafeEnvelope, validateEnvelopeJson, type CanonicalEnvelope } from "../../query-plane/src/envelope.ts";
 import { clipUtf8 } from "../../query-plane/src/mcp.ts";
+import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock } from "./codebase-intake.ts";
 import {
   SQLITE_VERSION_FLOOR,
@@ -25,6 +29,10 @@ export interface RunBpIngestOptions {
   postgresUrls?: string[];
   sqlitePaths?: string[];
   migrationDirs?: string[];
+  /** Optional live Postgres Overlay DB URL to bind cursor & ingest repo contract node. */
+  overlayUrl?: string;
+  /** Optional live Postgres Fact Index DB URL to index the ingested repo node with watermark. */
+  factUrl?: string;
 }
 
 export type DatabaseResult = PgSchema | SqliteSchema | { kind: "postgres" | "sqlite"; target: string; error: string; schema_sha256: null };
@@ -36,7 +44,8 @@ export interface IngestBundle {
   migrations: MigrationDirResult[];
   codebase: CodebaseIntake;
   blocks: IngestBlock[];
-  /** Serialized CanonicalEnvelope (`_prefix` first), always < 2048 bytes. */
+  cursor: OverlayCursor;
+  /** Serialized CanonicalEnvelope (`_prefix` first), validated against `schemas/envelope.schema.json`. */
   envelope: string;
 }
 
@@ -57,7 +66,7 @@ const MIGRATION_HINTS: Record<string, [string, string]> = {
 export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundle> {
   const repoRoot = resolve(opts.repoRoot);
   const blocks: IngestBlock[] = [];
-  const repo = ingestGitRepo(repoRoot);
+  const repo = await ingestGitRepo(repoRoot);
 
   const databases: DatabaseResult[] = [];
   for (const url of opts.postgresUrls ?? []) {
@@ -65,7 +74,6 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     try {
       databases.push(await ingestPostgresSchema(url));
     } catch (e) {
-      // Never echo the URL or driver message (may carry credentials).
       databases.push({ kind: "postgres", target: name, error: (e as Error).name, schema_sha256: null });
       blocks.push(mkBlock("PG_INTROSPECTION_FAILED", `postgres:${name}`, `Could not introspect Postgres database "${name}".`, `Verify the database "${name}" accepts connections for the supplied role (psql -c 'select 1') and re-run with a reachable --pg URL.`));
     }
@@ -101,7 +109,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     }
   }
 
-  const codebase = ingestCodebase(repoRoot, repo);
+  const codebase = await ingestCodebase(repoRoot, repo);
   blocks.push(...codebase.blocks);
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
 
@@ -116,17 +124,78 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     }),
   );
 
+  // W3E-08: Bind real PgOverlayStore cursor when --overlay-url is supplied; never fabricate "bp-ingest".
+  let cursor: OverlayCursor = { overlay_epoch_uuid: "UNBOUND_LOCAL_SNAPSHOT", logical_seq: 0 };
+  if (opts.overlayUrl) {
+    const overlay = new PgOverlayStore({ connectionUrl: opts.overlayUrl });
+    try {
+      const closureComplete = !blocks.some((b) => b.code === "CLOSURE_INCOMPLETE_UNVERIFIED");
+      const nodeId = `repo:${repo.repo_id}`;
+      const depClosureSha = codebase.closure.closure_hash ?? `sha256:${bundle_sha256}`;
+      await overlay.ingestNode(
+        {
+          logical_node_id: nodeId,
+          repo_id: repo.repo_id,
+          git_commit_sha: repo.commit_sha,
+          dep_closure_sha: depClosureSha,
+          ir_schema_version: "1.0.0",
+          canonical_sha256: `sha256:${bundle_sha256}`,
+          is_confirmed: true,
+          source_time: new Date().toISOString(),
+          deps: [],
+          closure_complete: closureComplete,
+          non_omittable_risks: blocks.some((b) => b.code === "MIGRATION_DUPLICATE_PREFIX") ? ["schema_drop"] : [],
+          drift_flags: blocks.map((b) => b.code).slice(0, 8),
+        },
+        "bp-ingest",
+      );
+      cursor = await overlay.getCursor();
+      if (opts.factUrl) {
+        const fact = new PgFactIndex(opts.factUrl);
+        try {
+          await fact.upsertNode(
+            { snapshot_id: `snap:${repo.commit_sha.slice(0, 12)}`, repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, tree_sha: repo.tree_sha, overlay_cursor: cursor },
+            {
+              logical_node_id: nodeId,
+              file_path: ".",
+              symbol_name: repo.repo_id,
+              dep_closure_sha: depClosureSha,
+              ir_schema_version: "1.0.0",
+              canonical_sha256: `sha256:${bundle_sha256}`,
+              summary_text: clipUtf8(`bp-ingest ${repo.commit_sha.slice(0, 12)}: ${repo.files.length} files, ${blocks.length} block(s)`, 900).text,
+              handles: { bundle: `bp://handle/ingest/${bundle_sha256.slice(0, 16)}` },
+            },
+          );
+        } finally {
+          await fact.close();
+        }
+      }
+    } finally {
+      await overlay.close();
+    }
+  }
+
   const codes = [...new Set(blocks.map((b) => b.code))].sort();
-  const envelope = serializePrefixSafeEnvelope(buildEnvelope(bundle_sha256, repo, databases.length, migrations.length, blocks, codes));
-  return { bundle_sha256, repo, databases, migrations, codebase, blocks, envelope };
+  const envelope = serializePrefixSafeEnvelope(buildEnvelope(bundle_sha256, repo, databases.length, migrations.length, blocks, codes, cursor));
+  const check = validateEnvelopeJson(envelope);
+  if (!check.ok) throw new Error(`INGEST_ENVELOPE_INVALID: ${check.errors.join(",")}`);
+  return { bundle_sha256, repo, databases, migrations, codebase, blocks, cursor, envelope };
 }
 
-function buildEnvelope(sha: string, repo: IngestedRepo, nDb: number, nMig: number, blocks: IngestBlock[], codes: string[]): CanonicalEnvelope {
+function buildEnvelope(
+  sha: string,
+  repo: IngestedRepo,
+  nDb: number,
+  nMig: number,
+  blocks: IngestBlock[],
+  codes: string[],
+  cursor: OverlayCursor,
+): CanonicalEnvelope {
   const dupMig = codes.includes("MIGRATION_DUPLICATE_PREFIX");
   const summary = `bp-ingest ${repo.commit_sha.slice(0, 12)}: ${repo.files.length} files, ${repo.excluded.length} excluded, ${nDb} db, ${nMig} migration dir(s), ${blocks.length} block(s): ${codes.join(",")}`;
   return {
     _prefix: {
-      overlay_cursor: { overlay_epoch_uuid: "bp-ingest", logical_seq: 0 },
+      overlay_cursor: cursor,
       contract_sha256: `sha256:${sha}`,
       ir_schema_version: "1.0.0",
       freshness_state: codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED") ? "CLOSURE_INCOMPLETE_UNVERIFIED" : blocks.length ? "SUSPECTED" : "FRESH",
@@ -143,7 +212,7 @@ function buildEnvelope(sha: string, repo: IngestedRepo, nDb: number, nMig: numbe
 }
 
 function parseArgs(argv: string[]) {
-  const o = { repo: process.cwd(), pg: [] as string[], sqlite: [] as string[], migrations: [] as string[], json: false };
+  const o = { repo: process.cwd(), pg: [] as string[], sqlite: [] as string[], migrations: [] as string[], overlayUrl: undefined as string | undefined, factUrl: undefined as string | undefined, json: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     const val = () => {
@@ -155,6 +224,8 @@ function parseArgs(argv: string[]) {
     else if (a === "--pg") o.pg.push(val());
     else if (a === "--sqlite") o.sqlite.push(val());
     else if (a === "--migrations") o.migrations.push(val());
+    else if (a === "--overlay-url") o.overlayUrl = val();
+    else if (a === "--fact-url") o.factUrl = val();
     else if (a === "--json") o.json = true;
     else throw new Error(`unknown argument: ${a}`);
   }
@@ -166,12 +237,18 @@ export async function main(argv: string[]): Promise<number> {
   try {
     args = parseArgs(argv);
   } catch (e) {
-    console.error(`bp-ingest: ${(e as Error).message}\nusage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--json]`);
+    console.error(`bp-ingest: ${(e as Error).message}\nusage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--json]`);
     return 2;
   }
-  const bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations });
+  const bundle = await runBpIngest({
+    repoRoot: args.repo,
+    postgresUrls: args.pg,
+    sqlitePaths: args.sqlite,
+    migrationDirs: args.migrations,
+    overlayUrl: args.overlayUrl,
+    factUrl: args.factUrl,
+  });
   if (args.json) {
-    // File list elided from CLI output (counts + digest retained); full data is available via runBpIngest.
     const { files, ...repoRest } = bundle.repo;
     console.log(JSON.stringify({ ...bundle, repo: { ...repoRest, files_count: files.length } }));
   } else {

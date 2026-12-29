@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { evaluateNonPassReceipt } from "../packages/overlay/src/store.ts";
+import { evaluateNonPassReceipt } from "../packages/shared/src/receipt-policy.ts";
 import {
   evaluateWitnessCheck,
   filterOracleFeedback,

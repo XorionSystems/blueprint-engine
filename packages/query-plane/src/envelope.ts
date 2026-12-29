@@ -1,6 +1,9 @@
 import type { NonOmittableRisk, OverlayCursor, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
 import { cmpCodeUnit } from "../../shared/src/canonical.ts";
+import { getReadContractAction, validateEnvelopeJson } from "../../shared/src/receipt-policy.ts";
+
+export { validateEnvelopeJson };
 
 export interface CanonicalEnvelope {
   _prefix: {
@@ -29,17 +32,19 @@ export interface OverrideAuthorization {
   expires_at_ms: number;
 }
 
+/** Driven directly by `schemas/receipt-truth-table.json` (`non_fresh_read_contract`, SUB-07). */
 export function evaluateReadContract(
   state: TrustState,
   override?: OverrideAuthorization,
   nowMs = Date.now(),
 ): ReadContractOutcome {
-  if (state === "FRESH") return { action: "SERVE_NORMAL", header: null };
-  if (state === "SUSPECTED") {
-    return { action: "SERVE_WITH_WARN_HEADER", header: "X-Blueprint-Trust: SUSPECTED" };
+  const baseAction = getReadContractAction(state);
+  if (baseAction === "SERVE_NORMAL") return { action: "SERVE_NORMAL", header: null };
+  if (baseAction === "SERVE_WITH_WARN_HEADER") {
+    return { action: "SERVE_WITH_WARN_HEADER", header: `X-Blueprint-Trust: ${state}` };
   }
-  if (state === "PENDING_SUPERSESSION") {
-    return { action: "SERVE_WITH_CHALLENGE_HEADER", header: "X-Blueprint-Trust: PENDING_SUPERSESSION" };
+  if (baseAction === "SERVE_WITH_CHALLENGE_HEADER") {
+    return { action: "SERVE_WITH_CHALLENGE_HEADER", header: `X-Blueprint-Trust: ${state}` };
   }
   // Retracted facts can NEVER be overridden.
   if (
@@ -96,10 +101,7 @@ export interface RetrievalCandidate {
   score: number;
 }
 
-/**
- * ContractMesh precedence rule: confirmed engineering knowledge always outranks
- * inferred evidence, ONLY among eligible (non-fail-closed) records.
- */
+/** ContractMesh precedence: confirmed engineering knowledge outranks inferred evidence among eligible records. */
 export function rankEligibleCandidates(candidates: ReadonlyArray<RetrievalCandidate>): RetrievalCandidate[] {
   return candidates
     .filter((c) => !FAIL_CLOSED_STATES.has(c.state))

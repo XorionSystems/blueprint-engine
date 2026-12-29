@@ -20,6 +20,7 @@ export const CLOSURE_HASH_FIELDS = [
   "expanded_response_files",
   "forced_includes",
   "transitive_file_hashes",
+  "negative_dep_probes",
   "compiler_digest",
   "sysroot_digest",
   "target_triple",
@@ -39,6 +40,8 @@ export interface ClosureInput {
   responseFiles?: Readonly<Record<string, string>>;
   /** Contents of every file in the transitive include/source closure, keyed by repo-relative path. */
   transitiveFiles: Readonly<Record<string, string | Uint8Array>>;
+  /** S25-02: Probed-and-absent header paths along earlier include search directories. */
+  negativeDepProbes?: readonly string[];
   compilerDigest: string;
   sysrootDigest: string;
   targetTriple: string;
@@ -437,11 +440,13 @@ export function computeClosureHash(input: ClosureInput): ClosureHashResult {
     if (!v) incomplete.push({ reason: "MISSING_FIELD", file: "", line: 0, evidence: k });
   }
 
+  const negative_dep_probes = [...new Set(input.negativeDepProbes ?? [])].sort();
   const fields: Record<ClosureField, unknown> = {
     normalized_argv,
     expanded_response_files: expanded.responseFileHashes.map((r) => r.sha256),
     forced_includes,
     transitive_file_hashes,
+    negative_dep_probes,
     compiler_digest: input.compilerDigest,
     sysroot_digest: input.sysrootDigest,
     target_triple: input.targetTriple,
@@ -493,4 +498,49 @@ export function classifyStaleness(stored: StoredClosureRef, current: CurrentClos
   if (!current.symbol_present) return "SYMBOL_MISSING";
   if (stored.closure_hash !== current.closure_hash) return "CLOSURE_CHANGED_STALE";
   return stored.git_commit_sha === current.git_commit_sha ? "EXACT_MATCH" : "REPO_MOVED_CLOSURE_CLEAN";
+}
+
+/**
+ * S25-02: Parse `clang++ -H -v` stderr to compute probed-and-absent header paths along earlier
+ * include search dirs before the winning header. Creating a file at any returned path shadows
+ * the resolved include and invalidates the closure hash.
+ */
+export function parseClangNegativeDepProbes(stderr: string, opts: { projectRoot?: string } = {}): string[] {
+  const searchDirs: string[] = [];
+  const included: string[] = [];
+  let inSearch = false;
+  for (const raw of stderr.split("\n")) {
+    const line = raw.trimEnd();
+    if (line.includes('#include "..." search starts here:') || line.includes("#include <...> search starts here:")) {
+      inSearch = true;
+      continue;
+    }
+    if (line.startsWith("End of search list.")) {
+      inSearch = false;
+      continue;
+    }
+    if (inSearch && line.startsWith(" ")) {
+      const dir = line.trim().replace(/\s+\(framework directory\)$/, "");
+      if (dir && !searchDirs.includes(dir)) searchDirs.push(dir);
+      continue;
+    }
+    const hMatch = /^\.+\s+(.+)$/.exec(line);
+    if (hMatch) included.push(hMatch[1]!.trim());
+  }
+  const rootPrefix = opts.projectRoot ? opts.projectRoot.replace(/\/+$/, "") + "/" : "";
+  const norm = (p: string) => (rootPrefix && p.startsWith(rootPrefix) ? p.slice(rootPrefix.length) : p);
+  const probes = new Set<string>();
+  for (const inc of included) {
+    for (let i = 0; i < searchDirs.length; i++) {
+      const dir = searchDirs[i]!.replace(/\/+$/, "");
+      if (inc.startsWith(dir + "/")) {
+        const relHeader = inc.slice(dir.length + 1);
+        for (let earlier = 0; earlier < i; earlier++) {
+          probes.add(norm(`${searchDirs[earlier]!.replace(/\/+$/, "")}/${relHeader}`));
+        }
+        break;
+      }
+    }
+  }
+  return [...probes].sort();
 }

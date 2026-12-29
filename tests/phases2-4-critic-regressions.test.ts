@@ -7,11 +7,14 @@ import { runDeterministicDifferential, sealHoldoutSuite, verifyCleanCloneReprodu
 import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat } from "../forge/truth4-physics/physics-runner.ts";
 import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
 import { DECISION_CARD_CSP, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
+import { SQL } from "bun";
 import { resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
-import { ProvisionalHold } from "../packages/grounding/src/provisional-holds.ts";
+import { PgProvisionalHoldStore } from "../packages/grounding/src/provisional-holds.ts";
 import { parseGithubRelease, parseOsv, scanAdvisoriesFailClosed } from "../packages/grounding/src/s1-parsers.ts";
-import { buildEvidenceEnvelope, detectNegationBoundary } from "../packages/grounding/src/s2-exa-broker.ts";
+import { PgS2QuarantineStore, buildEvidenceEnvelope, detectNegationBoundary } from "../packages/grounding/src/s2-exa-broker.ts";
 import { assertNoSharedPaths } from "../packages/tenancy/src/db-per-tenant.ts";
+
+const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
 
 describe("Phases 2-4 blind critic regressions (16 findings closed)", () => {
   test("[P0-1/2] sanitizer scrubs before slicing, rejects unknown edge_kind, strips URL userinfo/%40/sk-proj, and parses UPDATE/INSERT/DELETE/ALTER/DROP", () => {
@@ -38,16 +41,28 @@ describe("Phases 2-4 blind critic regressions (16 findings closed)", () => {
     expect(normalizeSqlShape("DROP TABLE legacy_tmp").shape).toBe("DROP legacy_tmp");
   });
 
-  test("[P0-4] ProvisionalHold rejects agent_1, system_reaper, github-actions[bot], NaN createdAt, and blank resolveS1", () => {
-    const hold = new ProvisionalHold("h1", 1000, 5000, () => 2000);
-    for (const actor of ["agent_1", "system_reaper", "bot_ci", "github-actions[bot]", "deploy-bot"]) {
-      expect(() => hold.dismiss(actor, "automated")).toThrow("HUMAN_ACTOR_REQUIRED");
-      expect(() => hold.renew(actor, 1000)).toThrow("HUMAN_ACTOR_REQUIRED");
+  test("[P0-4] PgProvisionalHoldStore rejects agent_1, system_reaper, github-actions[bot], NaN ttl, and blank resolveS1", async () => {
+    const sql = new SQL(OVERLAY_URL);
+    const s2 = new PgS2QuarantineStore(sql);
+    const holds = new PgProvisionalHoldStore(sql);
+    try {
+      const claimId = `crit-hold-${crypto.randomUUID().slice(0, 8)}`;
+      await s2.persistS2Capture({
+        claim_id: claimId, subject_id: "s-crit", pinned_ref_sha: "d".repeat(40), target_platform_abi: "arm64", claim_scope: "pkg",
+        capture: { canonical_url: "https://example.com/c", verbatim_quote: "q", context_window: "q", dom_anchor: "#1", snapshot: "ok", redirect_chain: [], fetched_at: "2026-12-29T00:00:00Z" },
+      });
+      const hold = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s1", origin_domains: ["osv.dev"], ttl_ms: 60_000 });
+      for (const actor of ["agent_1", "system_reaper", "bot_ci", "github-actions[bot]", "deploy-bot"]) {
+        await expect(holds.dismiss(hold.hold_id, actor, "automated")).rejects.toThrow("HUMAN_ACTOR_REQUIRED");
+        await expect(holds.renew(hold.hold_id, actor, 1000)).rejects.toThrow("HUMAN_ACTOR_REQUIRED");
+      }
+      await expect(holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "s1", origin_domains: ["osv.dev"], ttl_ms: Number.NaN })).rejects.toThrow("INVALID_TTL");
+      await expect(holds.resolveS1(hold.hold_id, "   ")).rejects.toThrow("S1_REF_REQUIRED");
+      const closed = await holds.dismiss(hold.hold_id, "carter", "verified false alarm");
+      expect(closed.consumers_paused).toBe(false);
+    } finally {
+      await sql.close();
     }
-    expect(() => new ProvisionalHold("h2", Number.NaN, 1000)).toThrow("INVALID_TTL");
-    expect(() => hold.resolveS1("   ")).toThrow("S1_REF_REQUIRED");
-    hold.dismiss("carter", "verified false alarm");
-    expect(hold.consumersPaused).toBe(false);
   });
 
   test("[P0-5/P2-15] Decision Card Markdown blocks backtick/javascript link injection and \\r Setext H1 breakout, and CSP locks base-uri/form-action", () => {

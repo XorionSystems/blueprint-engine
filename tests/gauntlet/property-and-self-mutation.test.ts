@@ -2,13 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { makeDeterministicEnv, runMutantZoo } from "../../forge/truth3-formal/verification-harness.ts";
 import { buildDecisionCard } from "../../packages/decision-cards/src/card.ts";
 import {
-  FetchTicketLimiter,
   canAutoPromoteR0DigestBump,
   canPromoteCanaryToStable,
   evaluateProvisionalHoldTrigger,
   resolveMaxOfMinFixes,
 } from "../../packages/grounding/src/policy.ts";
-import { OverlayStore, evaluateIsolationGate } from "../../packages/overlay/src/store.ts";
+import { evaluateIsolationGate } from "../../packages/shared/src/receipt-policy.ts";
 
 describe("Phase 5 Gauntlet — Seeded Property-Based Testing (300+ Randomized Cases)", () => {
   test("SemVer 2.0.0 max-of-min-fixes satisfies totality, monotonicity, and breaking-major invariant over 150 random triples", () => {
@@ -95,92 +94,23 @@ describe("Phase 5 Gauntlet — Self-Mutation Testing on blueprint-forge Core Gat
       r0: typeof canAutoPromoteR0DigestBump;
       canary: typeof canPromoteCanaryToStable;
       iso: typeof evaluateIsolationGate;
-      limiter: () => FetchTicketLimiter;
-      casAcceptsStaleEpoch: () => boolean;
     }
 
     const pristine: GateSuite = {
       r0: canAutoPromoteR0DigestBump,
       canary: canPromoteCanaryToStable,
       iso: evaluateIsolationGate,
-      limiter: () => new FetchTicketLimiter(2, 10),
-      casAcceptsStaleEpoch: () => {
-        const s = new OverlayStore();
-        const old = s.getCursor();
-        s.rotateEpoch();
-        return s.commitWithCrossPlaneCas({
-          expected_cursor: old,
-          expected_dep_shas: {},
-          node: {
-            logical_node_id: "x",
-            repo_id: "r",
-            git_commit_sha: "1",
-            dep_closure_sha: "c",
-            ir_schema_version: "1.0.0",
-            canonical_sha256: `sha256:${"a".repeat(64)}`,
-            is_confirmed: true,
-            source_time: "2026-12-29T00:00:00Z",
-            deps: [],
-            closure_complete: true,
-          },
-          actor_id: "a",
-        }).ok;
-      },
     };
 
     const tests = [
-      {
-        id: "T-r0-new-sha",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "b", toolchainDigestMatch: true, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: true }).allow,
-      },
-      {
-        id: "T-r0-toolchain",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: false, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: true }).allow,
-      },
-      {
-        id: "T-r0-lockfile",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: true, lockfileDigestMatch: false, baseImageDigestMatch: true, provenanceAttested: true }).allow,
-      },
-      {
-        id: "T-r0-provenance",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: true, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: false }).allow,
-      },
-      {
-        id: "T-canary-hold",
-        run: (g: GateSuite) =>
-          !g.canary({ activeProvisionalHolds: 1, untriagedSuspectedEvents: 0, activeDisputedEvents: 0, dwellHoursElapsed: 24, requiredDwellHours: 12 }).allow,
-      },
-      {
-        id: "T-canary-suspected",
-        run: (g: GateSuite) =>
-          !g.canary({ activeProvisionalHolds: 0, untriagedSuspectedEvents: 1, activeDisputedEvents: 0, dwellHoursElapsed: 24, requiredDwellHours: 12 }).allow,
-      },
-      {
-        id: "T-canary-dwell",
-        run: (g: GateSuite) =>
-          !g.canary({ activeProvisionalHolds: 0, untriagedSuspectedEvents: 0, activeDisputedEvents: 0, dwellHoursElapsed: 11, requiredDwellHours: 12 }).allow,
-      },
-      {
-        id: "T-iso-host-confined",
-        run: (g: GateSuite) => g.iso("untrusted_pr", "HOST_CONFINED") === "REJECT" && g.iso("release_gate", "HOST_CONFINED") === "REJECT",
-      },
-      {
-        id: "T-limiter-cap",
-        run: (g: GateSuite) => {
-          const l = g.limiter();
-          l.request({ tenantId: "t", claimId: "c", abi: "a", reproducerHash: "1" });
-          l.request({ tenantId: "t", claimId: "c", abi: "a", reproducerHash: "2" });
-          return l.request({ tenantId: "t", claimId: "c", abi: "a", reproducerHash: "3" }) === "RATE_LIMITED_CLAIM";
-        },
-      },
-      {
-        id: "T-cas-stale-epoch",
-        run: (g: GateSuite) => g.casAcceptsStaleEpoch() === false,
-      },
+      { id: "T-r0-new-sha", run: (g: GateSuite) => !g.r0({ oldSourceSha: "a", newSourceSha: "b", toolchainDigestMatch: true, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: true }).allow },
+      { id: "T-r0-toolchain", run: (g: GateSuite) => !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: false, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: true }).allow },
+      { id: "T-r0-lockfile", run: (g: GateSuite) => !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: true, lockfileDigestMatch: false, baseImageDigestMatch: true, provenanceAttested: true }).allow },
+      { id: "T-r0-provenance", run: (g: GateSuite) => !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: true, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: false }).allow },
+      { id: "T-canary-hold", run: (g: GateSuite) => !g.canary({ activeProvisionalHolds: 1, untriagedSuspectedEvents: 0, activeDisputedEvents: 0, dwellHoursElapsed: 24, requiredDwellHours: 12 }).allow },
+      { id: "T-canary-suspected", run: (g: GateSuite) => !g.canary({ activeProvisionalHolds: 0, untriagedSuspectedEvents: 1, activeDisputedEvents: 0, dwellHoursElapsed: 24, requiredDwellHours: 12 }).allow },
+      { id: "T-canary-dwell", run: (g: GateSuite) => !g.canary({ activeProvisionalHolds: 0, untriagedSuspectedEvents: 0, activeDisputedEvents: 0, dwellHoursElapsed: 11, requiredDwellHours: 12 }).allow },
+      { id: "T-iso-host-confined", run: (g: GateSuite) => g.iso("untrusted_pr", "HOST_CONFINED") === "REJECT" && g.iso("release_gate", "HOST_CONFINED") === "REJECT" },
     ];
 
     const mutants = [
@@ -192,14 +122,12 @@ describe("Phase 5 Gauntlet — Self-Mutation Testing on blueprint-forge Core Gat
       { id: "M6-canary-ignore-suspected", impl: { ...pristine, canary: (i: Parameters<typeof canPromoteCanaryToStable>[0]) => canPromoteCanaryToStable({ ...i, untriagedSuspectedEvents: 0 }) } },
       { id: "M7-canary-ignore-dwell", impl: { ...pristine, canary: (i: Parameters<typeof canPromoteCanaryToStable>[0]) => canPromoteCanaryToStable({ ...i, dwellHoursElapsed: 999 }) } },
       { id: "M8-iso-allow-host-confined", impl: { ...pristine, iso: () => "ALLOW" as const } },
-      { id: "M9-limiter-no-claim-cap", impl: { ...pristine, limiter: () => new FetchTicketLimiter(999, 999) } },
-      { id: "M10-cas-ignore-epoch", impl: { ...pristine, casAcceptsStaleEpoch: () => true } },
     ];
 
     const zoo = runMutantZoo({ pristine, tests, mutants });
     expect(zoo.baseline_bug_candidates).toEqual([]);
     expect(zoo.vacuous_tests).toEqual([]);
     expect(zoo.kill_rate).toBe(1);
-    expect(zoo.killed).toBe(10);
+    expect(zoo.killed).toBe(8);
   });
 });

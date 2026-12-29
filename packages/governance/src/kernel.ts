@@ -2,12 +2,16 @@
  * Unified Minimal Governance, Assumption, Directive, Goal, Calibration, Telemetry & Process-Isolation Kernel.
  * Zero external dependencies (Bun / Node stdlib + Postgres 16 only).
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { arch, platform, release } from "node:os";
 import { SQL } from "bun";
 import { FAIL_CLOSED_STATES, type TrustState } from "../../overlay/src/types.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
+import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
+import { wilson95 } from "../../shared/src/stats.ts";
+
+export { spawnIsolatedGroup, wilson95 };
 
 // ---------------------------------------------------------------------------
 // 1. Host Fingerprint & Capability Preflight (S04-03, S04-13: skip != pass)
@@ -502,6 +506,68 @@ export class GovernanceLedger {
       return { ok: true, code: "OK", detail: "receipt verified live in atomic REPEATABLE READ snapshot" };
     });
   }
+
+  /** S17-04: Atomically consume a single-use override nonce via unique partial index on `bp_ledger`. */
+  async consumeOverrideNonce(nonce: string, event: { actor_id: string; node_id: string; reason_code: string; state: string; expires_at_ms: number; key_id?: string }): Promise<"OK" | "REPLAY"> {
+    try {
+      await this.append({
+        kind: "AUDIT",
+        subject_id: `override_nonce:${nonce}`,
+        state: "RECORDED",
+        actor_id: event.actor_id,
+        payload: {
+          node_id: event.node_id,
+          reason_code: event.reason_code,
+          node_state: event.state,
+          expires_at_ms: event.expires_at_ms,
+          ...(event.key_id ? { key_id: event.key_id } : {}),
+        },
+      });
+      return "OK";
+    } catch (err) {
+      const msg = String((err as Error)?.message ?? err);
+      if (msg.includes("idx_bp_ledger_override_nonce_unique") || msg.includes("duplicate key")) {
+        return "REPLAY";
+      }
+      throw err;
+    }
+  }
+
+  /** W3E-11: Read latest monotone session taint record from `bp_ledger`. */
+  async getTaint(sessionId: string): Promise<{ session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] } | null> {
+    const rows = (await this.sql`
+      SELECT overlay_epoch_uuid::text AS ep, overlay_seq, payload_json
+      FROM bp_ledger
+      WHERE kind = 'SESSION_TAINT' AND subject_id = ${`session:${sessionId}`}
+      ORDER BY seq DESC
+      LIMIT 1
+    `) as Array<{ ep: string | null; overlay_seq: string | number | null; payload_json: unknown }>;
+    if (rows.length === 0) return null;
+    const p = typeof rows[0]!.payload_json === "string" ? JSON.parse(rows[0]!.payload_json) : (rows[0]!.payload_json as Record<string, unknown>);
+    return {
+      session_id: sessionId,
+      tainted_at_seq: Number(rows[0]!.overlay_seq ?? 0),
+      overlay_epoch_uuid: rows[0]!.ep ?? "",
+      reasons: Array.isArray(p?.reasons) ? p.reasons.map(String) : [],
+    };
+  }
+
+  /** W3E-11: Monotonically record session taint in `bp_ledger` (never un-taints a session). */
+  async recordTaint(rec: { session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] }): Promise<{ session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] }> {
+    const prev = await this.getTaint(rec.session_id);
+    const mergedReasons = [...new Set([...(prev?.reasons ?? []), ...rec.reasons])].sort(cmpCodeUnit);
+    const nextSeq = Math.max(prev?.tainted_at_seq ?? 0, rec.tainted_at_seq);
+    await this.append({
+      kind: "SESSION_TAINT",
+      subject_id: `session:${rec.session_id}`,
+      state: "TAINTED",
+      actor_id: "query-plane",
+      overlay_epoch_uuid: rec.overlay_epoch_uuid,
+      overlay_seq: nextSeq,
+      payload: { reasons: mergedReasons },
+    });
+    return { session_id: rec.session_id, tainted_at_seq: nextSeq, overlay_epoch_uuid: rec.overlay_epoch_uuid, reasons: mergedReasons };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -526,24 +592,6 @@ export function evaluateMilestoneGate(receipts: ReadonlyArray<MilestoneReceipt>)
   if (!strong.every((r) => r.counter_metric_ok)) return { status: "FAIL", reason: "COUNTER_METRIC_BREACHED" };
   if (!strong.some((r) => r.observed.trim().length > 0)) return { status: "FAIL", reason: "MISSING_OBSERVED_EVIDENCE" };
   return { status: "PASS", reason: "VERIFIED_STRONG_PROOF" };
-}
-
-/** Wilson 95% confidence interval + exact Rule-of-Three upper bound when k == 0 (S22-02 / S13-06). */
-export function wilson95(k: number, n: number): { rate: number | null; lo: number | null; hi: number | null; rule_of_three_ub95: number | null } {
-  if (!Number.isInteger(k) || !Number.isInteger(n) || n <= 0 || k < 0 || k > n) {
-    return { rate: null, lo: null, hi: null, rule_of_three_ub95: null };
-  }
-  const z = 1.959963984540054;
-  const p = k / n;
-  const denom = 1 + (z * z) / n;
-  const center = (p + (z * z) / (2 * n)) / denom;
-  const half = (z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n)) / denom;
-  return {
-    rate: Number(p.toFixed(6)),
-    lo: Number(Math.max(0, center - half).toFixed(6)),
-    hi: Number(Math.min(1, center + half).toFixed(6)),
-    rule_of_three_ub95: k === 0 ? Number(Math.min(1, 3 / n).toFixed(6)) : null,
-  };
 }
 
 /** S05-02/12: Directive conformance (must fail on bad fixture, pass on good fixture) + token budget. */
@@ -648,7 +696,7 @@ export function summarizeTelemetryRuns(
 // ---------------------------------------------------------------------------
 // 5. Verification-to-Execution TOCTOU Receipt Gate (W3E-08) & Process-Group Isolated Spawner (W3E-09)
 // ---------------------------------------------------------------------------
-const DUMMY_EPOCHS = new Set(["", "bp-ingest", "00000000-0000-0000-0000-000000000000"]);
+const DUMMY_EPOCHS = new Set(["", "bp-ingest", "UNBOUND_LOCAL_SNAPSHOT", "00000000-0000-0000-0000-000000000000"]);
 
 export interface ActuationReceipt {
   overlay_epoch_uuid: string;
@@ -662,81 +710,4 @@ export async function verifyActuationReceipt(
   ledger: GovernanceLedger,
 ): Promise<{ ok: boolean; code: string; detail: string }> {
   return ledger.verifyActuationReceipt(receipt);
-}
-
-/**
- * W3E-09: Spawns child in its own POSIX process group (`detached: true`), settles cleanly on spawn error
- * (never hangs on missing binary), caps output bytes, and reaps `-pgid` on BOTH timeout and normal exit.
- */
-export async function spawnIsolatedGroup(
-  cmd: string,
-  args: string[],
-  opts: { cwd?: string; timeoutMs: number; maxOutputBytes?: number },
-): Promise<{ exitCode: number | null; timedOut: boolean; errorCode: string | null; stdout: string; stderr: string }> {
-  const maxBytes = opts.maxOutputBytes ?? 4 * 1024 * 1024;
-  return await new Promise((resolvePromise) => {
-    let settled = false;
-    let timedOut = false;
-    let outBytes = 0;
-    let errBytes = 0;
-    const outChunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-
-    const child = spawn(cmd, args, { cwd: opts.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-
-    const killGroup = () => {
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already dead
-          }
-        }
-      }
-    };
-
-    const finish = (exitCode: number | null, errorCode: string | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      killGroup(); // always reap any detached grandchild surviving normal exit or timeout
-      resolvePromise({
-        exitCode,
-        timedOut,
-        errorCode,
-        stdout: Buffer.concat(outChunks).toString("utf8"),
-        stderr: Buffer.concat(errChunks).toString("utf8"),
-      });
-    };
-
-    child.stdout?.on("data", (d: Buffer) => {
-      if (outBytes < maxBytes) {
-        const take = d.subarray(0, maxBytes - outBytes);
-        outChunks.push(take);
-        outBytes += take.length;
-      }
-    });
-    child.stderr?.on("data", (d: Buffer) => {
-      if (errBytes < maxBytes) {
-        const take = d.subarray(0, maxBytes - errBytes);
-        errChunks.push(take);
-        errBytes += take.length;
-      }
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killGroup();
-    }, opts.timeoutMs);
-
-    child.on("error", (err: NodeJS.ErrnoException) => {
-      finish(null, err.code ?? "SPAWN_ERROR");
-    });
-    child.on("close", (code) => {
-      finish(code, null);
-    });
-  });
 }

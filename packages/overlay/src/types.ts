@@ -1,3 +1,5 @@
+export { evaluateIsolationGate, evaluateNonPassReceipt } from "../../shared/src/receipt-policy.ts";
+
 export type SourceTier = "S1_AUTHORITATIVE" | "S2_WEB_DISCOVERY";
 export type RiskTier = "R0" | "R1" | "R2" | "R3";
 export type IsolationTier = "MICROVM_ISOLATED" | "TARGET_VM_ISOLATED" | "HOST_CONFINED";
@@ -21,6 +23,8 @@ export type TrustState =
   | "CLOSURE_INCOMPLETE_UNVERIFIED"
   | "LEASE_EXPIRED_UNVERIFIED"
   | "RETRACTED_NO_REPLACEMENT";
+
+export type NodeVerdict = "FRESH" | "STALE" | "UNKNOWN" | "RETRACTED" | "TAINTED";
 
 export type PrecisionTier =
   | "COMPILER_EXACT"
@@ -63,8 +67,13 @@ export interface OverlayNode {
   valid_from: string;
   valid_to: string | null;
   state: TrustState;
+  verdict?: NodeVerdict;
   replaced_by_node_id: string | null;
   overlay_seq: number;
+  non_omittable_risks?: NonOmittableRisk[];
+  drift_flags?: string[];
+  taint_flags?: string[];
+  negative_dep_probes?: string[];
 }
 
 export interface VerificationLease {
@@ -90,6 +99,10 @@ export interface IngestNodeInput {
   source_time: string;
   deps: ReadonlyArray<{ to_node_id: string; precision: PrecisionTier }>;
   closure_complete: boolean;
+  non_omittable_risks?: ReadonlyArray<NonOmittableRisk>;
+  drift_flags?: ReadonlyArray<string>;
+  taint_flags?: ReadonlyArray<string>;
+  negative_dep_probes?: ReadonlyArray<string>;
 }
 
 export interface CrossPlaneCasRequest {
@@ -100,8 +113,8 @@ export interface CrossPlaneCasRequest {
 }
 
 export type GateDecision =
-  | { readonly action: "ALLOW" }
-  | { readonly action: "BLOCK"; readonly reason: string }
+  | { readonly action: "ALLOW"; readonly timeout_hours?: number; readonly allow_expiring_waiver?: boolean }
+  | { readonly action: "BLOCK"; readonly reason?: string; readonly timeout_hours: number; readonly allow_expiring_waiver: boolean }
   | { readonly action: "ESCALATE_WITH_OWNER"; readonly timeout_hours: number; readonly allow_expiring_waiver: boolean };
 
 export const FAIL_CLOSED_STATES: ReadonlySet<TrustState> = new Set([

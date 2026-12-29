@@ -101,6 +101,7 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
           decision_context_snapshot_sha: "sha256:00",
           critic_model_family: "claude",
           independent_family: true,
+          worst_downside_ack: true,
         })
         .then(() => "APPROVED")
         .catch((e: Error) => e.message),
@@ -155,6 +156,7 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
       decision_context_snapshot_sha: "sha256:11",
       critic_model_family: "claude",
       independent_family: true,
+      worst_downside_ack: true,
     });
     expect(resolved.pause_status).toBe("APPROVED");
     expect(resolved.receipt_id.length).toBeGreaterThan(10);

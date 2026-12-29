@@ -43,13 +43,12 @@ describe("Wave 5 Unified Governance, Assumption, Goal, Calibration, Telemetry & 
   beforeAll(async () => {
     const sql = new SQL(OVERLAY_URL);
     const mig0003 = readFileSync(resolve(REPO_ROOT, "migrations/overlay/0003_governance_kernel.sql"), "utf8");
-    // Apply 0003 AS-WRITTEN twice to prove idempotency (no test-only enum stripping!)
+    const mig0004 = readFileSync(resolve(REPO_ROOT, "migrations/overlay/0004_engine_wiring.sql"), "utf8");
+    // Apply 0003 & 0004 AS-WRITTEN twice to prove idempotency (never DROP CASCADE views needed by other suites!)
     await sql.unsafe(mig0003);
     await sql.unsafe(mig0003);
-    // Ensure updated constraints/triggers are active on existing test DB even if table pre-existed
-    await sql`DROP TABLE IF EXISTS bp_ledger CASCADE`;
-    await sql`DROP TABLE IF EXISTS bp_ops_job CASCADE`;
-    await sql.unsafe(mig0003);
+    await sql.unsafe(mig0004);
+    await sql.unsafe(mig0004);
     await sql`TRUNCATE TABLE bp_ledger, bp_ops_job, decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events CASCADE`;
     await sql`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid() WHERE id = 1`;
     await sql.close();
@@ -304,7 +303,7 @@ describe("Wave 5 Unified Governance, Assumption, Goal, Calibration, Telemetry & 
     expect(alive).toBe(false);
   });
 
-  test("S20 + W3-D Base-Ref Gate: immune to PR ratchet weakening, migration tampering, and console.log forgery; live 6-arm benchmark passes", () => {
+  test("S20 + W3-D Base-Ref Gate: immune to PR ratchet weakening, migration tampering, and console.log forgery; live 6-arm benchmark passes", async () => {
     const ratchet = JSON.parse(readFileSync(resolve(REPO_ROOT, "governance/ratchet.json"), "utf8")) as RatchetConfig;
     expect(checkMigrationsIntegrity(REPO_ROOT, REPO_ROOT, ratchet.migrations_head)).toEqual([]);
     const budget = checkComplexityBudget(REPO_ROOT, ratchet.complexity_budget);
@@ -365,7 +364,7 @@ describe("Wave 5 Unified Governance, Assumption, Goal, Calibration, Telemetry & 
     expect(wtAfterFail).toBe(wtBefore);
 
     // Live 6-arm benchmark (real execution over shared corpus across all 6 strategies!)
-    const bench = runQualityBenchmark();
+    const bench = await runQualityBenchmark();
     expect(bench.live_executed).toBe(true);
     expect(bench.v5_beats_all_baselines_on_quality).toBe(true);
     expect(bench.v5_beats_null_policies_on_quality_and_fp).toBe(true);

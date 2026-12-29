@@ -264,6 +264,7 @@ describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint
       decision_context_snapshot_sha: bundle.bundle_sha256,
       critic_model_family: "claude",
       independent_family: true,
+      worst_downside_ack: true,
     });
     expect(receipt.pause_status).toBe("APPROVED");
 

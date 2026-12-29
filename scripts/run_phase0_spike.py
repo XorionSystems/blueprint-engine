@@ -15,6 +15,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,35 @@ import time
 from pathlib import Path
 
 DEFAULT_TARGET = Path.home() / "dev/xorion-systems-llc/cpp-blueprints/spikes/01-golden-skeletons/wal_spsc_core.cpp"
+
+
+def run_isolated_group(cmd: list[str], timeout_s: float = 30.0) -> tuple[int, str, str, bool]:
+    """W3E-09: Spawn child in its own POSIX process group and SIGKILL -pgid on timeout or exit."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        rc = proc.returncode if proc.returncode is not None else -1
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        rc = -1
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return rc, out, err, timed_out
 
 
 def sha256_hex(data: bytes) -> str:
@@ -91,35 +121,29 @@ def main() -> int:
             "-o",
             str(bin_path),
         ]
-        comp = subprocess.run(compile_cmd, capture_output=True, text=True)
+        comp_rc, _, comp_stderr, _ = run_isolated_group(compile_cmd, timeout_s=60.0)
         compile_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         sanitizer_ok = False
         run_exit = None
         run_ms = None
-        if comp.returncode == 0:
+        if comp_rc == 0:
             run_args = args.run_arg if args.run_arg is not None else (["--self-test"] if target.name == "wal_spsc_core.cpp" else [])
             r0 = time.perf_counter()
-            try:
-                run = subprocess.run([str(bin_path), *run_args], capture_output=True, text=True, timeout=30)
-                run_ms = round((time.perf_counter() - r0) * 1000, 1)
-                run_exit = run.returncode
-                sanitizer_ok = run.returncode == 0
-                run_stdout = run.stdout.strip()
-            except subprocess.TimeoutExpired:
-                run_ms = round((time.perf_counter() - r0) * 1000, 1)
-                run_exit = -1
-                sanitizer_ok = False
-                run_stdout = "TIMEOUT_EXPIRED"
+            run_rc, run_out, _, timed_out = run_isolated_group([str(bin_path), *run_args], timeout_s=30.0)
+            run_ms = round((time.perf_counter() - r0) * 1000, 1)
+            run_exit = -1 if timed_out else run_rc
+            sanitizer_ok = (not timed_out) and run_rc == 0
+            run_stdout = "TIMEOUT_EXPIRED" if timed_out else run_out.strip()
         else:
             run_stdout = ""
 
-    freshness_state = "FRESH" if (comp.returncode == 0 and sanitizer_ok) else "DISPUTED"
+    freshness_state = "FRESH" if (comp_rc == 0 and sanitizer_ok) else "DISPUTED"
 
     summary_lines = [
         f"target: {target.name} ({platform.machine()}/{sys.platform})",
         f"compiler: {compiler_ver}",
-        f"truth1_static: compile_exit={comp.returncode} ({compile_ms}ms) alignas={sorted(set(align_hits))} host_cacheline={cache_line}",
+        f"truth1_static: compile_exit={comp_rc} ({compile_ms}ms) alignas={sorted(set(align_hits))} host_cacheline={cache_line}",
         f"truth2_dynamic: asan_ubsan_exit={run_exit} ({run_ms}ms) io_syscalls_present={has_syscalls}" + (f" | {run_stdout[:160]}" if run_stdout else ""),
         "truth3_formal: PENDING_PHASE3_QUINT_AND_MUTANT_ZOO",
         "truth4_physics: HOST_CONFINED_PREFLIGHT_ONLY (BUDGET_PENDING_RUNNER)",
@@ -156,13 +180,13 @@ def main() -> int:
     out = {
         "envelope_bytes": len(encoded.encode("utf-8")),
         "under_2kb_summary": len(summary.encode("utf-8")) <= 2048,
-        "compile_exit": comp.returncode,
+        "compile_exit": comp_rc,
         "sanitizer_exit": run_exit,
         "envelope": envelope,
     }
     print(json.dumps(out, indent=2))
-    if comp.returncode != 0:
-        print(comp.stderr, file=sys.stderr)
+    if comp_rc != 0:
+        print(comp_stderr, file=sys.stderr)
         return 1
     return 0 if sanitizer_ok else 1
 
