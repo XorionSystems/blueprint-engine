@@ -6,8 +6,9 @@
  *   never promoted to COMPILER_EXACT.
  * - clang++ -MM / -Xclang -ast-dump=json extraction with cache-line (alignas) verification.
  */
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { basename, delimiter, isAbsolute, join, relative, resolve } from "node:path";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { IsolationTier, PrecisionTier } from "../../packages/overlay/src/types.ts";
 import { spawnIsolatedGroup } from "../../packages/shared/src/proc.ts";
 import { parseClangNegativeDepProbes, tokenizeResponseFile } from "./closure-hash.ts";
@@ -484,6 +485,7 @@ export interface ExtractOptions {
   clang?: string;
   cwd?: string;
   projectRoot?: string;
+  allowedSysroots?: readonly string[];
   timeoutMs?: number;
   targets?: CacheLineTargets;
 }
@@ -511,27 +513,70 @@ export function isAllowedClangBinary(bin: string): boolean {
   return TRUSTED_CLANG_DIRS.some((prefix) => resolved.startsWith(prefix));
 }
 
-/** Reject absolute-path `#include "/..."` or `#embed` directives escaping `projectRoot`. */
-export function hasUnsafeHostPathDirective(source: string, projectRoot: string): string | null {
-  const absRoot = resolve(projectRoot);
-  const re = /^\s*#\s*(?:include|include_next|import|embed)\s*["<]([^">]+)[">]/gm;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source)) !== null) {
-    const target = m[1]!;
-    if (isAbsolute(target)) {
-      const resolved = resolve(target);
-      if (resolved !== absRoot && !resolved.startsWith(absRoot + "/")) {
-        return `UNSAFE_INCLUDE_OR_EMBED: ${target}`;
+export const DEFAULT_ALLOWED_SYSROOTS: readonly string[] = [
+  "/Library/Developer/CommandLineTools", "/Applications/Xcode.app", "/usr/include",
+  "/usr/local/include", "/opt/homebrew/include", "/usr/lib/clang", "/usr/lib/gcc", "/lib",
+];
+const clangMetaCache = new Map<string, Promise<{ version: string; sysroots: string[] }>>();
+
+function getClangMeta(clang: string): Promise<{ version: string; sysroots: string[] }> {
+  let p = clangMetaCache.get(clang);
+  if (!p) {
+    p = Promise.all([
+      spawnIsolatedGroup(clang, ["--version"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }),
+      spawnIsolatedGroup(clang, ["-print-resource-dir"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }),
+      process.platform === "darwin" ? spawnIsolatedGroup("xcrun", ["--show-sdk-path"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }) : Promise.resolve(null),
+    ]).then(([v, r, s]) => ({ version: v.stdout.split("\n")[0] ?? "", sysroots: [r.stdout.trim(), s?.stdout.trim() ?? ""].filter((x) => isAbsolute(x)) }));
+    clangMetaCache.set(clang, p);
+  }
+  return p;
+}
+
+function safeRealpath(p: string): string {
+  let cur = resolve(p);
+  for (let hop = 0; hop < 16; hop++) {
+    try { return realpathSync(cur); } catch {
+      try { if (lstatSync(cur).isSymbolicLink()) { cur = resolve(dirname(cur), readlinkSync(cur)); continue; } } catch { /* missing leaf */ }
+      const tail: string[] = [];
+      for (let q = cur; q !== dirname(q); q = dirname(q)) {
+        tail.unshift(basename(q));
+        try { return resolve(realpathSync(dirname(q)), ...tail); } catch { /* walk up */ }
       }
-    }
-    if (/^\s*#\s*embed\b/.test(m[0])) {
-      const resolved = resolve(absRoot, target);
-      if (resolved !== absRoot && !resolved.startsWith(absRoot + "/")) {
-        return `UNSAFE_INCLUDE_OR_EMBED: ${target}`;
-      }
+      return cur;
     }
   }
-  return null;
+  return cur;
+}
+
+const isInsideRoot = (c: string, r: string): boolean => c === r || c.startsWith(r.endsWith("/") ? r : `${r}/`);
+
+/** Post-clang realpath confinement (SUB-15): rejects paths escaping projectRoot and allowedSysroots. */
+export function confineResolvedPaths(
+  paths: readonly string[], projectRoot: string, allowedSysroots: readonly string[] = DEFAULT_ALLOWED_SYSROOTS, cwd?: string,
+): { ok: boolean; escaped: string[] } {
+  const realRoot = safeRealpath(projectRoot), realSys = allowedSysroots.map(safeRealpath), base = cwd ?? projectRoot;
+  const escaped = new Set<string>();
+  for (const p of paths) {
+    if (!p) continue;
+    const real = safeRealpath(isAbsolute(p) ? p : resolve(base, p));
+    if (!isInsideRoot(real, realRoot) && !realSys.some((s) => isInsideRoot(real, s))) escaped.add(real);
+  }
+  return { ok: escaped.size === 0, escaped: [...escaped] };
+}
+
+/** Scrub clang stderr (S17-05): strip source excerpts/carets and redact host paths outside projectRoot. */
+export function scrubClangStderr(stderr: string, projectRoot: string, allowedSysroots: readonly string[] = []): string {
+  if (!stderr) return "";
+  const realRoot = safeRealpath(projectRoot), realSys = allowedSysroots.map(safeRealpath);
+  const okPath = (p: string) => { const r = safeRealpath(isAbsolute(p) ? p : resolve(projectRoot, p)); return isInsideRoot(r, realRoot) || realSys.some((s) => isInsideRoot(r, s)); };
+  const out: string[] = [];
+  for (const line of stderr.split("\n")) {
+    if (/^\s*\d*\s*\|.*$/.test(line) || /^\s*[\^~]+(?:\s*[\^~]*)*\s*$/.test(line)) continue;
+    const loc = /^([^\s:]+):\d+(?::\d+)?:\s/.exec(line);
+    if (loc && !okPath(loc[1]!)) { out.push("[REDACTED_HOST_PATH]: diagnostic redacted"); continue; }
+    out.push(line.replace(/(?<![A-Za-z0-9_.:/])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")));
+  }
+  return out.join("\n");
 }
 
 /** Parse `clang++ -MM` output (`a.o: a.cpp b.h \`) into the dependency list (excluding the TU itself). */
@@ -690,88 +735,71 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   const projectRoot = resolve(opts.projectRoot ?? baseDir);
   const timeout = opts.timeoutMs ?? DEFAULT_SUBPROCESS_TIMEOUT_MS;
 
-  if (!isAllowedClangBinary(clang)) {
-    return {
-      ok: false,
-      isolation_tier: "HOST_CONFINED",
-      clang_version: "",
-      exit_code: null,
-      diagnostics: `DISALLOWED_COMPILER_BINARY: ${clang}`,
-      transitive_headers: [],
-      negative_dep_probes: [],
-      records: [],
-      functions: [],
-      cache_line_warnings: [],
-      precision_tier: "LEXICAL_CANDIDATE",
-    };
-  }
+  const failClosed = (diagnostics: string, exit_code: number | null = null, clang_version = ""): ClangExtraction => ({
+    ok: false, isolation_tier: "HOST_CONFINED", clang_version, exit_code, diagnostics,
+    transitive_headers: [], negative_dep_probes: [], records: [], functions: [], cache_line_warnings: [],
+    precision_tier: "LEXICAL_CANDIDATE",
+  });
 
-  if (existsSync(file)) {
-    const srcText = readFileSync(file, "utf8");
-    const unsafe = hasUnsafeHostPathDirective(srcText, projectRoot);
-    if (unsafe) {
-      return {
-        ok: false,
-        isolation_tier: "HOST_CONFINED",
-        clang_version: "",
-        exit_code: null,
-        diagnostics: unsafe,
-        transitive_headers: [],
-        negative_dep_probes: [],
-        records: [],
-        functions: [],
-        cache_line_warnings: [],
-        precision_tier: "LEXICAL_CANDIDATE",
-      };
-    }
-  }
+  if (!isAllowedClangBinary(clang)) return failClosed(`DISALLOWED_COMPILER_BINARY: ${clang}`);
+  if (!confineResolvedPaths([file], projectRoot, [], baseDir).ok) return failClosed("UNSAFE_INCLUDE_OR_EMBED: source file escapes projectRoot");
 
-  const common = [
-    `-std=${opts.std ?? "c++23"}`,
-    ...(opts.includeDirs ?? []).map((d) => `-I${d}`),
-    ...(opts.defines ?? []).map((d) => `-D${d}`),
-  ];
+  const meta = await getClangMeta(clang);
+  const sysroots = opts.allowedSysroots ?? [...DEFAULT_ALLOWED_SYSROOTS, ...meta.sysroots];
+  const common = [`-std=${opts.std ?? "c++23"}`, ...(opts.includeDirs ?? []).map((d) => `-I${d}`), ...(opts.defines ?? []).map((d) => `-D${d}`)];
   const run = (extra: string[]) =>
-    spawnIsolatedGroup(clang, [...common, ...extra, file], {
-      cwd: baseDir,
-      timeoutMs: timeout,
-      maxOutputBytes: MAX_SUBPROCESS_BUFFER_BYTES,
-    });
+    spawnIsolatedGroup(clang, [...common, ...extra, file], { cwd: baseDir, timeoutMs: timeout, maxOutputBytes: MAX_SUBPROCESS_BUFFER_BYTES });
 
-  const [ver, mm, ast, neg] = await Promise.all([
-    spawnIsolatedGroup(clang, ["--version"], { timeoutMs: 5_000, maxOutputBytes: 1024 * 1024 }),
-    run(["-MM"]),
-    run(["-fsyntax-only", "-Xclang", "-ast-dump=json"]),
-    run(["-fsyntax-only", "-H", "-v"]),
-  ]);
+  // Confinement preflight via compiler preprocessor (-M -MG -H) BEFORE running AST dump (SUB-15 + S17-05)
+  const pre = await run(["-M", "-MG", "-H"]);
+  if (pre.errorCode || pre.timedOut) return failClosed(pre.errorCode ?? "M_TIMEOUT", pre.exitCode, meta.version);
+  const hPaths = [...pre.stderr.matchAll(/^\.+\s+(.+)$/gm)].map((m) => m[1]!.trim());
+  const missAbs = [...pre.stderr.matchAll(/^(?:(.+?):\d+:\d+:\s+)?fatal error:\s*'([^']+)'\s*file not found/gm)].map((m) =>
+    isAbsolute(m[2]!) ? m[2]! : resolve(m[1] ? dirname(resolve(baseDir, m[1])) : dirname(file), m[2]!),
+  );
+  const depCheck = confineResolvedPaths([...parseMakeDeps(pre.stdout), ...hPaths, ...missAbs], projectRoot, sysroots, baseDir);
+  if (!depCheck.ok) return failClosed(`UNSAFE_INCLUDE_OR_EMBED: ${depCheck.escaped.length} path(s) escaped projectRoot/allowedSysroots`, pre.exitCode, meta.version);
 
-  let records: ExtractedRecord[] = [];
-  let functions: Array<{ name: string; line: number | null }> = [];
-  let parsed = false;
+  const [mm, ast, neg] = await Promise.all([run(["-MM"]), run(["-fsyntax-only", "-Xclang", "-ast-dump=json"]), run(["-fsyntax-only", "-H", "-v"])]);
+  const mmDeps = !mm.errorCode && !mm.timedOut && mm.exitCode === 0 ? parseMakeDeps(mm.stdout) : [];
+  if (!confineResolvedPaths(mmDeps, projectRoot, sysroots, baseDir).ok) return failClosed("UNSAFE_INCLUDE_OR_EMBED: dependency escaped projectRoot/allowedSysroots", mm.exitCode, meta.version);
+
+  let records: ExtractedRecord[] = [], functions: Array<{ name: string; line: number | null }> = [], parsed = false;
   if (ast.stdout && !ast.errorCode && !ast.timedOut) {
-    try {
-      const r = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir);
-      records = r.records;
-      functions = r.functions;
-      parsed = true;
-    } catch {
-      parsed = false;
-    }
+    try { ({ records, functions } = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir)); parsed = true; } catch { parsed = false; }
   }
   const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && mm.exitCode === 0 && ast.exitCode === 0 && parsed;
   const errNote = [mm.errorCode, ast.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null].filter(Boolean).join("; ");
   const negativeProbes = !neg.errorCode && !neg.timedOut && neg.exitCode === 0 ? parseClangNegativeDepProbes(neg.stderr, { projectRoot }) : [];
   return {
-    ok,
-    isolation_tier: "HOST_CONFINED",
-    clang_version: ver.stdout.split("\n")[0] ?? "",
-    exit_code: ast.exitCode,
-    diagnostics: `${errNote ? errNote + "\n" : ""}${mm.stderr}${ast.stderr}`.slice(0, 4000),
-    transitive_headers: !mm.errorCode && !mm.timedOut && mm.exitCode === 0 ? parseMakeDeps(mm.stdout) : [],
-    negative_dep_probes: negativeProbes,
-    records,
-    functions,
-    cache_line_warnings: checkCacheLines(records, opts.targets),
-    precision_tier: ok ? "COMPILER_EXACT" : "LEXICAL_CANDIDATE",
+    ok, isolation_tier: "HOST_CONFINED", clang_version: meta.version, exit_code: ast.exitCode,
+    diagnostics: scrubClangStderr(`${errNote ? errNote + "\n" : ""}${mm.stderr}${ast.stderr}`, projectRoot, sysroots).slice(0, 4000),
+    transitive_headers: mmDeps, negative_dep_probes: negativeProbes, records, functions,
+    cache_line_warnings: checkCacheLines(records, opts.targets), precision_tier: ok ? "COMPILER_EXACT" : "LEXICAL_CANDIDATE",
   };
+}
+
+export interface HostAbiProbeResult {
+  ok: boolean; target_triple: string; pointer_bytes: number; long_bytes: number; cplusplus: string; byte_order: string;
+  records: ExtractedRecord[]; cache_line_warnings: CacheLineWarning[]; alignas128_clean: boolean;
+}
+
+/** S03-01: Live C++23 64B/128B cache-line probe TU verifying host ABI & alignas warnings. */
+export async function probeHostCacheLineAbi(opts: { clang?: string; targets?: CacheLineTargets } = {}): Promise<HostAbiProbeResult> {
+  const clang = opts.clang ?? "clang++";
+  if (!isAllowedClangBinary(clang)) return { ok: false, target_triple: "", pointer_bytes: 0, long_bytes: 0, cplusplus: "", byte_order: "", records: [], cache_line_warnings: [], alignas128_clean: false };
+  const dir = mkdtempSync(join(tmpdir(), "bp-abi-probe-"));
+  try {
+    const tu = join(dir, "probe.cpp");
+    writeFileSync(tu, "#include <cstdint>\nstruct alignas(64) Probe64 { uint64_t v; };\nstruct alignas(128) Probe128 { uint64_t v; };\nstatic_assert(alignof(Probe64) == 64 && alignof(Probe128) == 128);\n");
+    const [tripleR, macroR, ext] = await Promise.all([
+      spawnIsolatedGroup(clang, ["-dumpmachine"], { timeoutMs: 5_000, maxOutputBytes: 4096 }),
+      spawnIsolatedGroup(clang, ["-std=c++23", "-dM", "-E", "-x", "c++", "-"], { input: "", timeoutMs: 5_000, maxOutputBytes: 512 * 1024 }),
+      extractWithClang({ file: tu, cwd: dir, projectRoot: dir, clang, std: "c++23", targets: opts.targets }),
+    ]);
+    const macro = (k: string) => new RegExp(`^#define\\s+${k}\\s+(.+)$`, "m").exec(macroR.stdout)?.[1]?.trim() ?? "";
+    const pointer_bytes = Number.parseInt(macro("__SIZEOF_POINTER__"), 10) || 0, long_bytes = Number.parseInt(macro("__SIZEOF_LONG__"), 10) || 0;
+    const alignas128_clean = ext.ok && !ext.cache_line_warnings.some((w) => w.record === "Probe128"), target_triple = tripleR.stdout.trim();
+    return { ok: ext.ok && Boolean(target_triple) && pointer_bytes > 0 && long_bytes > 0 && alignas128_clean, target_triple, pointer_bytes, long_bytes, cplusplus: macro("__cplusplus"), byte_order: macro("__BYTE_ORDER__"), records: ext.records, cache_line_warnings: ext.cache_line_warnings, alignas128_clean };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
