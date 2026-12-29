@@ -12,7 +12,7 @@ export interface DisjointProvenanceResult {
   canonical_roots: Record<string, string>;
 }
 
-const SPLIT_SUFFIX_RE = /(?:\/(?:tree|blob|commit|pull|refs|archive|raw|releases)\/[^/]+(?:\/.*)?|[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
+const SPLIT_SUFFIX_RE = /(?:\/(?:tree|blob|commit|commits|compare|pull|pulls|issues|wiki|actions|tags|refs|archive|raw|releases)\/[^/]+(?:\/.*)?|\/(?:wiki|actions|tags|pulls|issues)|[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
 
 function collapseDotSegments(p: string): string {
   const out: string[] = [];

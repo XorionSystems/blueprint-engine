@@ -8,77 +8,34 @@
 import { canonicalJson, sha256Hex } from "../../packages/shared/src/canonical.ts";
 export { canonicalJson, sha256Hex };
 
-export type StalenessTier =
-  | "EXACT_MATCH"
-  | "REPO_MOVED_CLOSURE_CLEAN"
-  | "CLOSURE_CHANGED_STALE"
-  | "SYMBOL_MISSING"
-  | "CLOSURE_INCOMPLETE_UNVERIFIED";
+export type StalenessTier = "EXACT_MATCH" | "REPO_MOVED_CLOSURE_CLEAN" | "CLOSURE_CHANGED_STALE" | "SYMBOL_MISSING" | "CLOSURE_INCOMPLETE_UNVERIFIED";
 
 export const CLOSURE_HASH_FIELDS = [
-  "normalized_argv",
-  "expanded_response_files",
-  "forced_includes",
-  "transitive_file_hashes",
-  "negative_dep_probes",
-  "compiler_digest",
-  "sysroot_digest",
-  "target_triple",
-  "indexer_version",
-  "linker_digest",
-  "scoped_dep_closure_digest",
-  "scoped_codegen_digest",
-  "scoped_env_hash",
+  "normalized_argv", "expanded_response_files", "forced_includes", "transitive_file_hashes", "negative_dep_probes",
+  "compiler_digest", "sysroot_digest", "target_triple", "indexer_version", "linker_digest",
+  "scoped_dep_closure_digest", "scoped_codegen_digest", "scoped_env_hash",
 ] as const;
 
 export type ClosureField = (typeof CLOSURE_HASH_FIELDS)[number];
 
 export interface ClosureInput {
-  /** Raw compiler argv (without the compiler executable). May contain `@file` response files. */
   argv: readonly string[];
-  /** Response-file contents keyed by the path used in argv (without the leading `@`). */
   responseFiles?: Readonly<Record<string, string>>;
-  /** Contents of every file in the transitive include/source closure, keyed by repo-relative path. */
   transitiveFiles: Readonly<Record<string, string | Uint8Array>>;
-  /** S25-02: Probed-and-absent header paths along earlier include search directories. */
   negativeDepProbes?: readonly string[];
-  compilerDigest: string;
-  sysrootDigest: string;
-  targetTriple: string;
-  indexerVersion: string;
-  linkerDigest: string;
-  scopedDepClosureDigest: string;
-  scopedCodegenDigest: string;
-  scopedEnvHash: string;
+  compilerDigest: string; sysrootDigest: string; targetTriple: string; indexerVersion: string;
+  linkerDigest: string; scopedDepClosureDigest: string; scopedCodegenDigest: string; scopedEnvHash: string;
 }
 
 export type IncompleteReason =
-  | "MACRO_INCLUDE"
-  | "DLOPEN"
-  | "DLSYM"
-  | "LOADLIBRARY"
-  | "MISSING_RESPONSE_FILE"
-  | "RESPONSE_FILE_RECURSION"
-  | "PCH_FLAG_UNSUPPORTED"
-  | "MISSING_FORCED_INCLUDE"
-  | "EMPTY_CLOSURE"
-  | "MISSING_FIELD";
+  | "MACRO_INCLUDE" | "DLOPEN" | "DLSYM" | "LOADLIBRARY" | "MISSING_RESPONSE_FILE"
+  | "RESPONSE_FILE_RECURSION" | "PCH_FLAG_UNSUPPORTED" | "MISSING_FORCED_INCLUDE" | "EMPTY_CLOSURE" | "MISSING_FIELD";
 
-export interface IncompleteFinding {
-  reason: IncompleteReason;
-  file: string;
-  line: number;
-  evidence: string;
-}
+export interface IncompleteFinding { reason: IncompleteReason; file: string; line: number; evidence: string; }
 
 export interface ClosureHashResult {
-  closure_hash: string;
-  closure_complete: boolean;
-  /** `CLOSURE_INCOMPLETE_UNVERIFIED` when the closure cannot be proven, else `null`. */
-  trust_state: "CLOSURE_INCOMPLETE_UNVERIFIED" | null;
-  fields: Record<ClosureField, unknown>;
-  field_digests: Record<ClosureField, string>;
-  incomplete: IncompleteFinding[];
+  closure_hash: string; closure_complete: boolean; trust_state: "CLOSURE_INCOMPLETE_UNVERIFIED" | null;
+  fields: Record<ClosureField, unknown>; field_digests: Record<ClosureField, string>; incomplete: IncompleteFinding[];
 }
 
 // canonicalJson and sha256Hex re-exported from packages/shared/src/canonical.ts (RFC 8785 JCS single source of truth).
@@ -158,22 +115,8 @@ export function expandResponseFiles(
 }
 
 const VALUE_FLAGS = new Set([
-  "-D",
-  "-U",
-  "-I",
-  "-F",
-  "-isystem",
-  "-iquote",
-  "-idirafter",
-  "-include",
-  "-imacros",
-  "-isysroot",
-  "--sysroot",
-  "-ivfsoverlay",
-  "-resource-dir",
-  "-target",
-  "-x",
-  "-Xclang",
+  "-D", "-U", "-I", "-F", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
+  "-isysroot", "--sysroot", "-ivfsoverlay", "-resource-dir", "-target", "-x", "-Xclang",
 ]);
 
 /** Flags that affect semantics/ABI (including -O* for __OPTIMIZE__ and -Wl,* symbol visibility). */
@@ -312,24 +255,59 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
 // Incomplete / unprovable closure detection
 // ---------------------------------------------------------------------------
 
-const CPP_EXT_CI = /\.(?:cc|cpp|cxx|c\+\+|cp|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|mm|cu|cuh|hip|cppm|ccm|cxxm|ixx)$/i;
-export const isCFamilyPath = (p: string) => /\.(?:[chm]|C|H|M)$/.test(p) || CPP_EXT_CI.test(p);
+const CPP_EXT_CI = /\.(?:cc|cpp|cxx|c\+\+|cp|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|mm|cu|cuh|hip|cppm|ccm|cxxm|ixx|metal|cl|mpp|ii)$/i;
+export const isCFamilyPath = (p: string) => /\.(?:[chmS]|C|H|M)$/.test(p) || CPP_EXT_CI.test(p);
 export const rawStringModesFor = (p: string): readonly boolean[] =>
   (p.endsWith(".c") || /\.(?:h|inc|def)$/i.test(p)) ? [false, true] : (p.endsWith(".C") || CPP_EXT_CI.test(p)) ? [true] : [false];
+export type LexLang = "c" | "cpp" | "js" | "jsx" | "py" | "rs" | "go" | "other";
+export function lexLangFor(p: string): LexLang {
+  if (/\.[cm]?[jt]sx$/i.test(p)) return "jsx";
+  if (/\.[cm]?[jt]s$/i.test(p)) return "js";
+  if (/\.py$/i.test(p)) return "py";
+  if (/\.rs$/i.test(p)) return "rs";
+  if (/\.go$/i.test(p)) return "go";
+  return isCFamilyPath(p) ? "cpp" : "other";
+}
 const isRawPrefix = (s: string, i: number) => {
   const b = (k: number) => k <= 0 || !/[\p{ID_Continue}$]$/u.test(s.slice(Math.max(0, k - 2), k));
   return b(i) || ((s[i - 1] === "L" || s[i - 1] === "u" || s[i - 1] === "U") && b(i - 1)) || (s.slice(i - 2, i) === "u8" && b(i - 2));
 };
-const JS_RE_PRE_KW = /\b(?:return|throw|case|in|of|typeof|void|delete|new|yield|await|do|else)$/;
-const JS_OBJ_KW = /\b(?:return|throw|in|of|typeof|void|delete|new|yield|await)$/;
+const JS_RE_PRE_KW = /(?<!\.\s*)(?<![\p{ID_Continue}$])(?:return|throw|case|in|of|typeof|void|delete|new|yield|await|do|else)$/u;
+const JS_OBJ_KW = /(?<!\.\s*)(?<![\p{ID_Continue}$])(?:return|throw|in|of|typeof|void|delete|new|yield|await)$/u;
+const RS_CHAR_RE = /^'(?:[^'\\\n]|\\(?:[nrt0\\'"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}))'/;
 const isJsRegexStart = (t: string): boolean => !t || (!(t.endsWith("++") || t.endsWith("--")) && ("([=,;:!&|?{~^+-*%<>".includes(t[t.length - 1]!) || JS_RE_PRE_KW.test(t)));
+const isJsExprPrefix = (t: string, bStack: readonly boolean[]): boolean => {
+  if (!t || t.endsWith("++") || t.endsWith("--") || t.endsWith("=>")) return false;
+  const ch = t[t.length - 1]!;
+  if (ch === ":") return bStack[bStack.length - 1] === true;
+  return "([=,?!&|+~^*-/%<>".includes(ch) || JS_OBJ_KW.test(t);
+};
 const isJsObjBrace = (t: string, bStack: readonly boolean[], lastParen: string): boolean => {
   if (!t || t.endsWith("=>")) return false;
   if (t.endsWith("${")) return true;
   if (t.endsWith(")")) return lastParen === "fnexpr";
-  const last = t[t.length - 1]!;
-  if (last === ":") return bStack[bStack.length - 1] === true;
-  return "([=,?!&|+~^*-".includes(last) || JS_OBJ_KW.test(t);
+  const cm = /(?<!\.\s*)(?<![\p{ID_Continue}$])class\b[^;{}]*$/u.exec(t);
+  if (cm) return isJsExprPrefix(t.slice(0, cm.index).trimEnd(), bStack);
+  return isJsExprPrefix(t, bStack);
+};
+const looksLikeJsxTag = (s: string, start: number): boolean => {
+  if (s[start + 1] === ">") return true;
+  if (!/[A-Za-z_$]/.test(s[start + 1] ?? "")) return false;
+  let j = start + 2, d = 0, q = "";
+  while (j < s.length && j - start < 256) {
+    const ch = s[j]!;
+    if (q) { if (ch === "\\") j++; else if (ch === q) q = ""; }
+    else if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "{") d++;
+    else if (ch === "}") { if (d > 0) d--; }
+    else if (d === 0) {
+      if (ch === ">") return true;
+      if (ch === "," || ch === ";") return false;
+      if (/\s/.test(ch) && /^\s+extends\b/.test(s.slice(j))) return false;
+    }
+    j++;
+  }
+  return false;
 };
 const isHexOrDecDigit = (ch: string | undefined) => ch !== undefined && /[0-9A-Fa-f]/.test(ch);
 function isNumericDigitSeparator(src: string, idx: number): boolean {
@@ -339,34 +317,85 @@ function isNumericDigitSeparator(src: string, idx: number): boolean {
   return /[0-9]/.test(src[j]!) && (j === 0 || !/[A-Za-z0-9_$]/.test(src[j - 1]!));
 }
 
-/** Fail-closed comment & string lexer preserving line numbers (C++14 digit separators, raw strings, JS regexes, templates, comments). */
-export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false, allowRawStrings = true, allowJsRegex = false): string {
+/** Language-aware fail-closed comment & string lexer preserving line numbers (C/C++, JS/TS/JSX/TSX, Python, Rust, Go). */
+export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false, allowRawStrings = true, langArg?: LexLang | boolean): string {
+  const lang: LexLang = typeof langArg === "string" ? langArg : langArg === true ? "js" : allowRawStrings ? "cpp" : "c";
+  const isJs = lang === "js" || lang === "jsx", isJsx = lang === "jsx", isPy = lang === "py", isRs = lang === "rs", isGo = lang === "go";
+  const backtick = isJs || isGo || (allowBacktick && lang === "other");
   src = src.replace(/\r\n|\r/g, "\n");
-  let out = "", i = 0, lastCloseRegex = true, lastParen = "expr";
-  const n = src.length, tplBraces: number[] = [], pStack: string[] = [], bStack: boolean[] = [];
+  let out = "", i = 0, lastCloseRegex = true, lastParen = "expr", tagAngles = 0;
+  const n = src.length, owners: Array<"code" | "tpl" | "jsx_expr"> = [], pStack: string[] = [], bStack: boolean[] = [], jsxModes: Array<"jsx_text" | "jsx_tag" | "jsx_expr"> = [];
   const scanTpl = () => {
     while (i < n && src[i] !== "`") {
       if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "; i += 2; continue; }
-      if (src[i] === "$" && src[i + 1] === "{") { out += "${"; i += 2; tplBraces.push(0); return; }
+      if (isJs && src[i] === "$" && src[i + 1] === "{") { out += "${"; i += 2; owners.push("tpl"); return; }
       out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++;
     }
     if (i < n && src[i] === "`") { out += "`"; i++; }
   };
   while (i < n) {
-    const c = src[i]!, d = src[i + 1];
-    if (c === "/" && d === "/") { while (i < n && src[i] !== "\n") (out += " "), i++; continue; }
-    if (c === "/" && d === "*") {
-      out += "  "; i += 2;
-      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) (out += src[i] === "\n" && !collapseCommentNl ? "\n" : " "), i++;
-      if (i < n) (out += "  "), (i += 2);
-      continue;
+    const c = src[i]!, d = src[i + 1], jMode = jsxModes[jsxModes.length - 1];
+    if (jMode === "jsx_text") {
+      if (c === "{") { out += "{"; i++; owners.push("jsx_expr"); jsxModes.push("jsx_expr"); continue; }
+      if (c === "<" && d === "/") {
+        while (i < n && src[i] !== ">") { out += src[i]!; i++; }
+        if (i < n) { out += ">"; i++; }
+        jsxModes.pop(); continue;
+      }
+      if (c === "<" && looksLikeJsxTag(src, i)) {
+        if (d === ">") { out += "<>"; i += 2; jsxModes.push("jsx_text"); continue; }
+        out += "<"; i++; tagAngles = 0; jsxModes.push("jsx_tag"); continue;
+      }
+      out += c === "\n" ? "\n" : keepStrings ? c : " "; i++; continue;
     }
-    if (allowJsRegex && c === "/" && d !== "/" && d !== "*") {
+    if (jMode === "jsx_tag") {
+      if (c === "{") { out += "{"; i++; owners.push("jsx_expr"); jsxModes.push("jsx_expr"); continue; }
+      if (c === "<") { tagAngles++; out += "<"; i++; continue; }
+      if (c === "/" && d === ">" && tagAngles === 0) { out += "/>"; i += 2; jsxModes.pop(); continue; }
+      if (c === ">") { if (tagAngles > 0) tagAngles--; else jsxModes[jsxModes.length - 1] = "jsx_text"; out += ">"; i++; continue; }
+    }
+    if (isPy) {
+      if (c === "#") { while (i < n && src[i] !== "\n") (out += " "), i++; continue; }
+      if ((c === '"' || c === "'") && src[i + 1] === c && src[i + 2] === c) {
+        const q3 = c + c + c; out += q3; i += 3;
+        while (i < n && !src.startsWith(q3, i)) {
+          if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "; i += 2; continue; }
+          out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++;
+        }
+        if (src.startsWith(q3, i)) { out += q3; i += 3; }
+        continue;
+      }
+    } else {
+      if (c === "/" && d === "/") {
+        while (i < n && src[i] !== "\n" && (!isJs || (src[i] !== "\u2028" && src[i] !== "\u2029"))) (out += " "), i++;
+        if (isJs && (src[i] === "\u2028" || src[i] === "\u2029")) { out += "\n"; i++; }
+        continue;
+      }
+      if (c === "/" && d === "*") {
+        out += "  "; i += 2;
+        let depth = 1;
+        while (i < n && depth > 0) {
+          if (isRs && src[i] === "/" && src[i + 1] === "*") { depth++; out += "  "; i += 2; continue; }
+          if (src[i] === "*" && src[i + 1] === "/") { depth--; out += "  "; i += 2; continue; }
+          out += src[i] === "\n" && !collapseCommentNl ? "\n" : " "; i++;
+        }
+        continue;
+      }
+    }
+    if (isJs && (c === "\u2028" || c === "\u2029")) { out += "\n"; i++; continue; }
+    if (isJsx && c === "<" && jMode !== "jsx_tag") {
+      const t = out.trimEnd();
+      if ((t.endsWith(")") || t.endsWith("}") ? lastCloseRegex : isJsRegexStart(t) || t.endsWith("=>")) && looksLikeJsxTag(src, i)) {
+        if (d === ">") { out += "<>"; i += 2; jsxModes.push("jsx_text"); continue; }
+        out += "<"; i++; tagAngles = 0; jsxModes.push("jsx_tag"); continue;
+      }
+    }
+    if (isJs && c === "/" && d !== "/" && d !== "*" && jMode !== "jsx_tag") {
       const t = out.trimEnd();
       if (t.endsWith(")") || t.endsWith("}") ? lastCloseRegex : isJsRegexStart(t)) {
         out += "/"; i++;
         let inClass = false;
-        while (i < n && src[i] !== "\n") {
+        while (i < n && src[i] !== "\n" && src[i] !== "\u2028" && src[i] !== "\u2029") {
           if (src[i] === "\\" && i + 1 < n) { out += keepStrings ? src[i]! + src[i + 1]! : "  "; i += 2; continue; }
           if (src[i] === "[") inClass = true;
           else if (src[i] === "]") inClass = false;
@@ -376,40 +405,57 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
         continue;
       }
     }
-    if (allowRawStrings && c === "R" && d === '"' && isRawPrefix(src, i)) {
+    if (isRs && (c === "r" || ((c === "b" || c === "c") && d === "r")) && (i === 0 || !/[\p{ID_Continue}$]$/u.test(src.slice(Math.max(0, i - 2), i)))) {
+      const rm = /^(?:b|c)?r(#*)"/.exec(src.slice(i));
+      if (rm) {
+        const endM = `"${rm[1]!}`, closeIdx = src.indexOf(endM, i + rm[0].length);
+        const endPos = closeIdx === -1 ? n : closeIdx + endM.length, slice = src.slice(i, endPos);
+        out += keepStrings ? slice : slice.replace(/[^\n]/g, " "); i = endPos; continue;
+      }
+    }
+    if (allowRawStrings && !isJs && !isPy && !isRs && !isGo && c === "R" && d === '"' && isRawPrefix(src, i)) {
       const openParen = src.indexOf("(", i + 2);
       if (openParen !== -1 && openParen - (i + 2) <= 16 && !/[\s)\\]/.test(src.slice(i + 2, openParen))) {
         const endMarker = `)${src.slice(i + 2, openParen)}"`, closeIdx = src.indexOf(endMarker, openParen + 1);
         const endPos = closeIdx === -1 ? n : closeIdx + endMarker.length, slice = src.slice(i, endPos);
-        out += keepStrings ? slice : slice.replace(/[^\n]/g, " ");
-        i = endPos;
-        continue;
+        out += keepStrings ? slice : slice.replace(/[^\n]/g, " "); i = endPos; continue;
       }
     }
-    if (allowBacktick && c === "`") { out += "`"; i++; scanTpl(); continue; }
-    if (c === "'" && isNumericDigitSeparator(src, i)) { out += c; i++; continue; }
+    if (backtick && c === "`") {
+      out += "`"; i++;
+      if (isGo) { while (i < n && src[i] !== "`") { out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++; } if (i < n) { out += "`"; i++; } }
+      else scanTpl();
+      continue;
+    }
+    if (isRs && c === "'") {
+      const cm = RS_CHAR_RE.exec(src.slice(i));
+      if (cm) { out += keepStrings ? cm[0] : `'${" ".repeat(cm[0].length - 2)}'`; i += cm[0].length; continue; }
+      out += c; i++; continue;
+    }
+    if (!isJs && !isPy && !isRs && c === "'" && isNumericDigitSeparator(src, i)) { out += c; i++; continue; }
     if (c === '"' || c === "'") {
       const q = c; out += q; i++;
-      while (i < n && src[i] !== q && src[i] !== "\n") {
-        if (src[i] === "\\" && i + 1 < n) { out += keepStrings ? src[i]! + src[i + 1]! : "  "; i += 2; continue; }
-        out += keepStrings ? src[i]! : " "; i++;
+      while (i < n && src[i] !== q && (isRs || src[i] !== "\n")) {
+        if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "; i += 2; continue; }
+        out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++;
       }
       if (i < n && src[i] === q) (out += q), i++;
       continue;
     }
-    if (allowJsRegex && c === "(") {
+    if (isJs && c === "(") {
       const t = out.trimEnd();
-      const fnM = /\bfunction\b(?:\s*\*?\s*[\p{ID_Start}$_][\p{ID_Continue}$]*)?$/u.exec(t);
-      pStack.push(/\b(?:if|while|for|with)$/.test(t) ? "ctrl" : fnM ? (isJsRegexStart(t.slice(0, fnM.index).trimEnd()) ? "fnexpr" : "fndecl") : "expr");
-    } else if (allowJsRegex && c === ")") {
+      const fnM = /(?<!\.\s*)(?<![\p{ID_Continue}$])(?:async\s+)?function\b(?:\s*\*?\s*[\p{ID_Start}$_][\p{ID_Continue}$]*)?$/u.exec(t);
+      pStack.push(/(?<!\.\s*)(?<![\p{ID_Continue}$])(?:if|while|for|with)$/u.test(t) ? "ctrl" : fnM ? (isJsExprPrefix(t.slice(0, fnM.index).trimEnd(), bStack) ? "fnexpr" : "fndecl") : "expr");
+    } else if (isJs && c === ")") {
       lastParen = pStack.pop() ?? "expr"; lastCloseRegex = lastParen === "ctrl";
     } else if (c === "{") {
-      if (tplBraces.length > 0) tplBraces[tplBraces.length - 1]!++;
-      if (allowJsRegex) bStack.push(isJsObjBrace(out.trimEnd(), bStack, lastParen));
+      owners.push("code");
+      if (isJs) bStack.push(isJsObjBrace(out.trimEnd(), bStack, lastParen));
     } else if (c === "}") {
-      if (tplBraces.length > 0 && tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); out += "}"; i++; scanTpl(); continue; }
-      if (tplBraces.length > 0) tplBraces[tplBraces.length - 1]!--;
-      if (allowJsRegex) lastCloseRegex = bStack.length > 0 ? !bStack.pop()! : true;
+      const own = owners.pop();
+      if (own === "tpl") { out += "}"; i++; scanTpl(); continue; }
+      if (own === "jsx_expr") { jsxModes.pop(); out += "}"; i++; continue; }
+      if (isJs) lastCloseRegex = bStack.length > 0 ? !bStack.pop()! : true;
     }
     out += c; i++;
   }
@@ -418,7 +464,7 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
 
 const MACRO_INCLUDE_RE = /^\s*(?:#|%:|\?\?=)\s*(?:include|include_next|import|embed)\s+(?![<"])\S/;
 const DL_RES: Array<[IncompleteReason, RegExp]> = [
-  ["DLOPEN", /\b(?:dlopen|dlmopen)\b/g],
+  ["DLOPEN", /\b(?:dlopen|dlmopen)\b|\bctypes\.CDLL\b/g],
   ["DLSYM", /\b(?:dlsym|dlvsym)\b/g],
   ["LOADLIBRARY", /\b(?:LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\b/g],
 ];
@@ -448,11 +494,12 @@ export function splicePhase12(source: string, isCFamily = true, spliceTrigraphs 
   return { normSrc, spliced, origLineAt: (off: number) => { let ln = lineOfOffset(spliced, off); for (const sp of splicePos) if (sp <= off) ln++; else break; return ln; } };
 }
 
+const BRACKET_DL_RE = /\[\s*["'](?:dlopen|dlmopen|dlsym|dlvsym|LoadLibrary(?:Ex)?[AW]?|GetProcAddress)["']\s*\]/g;
+
 export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
   const findings: IncompleteFinding[] = [];
   const seen = new Set<string>();
-  const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path), allowJsRegex = /\.[cm]?[jt]sx?$/i.test(path);
-  const cFam = isCFamilyPath(path), triModes = cFam && source.includes("??") ? [false, true] : [false];
+  const lang = lexLangFor(path), cFam = isCFamilyPath(path), triModes = cFam && source.includes("??") ? [false, true] : [false];
   const add = (reason: IncompleteReason, line: number, evidence: string) => {
     const k = `${reason}|${line}`;
     if (!seen.has(k)) { seen.add(k); findings.push({ reason, file: path, line, evidence }); }
@@ -461,20 +508,24 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
     const { normSrc, spliced, origLineAt } = splicePhase12(source, cFam, spliceTri);
     const rawLines = normSrc.split("\n");
     for (const allowRaw of rawStringModesFor(path)) {
-      const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw, allowJsRegex);
-      const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw, allowJsRegex);
+      const withStrings = stripCommentsAndStrings(spliced, true, true, true, allowRaw, lang);
+      const noStrings = stripCommentsAndStrings(spliced, false, true, false, allowRaw, lang);
       const wsLines = withStrings.split("\n");
       for (let i = 0, lineOff = 0; i < wsLines.length; lineOff += wsLines[i]!.length + 1, i++) {
         const line = wsLines[i]!;
-        if (MACRO_INCLUDE_RE.test(line)) add("MACRO_INCLUDE", origLineAt(lineOff + Math.max(0, line.search(/\S/))), line.trim());
+        if (cFam && MACRO_INCLUDE_RE.test(line)) add("MACRO_INCLUDE", origLineAt(lineOff + Math.max(0, line.search(/\S/))), line.trim());
       }
       for (const [reason, re] of DL_RES) {
         re.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = re.exec(noStrings)) !== null) {
+        for (let m: RegExpExecArray | null; (m = re.exec(noStrings)) !== null; ) {
           const lineNo = origLineAt(m.index);
           add(reason, lineNo, (rawLines[lineNo - 1] ?? m[0]).trim());
         }
+      }
+      BRACKET_DL_RE.lastIndex = 0;
+      for (let m: RegExpExecArray | null; (m = BRACKET_DL_RE.exec(withStrings)) !== null; ) {
+        const lineNo = origLineAt(m.index);
+        add("DLOPEN", lineNo, (rawLines[lineNo - 1] ?? m[0]).trim());
       }
     }
   }
@@ -506,97 +557,41 @@ export function computeClosureHash(input: ClosureInput): ClosureHashResult {
     incomplete.push({ reason: "EMPTY_CLOSURE", file: "", line: 0, evidence: "no transitive files" });
   }
   for (const [k, v] of [
-    ["compiler_digest", input.compilerDigest],
-    ["sysroot_digest", input.sysrootDigest],
-    ["target_triple", input.targetTriple],
-    ["indexer_version", input.indexerVersion],
-    ["linker_digest", input.linkerDigest],
-    ["scoped_dep_closure_digest", input.scopedDepClosureDigest],
-    ["scoped_codegen_digest", input.scopedCodegenDigest],
-    ["scoped_env_hash", input.scopedEnvHash],
-  ] as const) {
-    if (!v) incomplete.push({ reason: "MISSING_FIELD", file: "", line: 0, evidence: k });
-  }
+    ["compiler_digest", input.compilerDigest], ["sysroot_digest", input.sysrootDigest], ["target_triple", input.targetTriple],
+    ["indexer_version", input.indexerVersion], ["linker_digest", input.linkerDigest], ["scoped_dep_closure_digest", input.scopedDepClosureDigest],
+    ["scoped_codegen_digest", input.scopedCodegenDigest], ["scoped_env_hash", input.scopedEnvHash],
+  ] as const) if (!v) incomplete.push({ reason: "MISSING_FIELD", file: "", line: 0, evidence: k });
 
   const negative_dep_probes = [...new Set(input.negativeDepProbes ?? [])].sort();
   const fields: Record<ClosureField, unknown> = {
-    normalized_argv,
-    expanded_response_files: expanded.responseFileHashes.map((r) => r.sha256),
-    forced_includes,
-    transitive_file_hashes,
-    negative_dep_probes,
-    compiler_digest: input.compilerDigest,
-    sysroot_digest: input.sysrootDigest,
-    target_triple: input.targetTriple,
-    indexer_version: input.indexerVersion,
-    linker_digest: input.linkerDigest,
-    scoped_dep_closure_digest: input.scopedDepClosureDigest,
-    scoped_codegen_digest: input.scopedCodegenDigest,
-    scoped_env_hash: input.scopedEnvHash,
+    normalized_argv, expanded_response_files: expanded.responseFileHashes.map((r) => r.sha256), forced_includes,
+    transitive_file_hashes, negative_dep_probes, compiler_digest: input.compilerDigest, sysroot_digest: input.sysrootDigest,
+    target_triple: input.targetTriple, indexer_version: input.indexerVersion, linker_digest: input.linkerDigest,
+    scoped_dep_closure_digest: input.scopedDepClosureDigest, scoped_codegen_digest: input.scopedCodegenDigest, scoped_env_hash: input.scopedEnvHash,
   };
   const field_digests = {} as Record<ClosureField, string>;
   for (const f of CLOSURE_HASH_FIELDS) field_digests[f] = sha256Hex(canonicalJson(fields[f]));
-  const closure_hash = `sha256:${sha256Hex(canonicalJson(field_digests))}`;
-  const closure_complete = incomplete.length === 0;
-  return {
-    closure_hash,
-    closure_complete,
-    trust_state: closure_complete ? null : "CLOSURE_INCOMPLETE_UNVERIFIED",
-    fields,
-    field_digests,
-    incomplete,
-  };
+  const closure_hash = `sha256:${sha256Hex(canonicalJson(field_digests))}`, closure_complete = incomplete.length === 0;
+  return { closure_hash, closure_complete, trust_state: closure_complete ? null : "CLOSURE_INCOMPLETE_UNVERIFIED", fields, field_digests, incomplete };
 }
 
-// ---------------------------------------------------------------------------
-// Tiered staleness
-// ---------------------------------------------------------------------------
+export interface StoredClosureRef { closure_hash: string; git_commit_sha: string; closure_complete?: boolean; }
+export interface CurrentClosureRef { closure_hash: string | null; git_commit_sha: string; closure_complete: boolean; symbol_present: boolean; }
 
-export interface StoredClosureRef {
-  closure_hash: string;
-  git_commit_sha: string;
-  closure_complete?: boolean;
-}
-
-export interface CurrentClosureRef {
-  closure_hash: string | null;
-  git_commit_sha: string;
-  closure_complete: boolean;
-  symbol_present: boolean;
-}
-
-/**
- * Fail-closed ordering: an unprovable closure (stored or current) always wins, so
- * REPO_MOVED_CLOSURE_CLEAN can never be returned for an incomplete closure.
- */
 export function classifyStaleness(stored: StoredClosureRef, current: CurrentClosureRef): StalenessTier {
-  if (stored.closure_complete === false || !current.closure_complete || !current.closure_hash || !stored.closure_hash) {
-    return "CLOSURE_INCOMPLETE_UNVERIFIED";
-  }
+  if (stored.closure_complete === false || !current.closure_complete || !current.closure_hash || !stored.closure_hash) return "CLOSURE_INCOMPLETE_UNVERIFIED";
   if (!current.symbol_present) return "SYMBOL_MISSING";
   if (stored.closure_hash !== current.closure_hash) return "CLOSURE_CHANGED_STALE";
   return stored.git_commit_sha === current.git_commit_sha ? "EXACT_MATCH" : "REPO_MOVED_CLOSURE_CLEAN";
 }
 
-/**
- * S25-02: Parse `clang++ -H -v` stderr to compute probed-and-absent header paths along earlier
- * include search dirs before the winning header. Creating a file at any returned path shadows
- * the resolved include and invalidates the closure hash.
- */
 export function parseClangNegativeDepProbes(stderr: string, opts: { projectRoot?: string } = {}): string[] {
-  const searchDirs: string[] = [];
-  const included: string[] = [];
+  const searchDirs: string[] = [], included: string[] = [];
   let inSearch = false;
   for (const raw of stderr.split("\n")) {
     const line = raw.trimEnd();
-    if (line.includes('#include "..." search starts here:') || line.includes("#include <...> search starts here:")) {
-      inSearch = true;
-      continue;
-    }
-    if (line.startsWith("End of search list.")) {
-      inSearch = false;
-      continue;
-    }
+    if (line.includes('#include "..." search starts here:') || line.includes("#include <...> search starts here:")) { inSearch = true; continue; }
+    if (line.startsWith("End of search list.")) { inSearch = false; continue; }
     if (inSearch && line.startsWith(" ")) {
       const dir = line.trim().replace(/\s+\(framework directory\)$/, "");
       if (dir && !searchDirs.includes(dir)) searchDirs.push(dir);
@@ -613,9 +608,7 @@ export function parseClangNegativeDepProbes(stderr: string, opts: { projectRoot?
       const dir = searchDirs[i]!.replace(/\/+$/, "");
       if (inc.startsWith(dir + "/")) {
         const relHeader = inc.slice(dir.length + 1);
-        for (let earlier = 0; earlier < i; earlier++) {
-          probes.add(norm(`${searchDirs[earlier]!.replace(/\/+$/, "")}/${relHeader}`));
-        }
+        for (let earlier = 0; earlier < i; earlier++) probes.add(norm(`${searchDirs[earlier]!.replace(/\/+$/, "")}/${relHeader}`));
         break;
       }
     }

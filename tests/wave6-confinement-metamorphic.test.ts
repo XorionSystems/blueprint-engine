@@ -343,8 +343,18 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scanIncompleteClosure("re_obj.js", 'let r = {a:1}/1; process.dlopen(m,"x") // /\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("re_both.js", 'if (x) /"/.test(y); let r = {a:1}/1; process.dlopen(m,"x") // /\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("tpl_nest.js", "var x = `${'}'+'`'}`; process.dlopen(m);\n").some((f) => f.reason === "DLOPEN")).toBe(true);
+    // Critic B Round 14 P1 #1-#4 + P2: JS U+2028/U+2029, fn decl regex, member/$-keyword div, JSX/TSX text, Python // floor div, Rust 'a lifetime, bracket ["dlopen"]
+    expect(scanIncompleteClosure("u2028.js", "// x\u2028process.dlopen(m)").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("fndecl.js", 'x=1; function f(){} /"/.test(y); process.dlopen(m)').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("memkw.js", "x = o.of / 2; process.dlopen(m); y = 4 / 1").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("dkw.js", "x = $in / 2; process.dlopen(m); y = 4 / 1").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("jsx1.tsx", "const a = <p>don't</p>; process.dlopen(m)").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("jsx2.tsx", "const a = <a>http://x</a>; process.dlopen(m)").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("py.py", "x = 1 // 1; ctypes.CDLL(p)").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("rs.rs", "fn f<'a>(p:&str){ libc::dlopen(p.as_ptr(),2); }").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("brk.js", 'process["dlopen"](m,p)').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("ind.cpp", 'void*(*f)(const char*,int) = dlopen; (dlopen)("x",0);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
-    // Critic B Round 9-13: seam-extractor catches all raw-string, trigraph, JS regex-vs-div, nested template, and splice bypasses
+    // Critic B Round 9-14: seam-extractor catches all raw-string, trigraph, JS/JSX/Python/Rust lexer, and splice bypasses
     for (const [path, content, want] of [
       ["a.c", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
       ["a.h", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
@@ -359,6 +369,14 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
       ["re_obj.js", 'let r = {a:1}/1; process.dlopen(m,"x") // /\n', "DLOPEN"],
       ["re_both.js", 'if (x) /"/.test(y); let r = {a:1}/1; process.dlopen(m,"x") // /\n', "DLOPEN"],
       ["tpl_nest.js", "var x = `${'}'+'`'}`; process.dlopen(m);\n", "DLOPEN"],
+      ["u2028.js", "// x\u2028process.dlopen(m)", "DLOPEN"],
+      ["fndecl.js", 'x=1; function f(){} /"/.test(y); process.dlopen(m)', "DLOPEN"],
+      ["memkw.js", "x = o.of / 2; process.dlopen(m); y = 4 / 1", "DLOPEN"],
+      ["jsx1.tsx", "const a = <p>don't</p>; process.dlopen(m)", "DLOPEN"],
+      ["jsx2.tsx", "const a = <a>http://x</a>; process.dlopen(m)", "DLOPEN"],
+      ["py.py", "x = 1 // 1; ctypes.CDLL(p)", "DLOPEN"],
+      ["rs.rs", "fn f<'a>(p:&str){ libc::dlopen(p.as_ptr(),2); }", "DLOPEN"],
+      ["brk.js", 'process["dlopen"](m,p)', "DLOPEN"],
       ["up.CPP", 'const char*a=R"x(" )x"; void f(){dlopen("l",0);} const char*b=R"y(" )y";\n', "DLOPEN"],
       ["alt.c++", 'void f(){ dlopen("x",0); }\n', "DLOPEN"],
       ["objc.m", 'char*s=R"(a"; dlopen(p,0); //)"\n', "DLOPEN"],

@@ -42,9 +42,9 @@ export interface CodebaseIntake {
   codebase_sha256: string;
 }
 
-export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|cppm|ccm|cxxm|ixx)$/i;
-const CPP_SRC_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|mm|cu|hip|cppm|ccm|cxxm|ixx)$/i;
-export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|cppm|ccm|cxxm|ixx|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml)$/i;
+export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S)$/i;
+const CPP_SRC_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|mm|cu|hip|cppm|ccm|cxxm|mpp|ixx)$/i;
+export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sh|rb|php|kt|swift|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml)$/i;
 
 async function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
   const r = await spawnIsolatedGroup(cmd, args, {

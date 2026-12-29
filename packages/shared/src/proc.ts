@@ -72,18 +72,10 @@ export async function spawnIsolatedGroup(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      killGroup();
+      if (graceTimer) clearTimeout(graceTimer);
+      if (timedOut || errorCode) killGroup();
       const stdoutBuf = Buffer.concat(outChunks);
-      resolvePromise({
-        exitCode,
-        timedOut,
-        errorCode,
-        stdout: stdoutBuf.toString("utf8"),
-        stdoutBuf,
-        stderr: Buffer.concat(errChunks).toString("utf8"),
-        stdoutTruncated,
-        stderrTruncated,
-      });
+      resolvePromise({ exitCode, timedOut, errorCode, stdout: stdoutBuf.toString("utf8"), stdoutBuf, stderr: Buffer.concat(errChunks).toString("utf8"), stdoutTruncated, stderrTruncated });
     };
 
     if (opts.input !== undefined && child.stdin) {
@@ -95,8 +87,7 @@ export async function spawnIsolatedGroup(
       if (outBytes < maxBytes) {
         const rem = maxBytes - outBytes;
         const take = d.length <= rem ? d : d.subarray(0, rem);
-        outChunks.push(take);
-        outBytes += take.length;
+        outChunks.push(take); outBytes += take.length;
         if (d.length > rem) stdoutTruncated = true;
       } else if (d.length > 0) stdoutTruncated = true;
     });
@@ -104,22 +95,19 @@ export async function spawnIsolatedGroup(
       if (errBytes < maxBytes) {
         const rem = maxBytes - errBytes;
         const take = d.length <= rem ? d : d.subarray(0, rem);
-        errChunks.push(take);
-        errBytes += take.length;
+        errChunks.push(take); errBytes += take.length;
         if (d.length > rem) stderrTruncated = true;
       } else if (d.length > 0) stderrTruncated = true;
     });
 
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
       timedOut = true;
       killGroup();
+      graceTimer = setTimeout(() => finish(null, null), 150);
     }, opts.timeoutMs);
 
-    child.on("error", (err: NodeJS.ErrnoException) => {
-      finish(null, err.code ?? "SPAWN_ERROR");
-    });
-    child.on("close", (code) => {
-      finish(code, null);
-    });
+    child.on("error", (err: NodeJS.ErrnoException) => finish(null, err.code ?? "SPAWN_ERROR"));
+    child.on("close", (code) => finish(code, null));
   });
 }
