@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 export interface RatchetConfig {
   complexity_budget: {
@@ -215,6 +215,79 @@ export function parseExpectCallsFromStderr(stderr: string): number {
   return Number.parseInt(matches[matches.length - 1]![1]!, 10);
 }
 
+const LAYER_RANK: Readonly<Record<string, number>> = {
+  "packages/shared": 0, forge: 1, "packages/overlay": 2, "packages/fact-index": 2, "packages/tenancy": 2,
+  "packages/memo-kernel": 2, "packages/decision-cards": 3, "packages/grounding": 3, "packages/query-plane": 3,
+  "packages/governance": 4, "packages/ingest": 4,
+};
+const PURE_DOMAIN_FILES = new Set([
+  "packages/shared/src/canonical.ts", "packages/shared/src/stats.ts", "packages/shared/src/provenance.ts",
+  "packages/decision-cards/src/card.ts", "forge/truth2-traces/drift-detector.ts", "forge/truth3-formal/tri-agent.ts",
+]);
+const FORBIDDEN_DOMAIN_IO = new Set([
+  "node:fs", "fs", "node:fs/promises", "fs/promises", "node:child_process", "child_process",
+  "node:net", "net", "node:http", "http", "node:https", "https", "bun", "bun:sqlite",
+]);
+
+function layerOf(relPath: string): { key: string; rank: number } | null {
+  const parts = relPath.split("/");
+  const key = parts[0] === "forge" ? "forge" : parts[0] === "packages" && parts[1] ? `packages/${parts[1]}` : "";
+  return key && Object.hasOwn(LAYER_RANK, key) ? { key, rank: LAYER_RANK[key]! } : null;
+}
+
+/** S20-05: Architecture layer DAG, cycle detection & pure-domain-no-I/O fitness gate via Bun.Transpiler.scanImports. */
+export function checkArchitectureDag(root: string): string[] {
+  const absRoot = resolve(root);
+  const transpiler = new Bun.Transpiler({ loader: "ts" });
+  const files: string[] = [];
+  const walk = (d: string) => {
+    if (!existsSync(d)) return;
+    for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (e.name === "node_modules" || e.name === ".git") continue;
+      const full = join(d, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.name.endsWith(".ts")) files.push(full);
+    }
+  };
+  walk(join(absRoot, "packages"));
+  walk(join(absRoot, "forge"));
+
+  const errs: string[] = [];
+  const graph = new Map<string, string[]>();
+  for (const abs of files) {
+    const srcRel = relative(absRoot, abs).replace(/\\/g, "/");
+    const srcLayer = layerOf(srcRel);
+    const deps: string[] = [];
+    for (const imp of transpiler.scanImports(readFileSync(abs, "utf8"))) {
+      if (PURE_DOMAIN_FILES.has(srcRel) && FORBIDDEN_DOMAIN_IO.has(imp.path)) errs.push(`ARCH_DOMAIN_IO_FORBIDDEN: ${srcRel} imports ${imp.path}`);
+      if (!imp.path.startsWith(".")) continue;
+      const base = resolve(dirname(abs), imp.path);
+      const target = [base, `${base}.ts`, join(base, "index.ts")].find((p) => p.endsWith(".ts") && existsSync(p));
+      if (!target) continue;
+      const dstRel = relative(absRoot, target).replace(/\\/g, "/");
+      deps.push(dstRel);
+      const dstLayer = layerOf(dstRel);
+      if (srcLayer && dstLayer && srcLayer.rank < dstLayer.rank) errs.push(`ARCH_UPWARD_IMPORT: ${srcRel} (L${srcLayer.rank}:${srcLayer.key}) -> ${dstRel} (L${dstLayer.rank}:${dstLayer.key})`);
+    }
+    graph.set(srcRel, [...new Set(deps)].sort());
+  }
+  const color = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+  const dfs = (u: string) => {
+    color.set(u, 1);
+    stack.push(u);
+    for (const v of graph.get(u) ?? []) {
+      const c = color.get(v) ?? 0;
+      if (c === 1) errs.push(`ARCH_CYCLE: ${[...stack.slice(stack.indexOf(v)), v].join(" -> ")}`);
+      else if (c === 0 && graph.has(v)) dfs(v);
+    }
+    stack.pop();
+    color.set(u, 2);
+  };
+  for (const node of [...graph.keys()].sort()) if ((color.get(node) ?? 0) === 0) dfs(node);
+  return errs;
+}
+
 export function runGate(
   subjectRoot: string,
   profileName: string,
@@ -231,6 +304,7 @@ export function runGate(
   const ratchet = JSON.parse(readFileSync(ratchetPath, "utf8")) as RatchetConfig;
   const fails: string[] = [];
   fails.push(...checkMigrationsIntegrity(root, trustedBase, ratchet.migrations_head));
+  fails.push(...checkArchitectureDag(root));
   const comp = checkComplexityBudget(root, ratchet.complexity_budget);
   fails.push(...comp.errs);
 

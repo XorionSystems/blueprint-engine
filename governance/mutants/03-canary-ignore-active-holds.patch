@@ -1,0 +1,11 @@
+diff --git a/packages/grounding/src/policy.ts b/packages/grounding/src/policy.ts
+--- a/packages/grounding/src/policy.ts
++++ b/packages/grounding/src/policy.ts
+@@ -165,7 +165,6 @@
+ }
+ 
+ export function canPromoteCanaryToStable(input: CanaryPromotionInput): { allow: boolean; reason: string } {
+-  if (input.activeProvisionalHolds > 0) return { allow: false, reason: "ACTIVE_PROVISIONAL_HOLD" };
+   if (input.activeDisputedEvents > 0) return { allow: false, reason: "ACTIVE_DISPUTED_EVENT" };
+   if (input.untriagedSuspectedEvents > 0) return { allow: false, reason: "UNTRIAGED_SUSPECTED_EVENT" };
+   if (input.dwellHoursElapsed < input.requiredDwellHours) return { allow: false, reason: "DWELL_NOT_MET" };

@@ -46,22 +46,6 @@ const SEMANTIC_PRECISIONS: ReadonlySet<PrecisionTier> = new Set(["COMPILER_EXACT
 export const isSemanticEdge = (precision: PrecisionTier): boolean => SEMANTIC_PRECISIONS.has(precision);
 export const tokenize = (text: string): string[] => text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
 
-function fnv1a(s: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
-  return h >>> 0;
-}
-
-/** Deterministic hashed bag-of-words embedding (ablation-gated under SUB-22 in Lane 3). */
-export function defaultEmbed(text: string): number[] {
-  const v = new Array<number>(128).fill(0);
-  for (const tok of tokenize(text)) {
-    const h = fnv1a(tok);
-    v[h % 128] = (v[h % 128] ?? 0) + ((h >>> 16) & 1 ? 1 : -1);
-  }
-  return v;
-}
-
 export class VectorDimensionError extends Error {
   constructor(a: number, b: number) {
     super(`VECTOR_DIM_MISMATCH: ${a} vs ${b}`);

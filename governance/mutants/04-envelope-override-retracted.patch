@@ -1,0 +1,11 @@
+diff --git a/packages/query-plane/src/envelope.ts b/packages/query-plane/src/envelope.ts
+--- a/packages/query-plane/src/envelope.ts
++++ b/packages/query-plane/src/envelope.ts
+@@ -46,7 +46,6 @@
+   // Retracted facts can NEVER be overridden.
+   if (
+     override &&
+-    state !== "RETRACTED_NO_REPLACEMENT" &&
+     override.actor_id.trim().length > 0 &&
+     override.reason_code.trim().length > 0 &&
+     nowMs < override.expires_at_ms &&
