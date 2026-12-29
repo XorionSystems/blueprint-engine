@@ -172,7 +172,8 @@ export function ingestSanitizerLog(service: string, stderrText: string): Redacti
     let m: RegExpExecArray | null;
     while ((m = re.exec(stderrText)) !== null) {
       const op = fixedOp ?? m[1]!;
-      const rawDesc = (fixedOp ? m[1]! : m[2]!).replace(/0x[0-9a-f]+/gi, "0xADDR").trim().slice(0, 64);
+      // Do NOT slice before sanitizeRawTraceRecord scrubs full secret tokens!
+      const rawDesc = (fixedOp ? m[1]! : m[2]!).replace(/0x[0-9a-f]+/gi, "0xADDR").trim();
       const res = sanitizeRawTraceRecord({
         edge_kind: "SANITIZER_FINDING",
         source_component: service,
@@ -181,6 +182,7 @@ export function ingestSanitizerLog(service: string, stderrText: string): Redacti
         status_class: "ERROR",
         metadata: { sanitizer: op },
       });
+      res.edge.target_shape = res.edge.target_shape.slice(0, 64);
       edges.push(res.edge);
       dropped += res.droppedFields;
       scrubbed += res.scrubbed;

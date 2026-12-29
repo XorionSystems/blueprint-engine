@@ -141,6 +141,22 @@ export function stripPch(
 
     for (let i = 0; i < args.length; i++) {
       const a = args[i]!;
+      // Reject code-execution compiler flags from untrusted compile_commands.json (W3-C V-01 / S17-05)
+      if (
+        a === "-fplugin" ||
+        a.startsWith("-fplugin=") ||
+        a === "--config" ||
+        a.startsWith("--config=") ||
+        a === "-B" ||
+        a.startsWith("-B/") ||
+        (a === "-Xclang" && (args[i + 1] === "-load" || args[i + 1] === "-plugin" || args[i + 1] === "-add-plugin"))
+      ) {
+        removed.add(a);
+        problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}`);
+        if (a === "-fplugin" || a === "--config" || a === "-B") i++;
+        else if (a === "-Xclang") i += 2;
+        continue;
+      }
       if (a === "-include-pch" || a.startsWith("-include-pch=")) {
         const val = a === "-include-pch" ? (args[++i] ?? "") : a.slice("-include-pch=".length);
         removed.add("-include-pch");
@@ -412,10 +428,26 @@ export interface ExtractOptions {
 }
 
 const ALLOWED_CLANG_BASENAME = /^clang(\+\+)?(-(1[6-9]|2[0-9]))?$/;
+const TRUSTED_CLANG_DIRS = [
+  "/usr/bin/",
+  "/usr/local/bin/",
+  "/opt/homebrew/bin/",
+  "/opt/homebrew/opt/llvm/bin/",
+  "/Library/Developer/CommandLineTools/usr/bin/",
+  "/Applications/Xcode.app/",
+  "/usr/lib/llvm-",
+];
 
+/** Validates clang binary basename AND rejects untrusted absolute/relative paths (e.g. /tmp/attacker/clang++). */
 export function isAllowedClangBinary(bin: string): boolean {
-  const base = basename(bin.trim());
-  return ALLOWED_CLANG_BASENAME.test(base);
+  const trimmed = bin.trim();
+  if (!trimmed || trimmed.includes("\0")) return false;
+  const base = basename(trimmed);
+  if (!ALLOWED_CLANG_BASENAME.test(base)) return false;
+  // Bare command name (resolved via PATH) is allowed; explicit paths must live in trusted system dirs.
+  if (!trimmed.includes("/") && !trimmed.includes("\\")) return true;
+  const resolved = resolve(trimmed);
+  return TRUSTED_CLANG_DIRS.some((prefix) => resolved.startsWith(prefix));
 }
 
 /** Reject absolute-path `#include "/..."` or `#embed` directives escaping `projectRoot`. */

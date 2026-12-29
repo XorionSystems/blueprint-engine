@@ -99,10 +99,10 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: { wo
   const createdDbs: string[] = [];
   let createdRole = false;
   try {
-    // Lock down default/shared cluster DBs from PUBLIC so new tenant roles can reach ONLY their own DBs.
+    // Lock down default/shared cluster DBs (including template1!) from PUBLIC so tenant roles reach ONLY their own DBs.
     const sharedDbs = (await admin`
       SELECT datname FROM pg_database
-      WHERE datistemplate = false AND datname NOT LIKE 'bp_t_%'
+      WHERE datname <> 'template0' AND datname NOT LIKE 'bp_t_%'
     `) as Array<{ datname: string }>;
     for (const row of sharedDbs) {
       if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(row.datname)) {
@@ -216,7 +216,6 @@ export async function auditNoPublicDatabaseGrants(adminUrl: string): Promise<str
       SELECT datname
       FROM pg_database
       WHERE datname <> 'template0'
-        AND datistemplate = false
         AND (datacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(datacl) WHERE grantee = 0))
       ORDER BY datname ASC
     `) as Array<{ datname: string }>;

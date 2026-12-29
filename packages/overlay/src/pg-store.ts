@@ -132,9 +132,12 @@ export class PgOverlayStore {
     });
   }
 
-  /** Compute effective trust state using authoritative Postgres UTC clock inline. */
+  /** Compute effective trust state using authoritative Postgres UTC clock inside a single REPEATABLE READ snapshot. */
   async getEffectiveState(logicalNodeId: string): Promise<TrustState> {
-    return await this.sql.begin(async (tx) => this.getEffectiveStateTx(tx, logicalNodeId));
+    return await this.sql.begin(async (tx) => {
+      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      return this.getEffectiveStateTx(tx, logicalNodeId);
+    });
   }
 
   private async getEffectiveStateTx(tx: SQL, logicalNodeId: string): Promise<TrustState> {
@@ -167,6 +170,7 @@ export class PgOverlayStore {
 
   async getNode(logicalNodeId: string): Promise<OverlayNode | undefined> {
     return await this.sql.begin(async (tx) => {
+      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const rows = (await tx`
         SELECT * FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId}
       `) as NodeRow[];
@@ -313,6 +317,14 @@ export class PgOverlayStore {
     if (prevRows.length > 0 && prevRows[0]!.state === "RETRACTED_NO_REPLACEMENT") {
       throw new Error(`CANNOT_RESURRECT_RETRACTED_NODE: ${input.logical_node_id}`);
     }
+    // W3-C V-04 / W3-E W3E-14: Never allow re-ingest to silently launder LEASE_EXPIRED_UNVERIFIED,
+    // DISPUTED, or PROVISIONAL_HOLD back to FRESH by wiping expired leases or overwriting active disputes/holds.
+    if (prevRows.length > 0 && initialState === "FRESH") {
+      const prevEff = await this.getEffectiveStateTx(tx, input.logical_node_id);
+      if (prevEff === "LEASE_EXPIRED_UNVERIFIED" || prevEff === "DISPUTED" || prevEff === "PROVISIONAL_HOLD") {
+        initialState = prevEff;
+      }
+    }
     const contentChanged =
       prevRows.length > 0 &&
       (prevRows[0]!.canonical_sha256 !== input.canonical_sha256 ||
@@ -370,9 +382,10 @@ export class PgOverlayStore {
     }
 
     // If an existing node's content or closure changed, mark reverse dependents TAINTED_PENDING_REVERIFY
-    // using UNION (visited-set deduplication — avoids exponential diamond-graph blowup).
+    // using UNION (visited-set deduplication — avoids exponential diamond-graph blowup) AND invalidate
+    // any PENDING approval_pauses referencing the modified node or tainted dependents (W3-E W3E-04).
     if (contentChanged) {
-      await tx`
+      const taintedMod = (await tx`
         WITH RECURSIVE rev_deps(node_id) AS (
           SELECT e.from_node_id
           FROM bp_overlay_edges e
@@ -392,6 +405,20 @@ export class PgOverlayStore {
             END
         WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps)
           AND n.state <> 'RETRACTED_NO_REPLACEMENT'
+        RETURNING n.logical_node_id
+      `) as Array<{ logical_node_id: string }>;
+      const affectedShas = [prevRows[0]!.canonical_sha256];
+      const affectedIds = [input.logical_node_id, ...taintedMod.map((r) => r.logical_node_id)];
+      await tx`
+        UPDATE approval_pauses
+        SET status = 'INVALIDATED_BY_TAINT', resolved_at = now()
+        WHERE status = 'PENDING'
+          AND (
+            approved_contract_sha256 = ANY(${affectedShas})
+            OR approved_contract_sha256 IN (
+              SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${affectedIds})
+            )
+          )
       `;
     }
 

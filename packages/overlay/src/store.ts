@@ -136,6 +136,13 @@ export class OverlayStore {
     if (input.closure_complete && this.hasTaintedOrRetractedAncestor(input.deps.map((d) => d.to_node_id))) {
       initialState = "TAINTED_PENDING_REVERIFY";
     }
+    // W3-C V-04 / W3-E W3E-14 parity with PgOverlayStore: never launder expired leases or disputes/holds to FRESH!
+    if (prev && initialState === "FRESH") {
+      const prevEff = this.getEffectiveState(input.logical_node_id);
+      if (prevEff === "LEASE_EXPIRED_UNVERIFIED" || prevEff === "DISPUTED" || prevEff === "PROVISIONAL_HOLD") {
+        initialState = prevEff;
+      }
+    }
 
     this.logicalSeq += 1;
     const nowIso = new Date(this.clockFn()).toISOString();

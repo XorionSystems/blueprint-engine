@@ -99,9 +99,10 @@ export async function ingestPostgresSchema(connectionUrl: string): Promise<PgSch
 export const SQLITE_VERSION_FLOOR = "3.51.3";
 export const SQLITE_WITHDRAWN_VERSIONS = ["3.52.0"] as const;
 
-const parseVer = (v: string): number[] => v.split(".").map((x) => Number.parseInt(x, 10) || 0);
+const parseVer = (v: string): number[] => v.trim().split("-")[0]!.split(".").map((x) => Number.parseInt(x, 10) || 0);
 export function checkSqliteVersionFloor(version: string): { ok: boolean; reason: string | null } {
-  if ((SQLITE_WITHDRAWN_VERSIONS as readonly string[]).includes(version)) {
+  const baseVer = version.trim().split("-")[0]!;
+  if ((SQLITE_WITHDRAWN_VERSIONS as readonly string[]).includes(baseVer)) {
     return { ok: false, reason: `SQLITE_VERSION_WITHDRAWN: ${version} was withdrawn upstream` };
   }
   const a = parseVer(version);
@@ -150,7 +151,7 @@ export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: strin
         }));
         return {
           name: t.name,
-          columns: db.query("SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?)").all(t.name),
+          columns: db.query("SELECT cid, name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?)").all(t.name),
           foreign_keys: db.query("SELECT * FROM pragma_foreign_key_list(?)").all(t.name),
           indexes: sortRows(indexes),
         };

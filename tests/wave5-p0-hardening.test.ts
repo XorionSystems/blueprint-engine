@@ -4,13 +4,17 @@ import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SQL } from "bun";
+import { computeClosureHash } from "../forge/truth1-static/closure-hash.ts";
+import { isAllowedClangBinary, stripPch } from "../forge/truth1-static/scip-clang-adapter.ts";
+import { ingestSanitizerLog } from "../forge/truth2-traces/adapters.ts";
+import { normalizeSqlShape, scrubLiteral } from "../forge/truth2-traces/sanitizer.ts";
 import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
 import { renderDecisionCardHtml, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
-import { evaluateProvisionalHoldTrigger, registrableDomain, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
+import { FetchTicketLimiter, evaluateProvisionalHoldTrigger, registrableDomain, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
 import { S2QuarantineBroker } from "../packages/grounding/src/s2-exa-broker.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
-import { ingestPostgresSchema } from "../packages/ingest/src/db-intake.ts";
+import { checkSqliteVersionFloor, ingestPostgresSchema } from "../packages/ingest/src/db-intake.ts";
 import { ingestGitRepo } from "../packages/ingest/src/repo-intake.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
 import { OverlayStore } from "../packages/overlay/src/store.ts";
@@ -91,21 +95,110 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
         independentOriginDomains: ["a.evil.co.nz", "b.evil.co.nz"],
       }),
     ).toBe("WARN_ONLY");
-    // Private PSL domains isolate tenants (alice.github.io != bob.github.io; s1.alice.github.io == alice.github.io)
-    expect(registrableDomain("alice.github.io")).toBe("alice.github.io");
-    expect(registrableDomain("s1.alice.github.io")).toBe("alice.github.io");
-    expect(registrableDomain("bob.github.io")).toBe("bob.github.io");
-    expect(registrableDomain("app.vercel.app")).toBe("app.vercel.app");
-    expect(registrableDomain("bucket.s3.amazonaws.com")).toBe("bucket.s3.amazonaws.com");
+    // Free-hosting Sybil defense (W3-C catch!): attacker1.github.io & attacker2.github.io collapse to github.io
+    // so ONE attacker cannot create 2 free Pages/Vercel accounts to forge a PAUSE_CONSUMERS DoS quorum!
+    expect(registrableDomain("alice.github.io")).toBe("github.io");
+    expect(registrableDomain("bob.github.io")).toBe("github.io");
+    expect(registrableDomain("app.vercel.app")).toBe("vercel.app");
+    expect(registrableDomain("evil.com:443")).toBe("evil.com");
+    expect(
+      evaluateProvisionalHoldTrigger({
+        tier: "S2_WEB_DISCOVERY",
+        authenticatedHuman: false,
+        independentOriginDomains: ["attacker1.github.io", "attacker2.github.io"],
+      }),
+    ).toBe("WARN_ONLY");
+    expect(
+      evaluateProvisionalHoldTrigger({
+        tier: "S2_WEB_DISCOVERY",
+        authenticatedHuman: false,
+        independentOriginDomains: ["evil.com", "evil.com:443"],
+      }),
+    ).toBe("WARN_ONLY");
     // Wildcard (*.ck) and exception (!www.ck)
     expect(registrableDomain("a.b.ck")).toBe("a.b.ck");
     expect(registrableDomain("b.ck")).toBeNull();
     expect(registrableDomain("www.ck")).toBe("www.ck");
+    // Cross-tenant FetchTicketLimiter isolation (W3-C V-13)
+    const lim = new FetchTicketLimiter(1, 5);
+    expect(lim.request({ tenantId: "tenantA", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1" })).toBe("ALLOW");
+    expect(lim.request({ tenantId: "tenantB", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1" })).toBe("ALLOW");
     // Strict SemVer 2.0.0 rejects leading zeros
     expect(() => resolveMaxOfMinFixes("01.0.0", ["1.0.1"])).toThrow(/INVALID_SEMVER/);
     expect(() => resolveMaxOfMinFixes("1.0.0", ["1.02.0"])).toThrow(/INVALID_SEMVER/);
     expect(() => resolveMaxOfMinFixes("1.0.0", ["1.0.1-01"])).toThrow(/INVALID_SEMVER/);
     expect(resolveMaxOfMinFixes("1.0.0", ["1.0.1-0", "1.0.1-alpha.1"])?.targetVersion).toBe("1.0.1-alpha.1");
+    // Withdrawn SQLite pre-release suffix rejected (W3-C V-12)
+    expect(checkSqliteVersionFloor("3.52.0-rc1").ok).toBe(false);
+  });
+
+  test("W3-C V-01/V-08 & W3-E W3E-02/14: compiler allowlist, quoted/$$ secret scrubbing, -O/-Wl closure, and lease-erasure-to-FRESH block", () => {
+    // Reject untrusted /tmp clang binary and -fplugin / --config / -Xclang -load
+    expect(isAllowedClangBinary("/tmp/attacker/clang++")).toBe(false);
+    expect(isAllowedClangBinary("clang++")).toBe(true);
+    expect(isAllowedClangBinary("/usr/bin/clang++")).toBe(true);
+    const pch = stripPch(
+      [{ directory: "/repo", file: "a.cpp", arguments: ["clang++", "-fplugin=/tmp/evil.so", "-Xclang", "-load", "/tmp/evil.so", "--config=/tmp/evil.cfg", "-c", "a.cpp"] }],
+      { projectRoot: "/repo" },
+    );
+    expect(pch.report.problems.some((p) => p.includes("UNSAFE_COMPILER_FLAG"))).toBe(true);
+    expect(pch.entries[0]!.arguments!.join(" ")).not.toContain("/tmp/evil.so");
+    expect(pch.entries[0]!.arguments!.join(" ")).not.toContain("/tmp/evil.cfg");
+
+    // Quoted & JSON & PG $$ secrets scrubbed; sanitizer logs scrubbed BEFORE slicing
+    const q1 = scrubLiteral('{"secret": "myTopSecretValue123"} password="pwValue456" Bearer%20abc123456');
+    expect(q1.value).not.toContain("myTopSecretValue123");
+    expect(q1.value).not.toContain("pwValue456");
+    expect(q1.value).not.toContain("abc123456");
+    const sqlDollar = normalizeSqlShape("SELECT * FROM users WHERE note = $tag$alice@corp.example$tag$");
+    expect(sqlDollar.shape).not.toContain("alice@corp.example");
+    const san = ingestSanitizerLog("svc", "AddressSanitizer: heap-buffer-overflow " + "x".repeat(40) + " sk_" + "live_" + "1234567890abcdef");
+    expect(san.edges[0]!.target_shape).not.toContain("1234567890");
+
+    // closure-hash retains -O* and -Wl,* flags
+    const baseCl = computeClosureHash({
+      argv: ["-std=c++23", "-O2", "-Wl,-Bsymbolic"],
+      transitiveFiles: { "a.cpp": "int f(){return 1;}" },
+      compilerDigest: "c", sysrootDigest: "s", targetTriple: "t", indexerVersion: "i",
+      linkerDigest: "l", scopedDepClosureDigest: "d", scopedCodegenDigest: "g", scopedEnvHash: "e",
+    });
+    const o0Cl = computeClosureHash({
+      argv: ["-std=c++23", "-O0", "-Wl,-flat_namespace"],
+      transitiveFiles: { "a.cpp": "int f(){return 1;}" },
+      compilerDigest: "c", sysrootDigest: "s", targetTriple: "t", indexerVersion: "i",
+      linkerDigest: "l", scopedDepClosureDigest: "d", scopedCodegenDigest: "g", scopedEnvHash: "e",
+    });
+    expect(baseCl.closure_hash).not.toBe(o0Cl.closure_hash);
+
+    // Lease-Erasure-to-FRESH blocked in OverlayStore (W3-C V-04 / W3-E W3E-14)
+    let t = 1_000;
+    const os = new OverlayStore(() => t);
+    const nBase = {
+      logical_node_id: "exp-node",
+      repo_id: "r",
+      git_commit_sha: "c1",
+      dep_closure_sha: "cl-1",
+      ir_schema_version: "1.0.0",
+      canonical_sha256: `sha256:${"a".repeat(64)}`,
+      is_confirmed: true,
+      source_time: "2026-12-29T00:00:00Z",
+      deps: [],
+      closure_complete: true,
+    };
+    os.ingestNode(nBase, "a");
+    os.attachLease("exp-node", {
+      level: "STATIC_VERIFIED",
+      isolation: "TARGET_VM_ISOLATED",
+      toolchain_sha: "t",
+      env_hw_profile_sha: "h",
+      dep_closure_sha: "cl-1",
+      expires_at_ms: 1_500,
+    });
+    t = 2_000; // lease is now EXPIRED!
+    expect(os.getEffectiveState("exp-node")).toBe("LEASE_EXPIRED_UNVERIFIED");
+    // Re-ingest with new unverified dep_closure_sha MUST NOT launder back to FRESH!
+    const reing = os.ingestNode({ ...nBase, dep_closure_sha: "cl-2" }, "a");
+    expect(reing.state).toBe("LEASE_EXPIRED_UNVERIFIED");
   });
 
   test("Query Plane blocks non-loopback Origin / Origin: null (CSRF) and rejects invalid UTF-8 with 400", async () => {

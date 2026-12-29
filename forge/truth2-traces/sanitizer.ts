@@ -44,14 +44,17 @@ const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
 ]);
 
 const SECRET_AND_PII_PATTERNS: ReadonlyArray<RegExp> = [
-  // API keys (Stripe, OpenAI sk-proj-, Anthropic sk-ant-, GitHub, AWS, Bearer/Basic auth, JWT)
+  // API keys (Stripe, OpenAI, Anthropic, GitHub, AWS AKIA/ASIA, Resend, Slack, Google, Bearer/Basic, JWT, PEM)
   /(?<![A-Za-z0-9])(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g,
   /(?<![A-Za-z0-9])sk-(?:proj|ant|live|test)-[A-Za-z0-9_-]{8,}\b/gi,
   /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g,
-  /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b/g,
-  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
+  /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /(?<![A-Za-z0-9])(?:re_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b/g,
+  /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g,
+  /\b(?:Bearer|Basic)(?:\s+|%20)[A-Za-z0-9._~+/=%-]{6,}/gi,
   /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?/g,
-  /(?<![A-Za-z0-9])(?:api[_-]?key|password|passwd|secret|token|authorization)\s*[:=]\s*[^\s,;'"}\]]+/gi,
+  // Handles both unquoted (password=foo) and quoted/JSON ("secret": "bar", password='baz')
+  /(?<![A-Za-z0-9])["']?(?:api[_-]?key|password|passwd|secret|token|authorization)["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;'"}\]]+)/gi,
   // Emails (raw and %40 URL-encoded), SSNs, US/intl phone numbers, credit-card-like digit runs
   /[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi,
   /\b\d{3}-\d{2}-\d{4}\b/g,
@@ -95,6 +98,7 @@ export function normalizeTargetShape(raw: string): { shape: string; scrubbed: nu
 /** Normalize SQL to structural `(VERB TABLE)` shape — strips all literal values and bind params. */
 export function normalizeSqlShape(sql: string): { shape: string; scrubbed: number } {
   const stripped = sql
+    .replace(/\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/g, "?") // PostgreSQL dollar-quoted literals $$...$$
     .replace(/'(?:''|[^'])*'/g, "?")
     .replace(/\b\d+(?:\.\d+)?\b/g, "?")
     .replace(/\s+/g, " ")

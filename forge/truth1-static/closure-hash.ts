@@ -170,12 +170,14 @@ const VALUE_FLAGS = new Set([
   "-Xclang",
 ]);
 
-/** Flags that affect semantics/ABI. Everything else (-o, -c, -W*, inputs, ...) is dropped. */
+/** Flags that affect semantics/ABI (including -O* for __OPTIMIZE__ and -Wl,* symbol visibility). */
 function isRelevantJoined(a: string): boolean {
   if (a.startsWith("-D") || a.startsWith("-U") || a.startsWith("-I")) return true;
   if (a.startsWith("-isystem") || a.startsWith("-iquote") || a.startsWith("-idirafter")) return true;
   if (a.startsWith("-std=") || a.startsWith("-stdlib=") || a.startsWith("-isysroot") || a.startsWith("--sysroot")) return true;
   if (a.startsWith("--target=") || a.startsWith("-m") || a.startsWith("-x")) return true;
+  if (/^-O([0123szg]|fast)?$/.test(a)) return true;
+  if (a.startsWith("-Wl,")) return true;
   if (a === "-nostdinc" || a === "-nostdinc++" || a === "-pthread" || a === "-undef") return true;
   if (a.startsWith("-f") && !/^-f(color-diagnostics|no-color-diagnostics|diagnostics-|message-length|caret-diagnostics|no-caret-diagnostics)/.test(a)) return true;
   return false;
