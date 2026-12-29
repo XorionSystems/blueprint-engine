@@ -40,8 +40,10 @@ export interface PchStripReport {
   problems: string[];
 }
 
-const PATH_VALUE_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot", "-o"]);
+const PATH_VALUE_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-include", "--include", "-imacros", "--imacros", "-isysroot", "--sysroot", "-o"]);
 const ORDER_FLAGS = ["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros"];
+const PCH_EXT_RE = /\.(pch|gch)$/i;
+const isPassThruFlag = (a: string) => a === "-Xclang" || a === "-Xpreprocessor";
 
 function argvOf(e: CompileCommand): string[] {
   if (e.arguments) return [...e.arguments];
@@ -85,28 +87,47 @@ function computePreStripExpectedOrder(
   const expected: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "-include-pch" || a.startsWith("-include-pch=")) {
-      const val = a === "-include-pch" ? (args[++i] ?? "") : a.slice("-include-pch=".length);
+    if (a === "-include-pch" || a === "--include-pch" || a.startsWith("-include-pch=") || a.startsWith("--include-pch=")) {
+      const val = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] ?? "");
       const header = lookupPchHeader(pchSourceHeaders, val);
       if (header) expected.push(`-include ${absolutize(header, origDir)}`);
       continue;
     }
-    if (a === "-Xclang" && args[i + 1] === "-include-pch") {
-      i += 2;
-      if (args[i] === "-Xclang") i++;
-      const val = args[i] ?? "";
-      const header = lookupPchHeader(pchSourceHeaders, val);
-      if (header) expected.push(`-include ${absolutize(header, origDir)}`);
-      continue;
+    if (isPassThruFlag(a)) {
+      const sub = args[i + 1] ?? "";
+      if (sub === "-include-pch" || sub === "--include-pch" || sub.startsWith("-include-pch=") || sub.startsWith("--include-pch=") || sub === "-include" || sub === "--include" || sub.startsWith("-include=") || sub.startsWith("--include=")) {
+        i++;
+        const isPchFlag = sub.includes("-pch");
+        let val: string;
+        if (sub.includes("=")) {
+          val = sub.slice(sub.indexOf("=") + 1);
+        } else {
+          i++;
+          if (isPassThruFlag(args[i] ?? "")) i++;
+          val = args[i] ?? "";
+        }
+        if (isPchFlag || PCH_EXT_RE.test(val)) {
+          const header = lookupPchHeader(pchSourceHeaders, val);
+          if (header) expected.push(`-include ${absolutize(header, origDir)}`);
+        } else if (val) {
+          expected.push(`-include ${absolutize(val, origDir)}`);
+        }
+        continue;
+      }
     }
-    if (a === "-include" || (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-"))) {
-      const val = a === "-include" ? (args[++i] ?? "") : a.slice("-include".length);
-      if (/\.(pch|gch)$/.test(val)) {
+    if (a === "-include" || a === "--include" || a.startsWith("--include=") || (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-"))) {
+      const val = a === "-include" || a === "--include" ? (args[++i] ?? "") : a.startsWith("--include=") ? a.slice("--include=".length) : a.slice("-include".length);
+      if (PCH_EXT_RE.test(val)) {
         const header = lookupPchHeader(pchSourceHeaders, val);
         if (header) expected.push(`-include ${absolutize(header, origDir)}`);
       } else {
         expected.push(`-include ${absolutize(val, origDir)}`);
       }
+      continue;
+    }
+    if (a === "--imacros" || a.startsWith("--imacros=")) {
+      const val = a === "--imacros" ? (args[++i] ?? "") : a.slice("--imacros=".length);
+      expected.push(`-imacros ${absolutize(val, origDir)}`);
       continue;
     }
     const flag = ORDER_FLAGS.find((f) => a === f);
@@ -194,8 +215,8 @@ export function stripPch(
       const a = args[i]!;
       // Reject code-execution & untrusted-search compiler flags from untrusted compile_commands.json (W3-C V-01 / S17-05)
       const nextArg = args[i + 1] ?? "";
-      const isUnsafeXclang =
-        a === "-Xclang" &&
+      const isUnsafePassThru =
+        isPassThruFlag(a) &&
         (nextArg === "-load" ||
           nextArg === "-plugin" ||
           nextArg === "-add-plugin" ||
@@ -213,19 +234,24 @@ export function stripPch(
         a.startsWith("--config=") ||
         a === "-B" ||
         (a.startsWith("-B") && a.length > 2) ||
-        isUnsafeXclang
+        a.startsWith("-Wp,-load") ||
+        a.startsWith("-Wl,--plugin") ||
+        isUnsafePassThru
       ) {
         removed.add(a);
-        problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}${isUnsafeXclang ? ` ${nextArg}` : ""}`);
+        problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}${isUnsafePassThru ? ` ${nextArg}` : ""}`);
         if (a === "-fplugin" || a === "-fpass-plugin" || a === "--config" || a === "-B") i++;
-        else if (isUnsafeXclang) {
-          // Consume -Xclang <subflag> and its value if -load/-plugin/-add-plugin takes a separate argument
-          i += nextArg.includes("=") ? 1 : 2;
+        else if (isUnsafePassThru) {
+          i++; // consume subflag
+          if (!nextArg.includes("=")) {
+            if (isPassThruFlag(args[i + 1] ?? "")) i += 2;
+            else i += 1;
+          }
         }
         continue;
       }
-      if (a === "-include-pch" || a.startsWith("-include-pch=")) {
-        const val = a === "-include-pch" ? (args[++i] ?? "") : a.slice("-include-pch=".length);
+      if (a === "-include-pch" || a === "--include-pch" || a.startsWith("-include-pch=") || a.startsWith("--include-pch=")) {
+        const val = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] ?? "");
         removed.add("-include-pch");
         const header = lookupPchHeader(opts.pchSourceHeaders, val);
         if (header) {
@@ -247,28 +273,41 @@ export function stripPch(
         removed.add(a);
         continue;
       }
-      if (a === "-Xclang" && (args[i + 1] === "-emit-pch" || args[i + 1] === "-include-pch")) {
-        const sub = args[i + 1]!;
-        removed.add(`-Xclang ${sub}`);
-        if (sub === "-include-pch") {
-          i += 2;
-          if (args[i] === "-Xclang") i++;
-          const val = args[i] ?? "";
-          const header = lookupPchHeader(opts.pchSourceHeaders, val);
-          if (header) {
-            out.push("-include", absolutize(header, origDir));
-            replaced.push(val);
+      if (isPassThruFlag(a)) {
+        const sub = args[i + 1] ?? "";
+        if (sub === "-emit-pch" || sub === "-include-pch" || sub === "--include-pch" || sub.startsWith("-include-pch=") || sub.startsWith("--include-pch=") || sub === "-include" || sub === "--include" || sub.startsWith("-include=") || sub.startsWith("--include=")) {
+          i++;
+          if (sub === "-emit-pch") {
+            removed.add(`${a} ${sub}`);
+            continue;
           }
-        } else {
-          i += 1;
+          const isPchFlag = sub.includes("-pch");
+          let val: string;
+          if (sub.includes("=")) {
+            val = sub.slice(sub.indexOf("=") + 1);
+          } else {
+            i++;
+            if (isPassThruFlag(args[i] ?? "")) i++;
+            val = args[i] ?? "";
+          }
+          if (isPchFlag || PCH_EXT_RE.test(val)) {
+            removed.add(`${a} ${sub.split("=")[0]}`);
+            const header = lookupPchHeader(opts.pchSourceHeaders, val);
+            if (header) {
+              out.push("-include", absolutize(header, origDir));
+              replaced.push(val);
+            }
+          } else if (val) {
+            out.push("-include", absolutize(val, origDir));
+          }
+          continue;
         }
-        continue;
       }
       if (a === "-emit-pch") {
         removed.add(a);
         continue;
       }
-      if (a === "-include" && /\.(pch|gch)$/.test(args[i + 1] ?? "")) {
+      if ((a === "-include" || a === "--include") && PCH_EXT_RE.test(args[i + 1] ?? "")) {
         removed.add("-include *.pch");
         const val = args[++i]!;
         const header = lookupPchHeader(opts.pchSourceHeaders, val);
@@ -278,10 +317,9 @@ export function stripPch(
         }
         continue;
       }
-      // Joined `-include<path>` / `-imacros<path>` (including joined `-include*.pch`)
-      if (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-")) {
-        const val = a.slice("-include".length);
-        if (/\.(pch|gch)$/.test(val)) {
+      if (a === "--include" || a.startsWith("--include=")) {
+        const val = a === "--include" ? (args[++i] ?? "") : a.slice("--include=".length);
+        if (PCH_EXT_RE.test(val)) {
           removed.add("-include *.pch");
           const header = lookupPchHeader(opts.pchSourceHeaders, val);
           if (header) {
@@ -293,8 +331,24 @@ export function stripPch(
         }
         continue;
       }
-      if (a.startsWith("-imacros") && a.length > "-imacros".length) {
-        out.push("-imacros", absolutize(a.slice("-imacros".length), origDir));
+      // Joined `-include<path>` / `-imacros<path>` (including joined `-include*.pch`)
+      if (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-")) {
+        const val = a.slice("-include".length);
+        if (PCH_EXT_RE.test(val)) {
+          removed.add("-include *.pch");
+          const header = lookupPchHeader(opts.pchSourceHeaders, val);
+          if (header) {
+            out.push("-include", absolutize(header, origDir));
+            replaced.push(val);
+          }
+        } else {
+          out.push("-include", absolutize(val, origDir));
+        }
+        continue;
+      }
+      if (a === "--imacros" || a.startsWith("--imacros=") || (a.startsWith("-imacros") && a.length > "-imacros".length)) {
+        const val = a === "--imacros" ? (args[++i] ?? "") : a.startsWith("--imacros=") ? a.slice("--imacros=".length) : a.slice("-imacros".length);
+        out.push("-imacros", absolutize(val, origDir));
         continue;
       }
       if (a.startsWith("--sysroot=")) {
@@ -583,6 +637,8 @@ export function scrubClangStderr(stderr: string, projectRoot: string, allowedSys
     if (/^\s*\d*\s*\|.*$/.test(line) || /^\s*[\^~]+(?:\s*[\^~]*)*\s*$/.test(line)) continue;
     const loc = /^(.+?):\d+(?::\d+)?:\s/.exec(line);
     if (loc && !okPath(loc[1]!)) { out.push("[REDACTED_HOST_PATH]: diagnostic redacted"); continue; }
+    const incFrom = /^(In file included from\s+)(.+?):\d+(?::\d+)?:(.*)$/.exec(line);
+    if (incFrom && !okPath(incFrom[2]!)) { out.push(`${incFrom[1]}[REDACTED_HOST_PATH]:`); continue; }
     out.push(line.replace(/(?<![A-Za-z0-9_./])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")));
   }
   return out.join("\n");
@@ -790,9 +846,9 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   if (ast.stdout && !ast.errorCode && !ast.timedOut) {
     try { ({ records, functions } = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir)); parsed = true; } catch { parsed = false; }
   }
-  const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && mm.exitCode === 0 && ast.exitCode === 0 && parsed;
-  const errNote = [mm.errorCode, ast.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null].filter(Boolean).join("; ");
-  const negativeProbes = !neg.errorCode && !neg.timedOut && neg.exitCode === 0 ? parseClangNegativeDepProbes(neg.stderr, { projectRoot }) : [];
+  const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && mm.exitCode === 0 && ast.exitCode === 0 && neg.exitCode === 0 && parsed;
+  const errNote = [mm.errorCode, ast.errorCode, neg.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null, neg.timedOut ? "NEG_TIMEOUT" : null, neg.stderrTruncated ? "NEG_TRUNCATED" : null].filter(Boolean).join("; ");
+  const negativeProbes = !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && neg.exitCode === 0 ? parseClangNegativeDepProbes(neg.stderr, { projectRoot }) : [];
   return {
     ok, isolation_tier: "HOST_CONFINED", clang_version: meta.version, exit_code: ast.exitCode,
     diagnostics: scrubClangStderr(`${errNote ? errNote + "\n" : ""}${mm.stderr}${ast.stderr}`, projectRoot, sysroots).slice(0, 4000),

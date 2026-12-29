@@ -550,9 +550,14 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     writeFileSync(join(repoDir, "ok.ts"), "export const x = 1;\n");
     expect(spawnSync("git", ["add", "ok.ts"], { cwd: repoDir }).status).toBe(0);
     expect(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], { cwd: repoDir }).status).toBe(0);
-    const ingBundle = await runBpIngest({ repoRoot: repoDir, sqlitePaths: [sqPath], sqliteSafetyOpts: { filesystemType: "vboxsf" } });
+    const ingBundle = await runBpIngest({ repoRoot: repoDir, sqlitePaths: [sqPath], sqliteSafetyOpts: { filesystemType: "vboxsf" }, overlayUrl: OVERLAY_URL });
     expect(ingBundle.blocks.some((b) => b.code === "SQLITE_FK_ORPHANS_FOUND")).toBe(true);
     expect(ingBundle.blocks.some((b) => b.code === "UNSAFE_SQLITE_WAL_FILESYSTEM")).toBe(true);
+    // Critic B Round 2 P1 #3: ingest blocks MUST reduce overlay trust (never stay FRESH + is_confirmed=true!)
+    const ingNode = await overlay.getNode(`repo:${ingBundle.repo.repo_id}`);
+    expect(ingNode).toBeDefined();
+    expect(ingNode!.is_confirmed).toBe(false);
+    expect(ingNode!.state).toBe("DISPUTED");
 
     // 5. P1 #9: codebase-intake rejects '..' path traversal entries before writeFileSync
     const travRes = await ingestCodebase(repoDir, {

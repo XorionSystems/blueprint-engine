@@ -118,7 +118,7 @@ export function evaluatePairedRegressionGate(params: {
   const alpha = params.alpha ?? 0.05;
   if (!Number.isFinite(params.budget) || params.budget < 0 || params.budget > 100) return { status: "INCONCLUSIVE", reason: "invalid budget (must be finite in [0, 100])" };
   if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) return { status: "INCONCLUSIVE", reason: "invalid alpha (must be finite in (0, 1))" };
-  if (!Number.isInteger(iters) || iters < 200) return { status: "INCONCLUSIVE", reason: "bootstrapIterations must be integer >= 200" };
+  if (!Number.isInteger(iters) || iters < 200 || iters > 20_000) return { status: "INCONCLUSIVE", reason: "bootstrapIterations must be integer in [200, 20000]" };
   const okArr = (xs: readonly number[]) => xs.length >= 5 && xs.every((x) => Number.isFinite(x) && x > 0);
   if (!okArr(params.baseline) || !okArr(params.candidate)) return { status: "INCONCLUSIVE", reason: "need >=5 positive finite samples per side" };
   const p_value = mannWhitneyGreater(params.candidate, params.baseline);

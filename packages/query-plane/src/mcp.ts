@@ -103,7 +103,7 @@ export function verifyOverrideToken(
     return { ok: false, reason: "BAD_TOKEN_PAYLOAD" };
   }
   if (!claims || typeof claims !== "object" || Array.isArray(claims)) return { ok: false, reason: "BAD_TOKEN_PAYLOAD" };
-  if (typeof claims.key_id !== "string" || !Object.hasOwn(keys, claims.key_id) || typeof claims.actor_id !== "string" || !IDENT.test(claims.actor_id) || typeof claims.nonce !== "string" || !IDENT.test(claims.nonce)) {
+  if (typeof claims.key_id !== "string" || !Object.hasOwn(keys, claims.key_id) || !keys[claims.key_id] || typeof claims.actor_id !== "string" || !IDENT.test(claims.actor_id) || typeof claims.nonce !== "string" || !IDENT.test(claims.nonce)) {
     return { ok: false, reason: "UNKNOWN_KEY_OR_CLAIMS" };
   }
   if (!safeEq(parts[2]!, hmacHex(keys[claims.key_id]!, `bp-override-v1:${parts[1]!}`))) return { ok: false, reason: "INVALID_HMAC" };
@@ -467,6 +467,7 @@ async function opGetHandle(deps: QueryPlaneDeps, args: Args, ctx: RequestContext
 export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unknown, ctx: RequestContext = {}): Promise<OperationResult> {
   const args = asArgs(rawArgs ?? {});
   if (!args) return errorResult(deps, 400, "INVALID_ARGUMENT", "arguments must be an object");
+  if (args.session_id !== undefined && typeof args.session_id !== "string") return errorResult(deps, 400, "INVALID_ARGUMENT", "session_id must be a string");
   const rawSid = ctx.session_id ?? (typeof args.session_id === "string" ? args.session_id : undefined);
   if (rawSid !== undefined && !IDENT.test(rawSid)) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid session_id");
   const reqCtx: RequestContext = {

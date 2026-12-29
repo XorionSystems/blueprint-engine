@@ -148,12 +148,15 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     }),
   );
 
+  const codes = [...new Set(blocks.map((b) => b.code))].sort();
+  const HIGH_SEVERITY_BLOCKS = new Set(["UNSAFE_REPO_PATH", "MIGRATION_DUPLICATE_PREFIX", "MIGRATION_SYMLINK_REJECTED", "SQLITE_FK_ORPHANS_FOUND", "UNSAFE_SQLITE_WAL_FILESYSTEM"]);
+
   // W3E-08: Bind real PgOverlayStore cursor when --overlay-url is supplied; never fabricate "bp-ingest".
   let cursor: OverlayCursor = { overlay_epoch_uuid: "UNBOUND_LOCAL_SNAPSHOT", logical_seq: 0 };
   if (opts.overlayUrl) {
     const overlay = new PgOverlayStore({ connectionUrl: opts.overlayUrl });
     try {
-      const closureComplete = !blocks.some((b) => b.code === "CLOSURE_INCOMPLETE_UNVERIFIED");
+      const closureComplete = !codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED");
       const nodeId = `repo:${repo.repo_id}`;
       const depClosureSha = codebase.closure.closure_hash ?? `sha256:${bundle_sha256}`;
       const ingested = await overlay.ingestNode(
@@ -164,17 +167,25 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
           dep_closure_sha: depClosureSha,
           ir_schema_version: "1.0.0",
           canonical_sha256: `sha256:${bundle_sha256}`,
-          is_confirmed: true,
+          is_confirmed: blocks.length === 0,
           source_time: new Date().toISOString(),
           deps: [],
           closure_complete: closureComplete,
-          non_omittable_risks: blocks.some((b) => b.code === "MIGRATION_DUPLICATE_PREFIX") ? ["schema_drop"] : [],
-          drift_flags: blocks.map((b) => b.code).slice(0, 8),
+          non_omittable_risks: codes.includes("MIGRATION_DUPLICATE_PREFIX") ? ["schema_drop"] : [],
+          drift_flags: codes.slice(0, 8),
+          taint_flags: blocks.length > 0 ? ["INGEST_BLOCKS_PRESENT"] : [],
         },
         "bp-ingest",
       );
+      let nodeSeq = ingested.overlay_seq;
+      if (closureComplete && blocks.length > 0) {
+        const sev = codes.some((c) => HIGH_SEVERITY_BLOCKS.has(c)) ? "HIGH" : "MEDIUM";
+        await overlay.recordRuntimeDrift(nodeId, [{ kind: "INGEST_BLOCK", severity: sev, detail: codes.join(",") }], "bp-ingest");
+        const post = await overlay.getNode(nodeId);
+        if (post) nodeSeq = post.overlay_seq;
+      }
       const liveCur = await overlay.getCursor();
-      cursor = { overlay_epoch_uuid: liveCur.overlay_epoch_uuid, logical_seq: ingested.overlay_seq };
+      cursor = { overlay_epoch_uuid: liveCur.overlay_epoch_uuid, logical_seq: nodeSeq };
       if (opts.factUrl) {
         const fact = new PgFactIndex(opts.factUrl);
         try {
@@ -200,7 +211,6 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     }
   }
 
-  const codes = [...new Set(blocks.map((b) => b.code))].sort();
   const envelope = serializePrefixSafeEnvelope(buildEnvelope(bundle_sha256, repo, databases.length, migrations.length, blocks, codes, cursor));
   const check = validateEnvelopeJson(envelope);
   if (!check.ok) throw new Error(`INGEST_ENVELOPE_INVALID: ${check.errors.join(",")}`);

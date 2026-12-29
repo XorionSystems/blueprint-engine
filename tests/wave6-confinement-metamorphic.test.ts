@@ -16,6 +16,7 @@ import {
   parseMakeDeps,
   probeHostCacheLineAbi,
   scrubClangStderr,
+  stripPch,
 } from "../forge/truth1-static/scip-clang-adapter.ts";
 import { auditSqliteSafety } from "../packages/ingest/src/db-intake.ts";
 
@@ -244,17 +245,32 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
       expect(embRes.diagnostics).not.toContain("root:");
     }
 
-    // P1 #5: -Xclang -include-pch [-Xclang] x.pch triggers PCH_FLAG_UNSUPPORTED in closure hash; %:include digraph flagged
+    // P1 #5 & Round 2 P1 #1/#2: -Xclang/-Xpreprocessor plugin loads, --include=*.pch, case-insensitive .PCH, and -Xclang -include -Xclang *.pch
+    const xprep = stripPch(
+      [{ directory: proj, file: "a.cpp", arguments: ["clang++", "-Xpreprocessor", "-load", "-Xpreprocessor", "evil.so", "--include=pre.PCH", "-Xclang", "-include", "-Xclang", "other.pch", "a.cpp"] }],
+      { projectRoot: proj },
+    );
+    expect(xprep.report.problems.some((p) => p.includes("UNSAFE_COMPILER_FLAG"))).toBe(true);
+    expect(xprep.entries[0]!.arguments).not.toContain("-load");
+    expect(xprep.entries[0]!.arguments).not.toContain("evil.so");
+    expect(xprep.entries[0]!.arguments).not.toContain("--include=pre.PCH");
+    expect(xprep.entries[0]!.arguments).not.toContain("other.pch");
+
     for (const argv of [
       ["-Xclang", "-include-pch", "-Xclang", "pre.pch", "a.cpp"],
       ["-Xclang", "-include-pch", "pre.pch", "a.cpp"],
       ["-Xclang", "-include-pch=pre.pch", "a.cpp"],
+      ["-Xclang", "-include", "-Xclang", "pre.pch", "a.cpp"],
+      ["--include=pre.pch", "a.cpp"],
+      ["-include", "pre.PCH", "a.cpp"],
     ]) {
       const ch = computeClosureHash(makeClosure(argv, { "a.cpp": "int x = 1;\n" }));
       expect(ch.closure_complete).toBe(false);
       expect(ch.trust_state).toBe("CLOSURE_INCOMPLETE_UNVERIFIED");
       expect(ch.incomplete.some((f) => f.reason === "PCH_FLAG_UNSUPPORTED")).toBe(true);
     }
+    const doubleDashHdr = computeClosureHash(makeClosure(["--include=missing.h", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
+    expect(doubleDashHdr.incomplete.some((f) => f.reason === "MISSING_FORCED_INCLUDE")).toBe(true);
     expect(scanIncompleteClosure("d.cpp", "%:include DYNAMIC_HDR\n").some((f) => f.reason === "MACRO_INCLUDE")).toBe(true);
   });
 });

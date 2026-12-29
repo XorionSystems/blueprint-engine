@@ -201,52 +201,66 @@ export interface NormalizedArgv {
  * -std=/-stdlib=, -m*, --sysroot/-isysroot, -x, -Xclang, -f*, -include/-imacros.
  * Fails closed on -include-pch (PCH is unsupported for exact SCIP closure).
  */
+const PCH_EXT_RE = /\.(pch|gch)$/i;
+const isPassThru = (a: string) => a === "-Xclang" || a === "-Xpreprocessor";
+
 export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
   const norm: string[] = [];
   const forced: string[] = [];
   const problems: IncompleteFinding[] = [];
+  const pushInclude = (flag: string, v: string, ev: string) => {
+    if (PCH_EXT_RE.test(v)) problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: ev });
+    else { forced.push(v); norm.push(`${flag}${v}`); }
+  };
   for (let i = 0; i < expanded.length; i++) {
     const a = expanded[i]!;
     if (a === "-o" || a === "-MF" || a === "-MT" || a === "-MQ") {
       i++;
       continue;
     }
-    if (a === "-include-pch" || a.startsWith("-include-pch=")) {
-      const v = a === "-include-pch" ? (expanded[++i] ?? "") : a.slice("-include-pch=".length);
-      problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `-include-pch ${v}`.trim() });
+    if (a === "-include-pch" || a === "--include-pch" || a.startsWith("-include-pch=") || a.startsWith("--include-pch=")) {
+      const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (expanded[++i] ?? "");
+      problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `${a.split("=")[0]} ${v}`.trim() });
       continue;
     }
-    if (a === "-Xclang" && (expanded[i + 1] === "-include-pch" || expanded[i + 1]?.startsWith("-include-pch="))) {
-      const sub = expanded[++i]!;
-      const v =
-        sub === "-include-pch"
-          ? expanded[i + 1] === "-Xclang"
-            ? ((i += 2), expanded[i] ?? "")
-            : (expanded[++i] ?? "")
-          : sub.slice("-include-pch=".length);
-      problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `-Xclang ${sub} ${v}`.trim() });
-      continue;
-    }
-    if (a === "-include" || a === "-imacros") {
-      const v = expanded[++i];
-      if (v !== undefined) {
-        if (/\.(pch|gch)$/.test(v)) {
-          problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `${a} ${v}` });
-        } else {
-          forced.push(v);
-          norm.push(`${a}${v}`);
+    if (isPassThru(a)) {
+      const sub = expanded[i + 1] ?? "";
+      if (sub === "-include-pch" || sub === "--include-pch" || sub.startsWith("-include-pch=") || sub.startsWith("--include-pch=") || sub === "-include" || sub === "--include" || sub.startsWith("-include=") || sub.startsWith("--include=")) {
+        i++;
+        const isPchFlag = sub.includes("-pch");
+        let v: string;
+        if (sub.includes("=")) v = sub.slice(sub.indexOf("=") + 1);
+        else {
+          i++;
+          if (isPassThru(expanded[i] ?? "")) i++;
+          v = expanded[i] ?? "";
         }
+        if (isPchFlag || PCH_EXT_RE.test(v)) {
+          problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `${a} ${sub} ${v}`.trim() });
+        } else if (v) {
+          forced.push(v);
+          norm.push(`-include${v}`);
+        }
+        continue;
       }
+    }
+    if (a === "-include" || a === "--include" || a === "-imacros" || a === "--imacros") {
+      const v = expanded[++i];
+      if (v !== undefined) pushInclude(a.endsWith("imacros") ? "-imacros" : "-include", v, `${a} ${v}`);
+      continue;
+    }
+    if (a.startsWith("--include=")) {
+      pushInclude("-include", a.slice("--include=".length), a);
+      continue;
+    }
+    if (a.startsWith("--imacros=")) {
+      const v = a.slice("--imacros=".length);
+      forced.push(v);
+      norm.push(`-imacros${v}`);
       continue;
     }
     if (a.startsWith("-include") && a.length > "-include".length && !a.startsWith("-include-")) {
-      const v = a.slice("-include".length);
-      if (/\.(pch|gch)$/.test(v)) {
-        problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: a });
-      } else {
-        forced.push(v);
-        norm.push(a);
-      }
+      pushInclude("-include", a.slice("-include".length), a);
       continue;
     }
     if (a.startsWith("-imacros") && a.length > "-imacros".length) {
