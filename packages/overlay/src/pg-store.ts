@@ -136,6 +136,60 @@ export class PgOverlayStore {
     };
   }
 
+  /** W3E-07: Fail-closed verification that PG16 storage page data_checksums are enabled. */
+  async checkDataChecksums(): Promise<{ ok: boolean; data_checksums: string }> {
+    const rows = (await this.sql`SHOW data_checksums`) as Array<{ data_checksums?: string }>;
+    const val = String(rows[0]?.data_checksums ?? "unknown").trim().toLowerCase();
+    return { ok: val === "on", data_checksums: val };
+  }
+
+  /** W3E-07: Verify RFC 8785 canonicalJson SHA-256 survives a live PG16 jsonb round-trip identically. */
+  async verifyCanonicalJsonbRoundTrip(sample: Record<string, unknown>): Promise<{ ok: boolean; before_sha: string; after_sha: string }> {
+    const before = canonicalJson(sample);
+    const before_sha = sha256Hex(before);
+    const rows = (await this.sql`SELECT ${before}::jsonb AS val`) as Array<{ val: unknown }>;
+    const parsed = typeof rows[0]?.val === "string" ? JSON.parse(rows[0].val) : rows[0]?.val;
+    const after_sha = sha256Hex(canonicalJson(parsed));
+    return { ok: before_sha === after_sha, before_sha, after_sha };
+  }
+
+  /** S11-01: Execute EXPLAIN (FORMAT JSON, BUFFERS) in a rolled-back READ ONLY txn; report Seq Scans + root buffers. */
+  async explainPlan(
+    sqlText: string,
+    params: unknown[] = [],
+  ): Promise<{ plan: unknown; seq_scan_tables: string[]; shared_hit_blocks: number; shared_read_blocks: number }> {
+    const rb = Symbol("explain_rollback");
+    let rawPlan: unknown = null;
+    try {
+      await this.sql.begin(async (tx) => {
+        await tx.unsafe("SET TRANSACTION READ ONLY");
+        const rows = (await tx.unsafe(`EXPLAIN (FORMAT JSON, BUFFERS) ${sqlText}`, params)) as Array<Record<string, unknown>>;
+        rawPlan = rows[0]?.["QUERY PLAN"] ?? null;
+        throw rb;
+      });
+    } catch (err) {
+      if (err !== rb) throw err;
+    }
+    const parsed = typeof rawPlan === "string" ? JSON.parse(rawPlan) : rawPlan;
+    const root = Array.isArray(parsed) ? (parsed[0] as Record<string, unknown> | undefined) : (parsed as Record<string, unknown> | undefined);
+    const seqSet = new Set<string>();
+    const walk = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      const n = node as Record<string, unknown>;
+      if (n["Node Type"] === "Seq Scan" && typeof n["Relation Name"] === "string") seqSet.add(n["Relation Name"]);
+      if (Array.isArray(n.Plans)) for (const c of n.Plans) walk(c);
+    };
+    const rootPlan = (root?.Plan as Record<string, unknown> | undefined) ?? undefined;
+    const planning = (root?.Planning as Record<string, unknown> | undefined) ?? undefined;
+    walk(rootPlan);
+    return {
+      plan: parsed,
+      seq_scan_tables: [...seqSet].sort(cmpCodeUnit),
+      shared_hit_blocks: Number(rootPlan?.["Shared Hit Blocks"] ?? 0) + Number(planning?.["Shared Hit Blocks"] ?? 0),
+      shared_read_blocks: Number(rootPlan?.["Shared Read Blocks"] ?? 0) + Number(planning?.["Shared Read Blocks"] ?? 0),
+    };
+  }
+
   async rotateEpoch(actorId = "system"): Promise<OverlayCursor> {
     return this.sql.begin(async (tx) => {
       const rows = (await tx`
