@@ -3,7 +3,7 @@
 Auto-extracted from `25` specialist reports in `research/wave-2/`.
 
 - **Total specialist reports:** `25`
-- **Total extracted items:** `375` (raw specialist self-tags: `NOW=214`, `NEXT=114`, `DEFER=32`, `OTHER=15`)
+- **Total extracted items:** `380` (raw specialist self-tags: `NOW=219`, `NEXT=114`, `DEFER=32`, `OTHER=15`; reconciled `+5` starred `S13` items `S13-02/03/06/08/09` caught by W3-A & W3-B)
 
 | File | Specialist | Items | Bytes |
 | --- | --- | ---: | ---: |
@@ -19,7 +19,7 @@ Auto-extracted from `25` specialist reports in `research/wave-2/`.
 | `S10-agent-cognitive-eval.md` | S10 — Agent Performance & Cognitive Evaluation Engineer | 16 | 19347 |
 | `S11-code-microarch-perf.md` | S11 — Code & Microarchitectural Performance Engineer | 15 | 16120 |
 | `S12-tracing-profiling-observability.md` | S12 — Deep Tracing, Profiling & Observability Engineer | 16 | 23912 |
-| `S13-data-analysis-telemetry-stats.md` | S13 — Data Analysis, Telemetry Pipelines & Statistical Engineering Specialist | 8 | 19156 |
+| `S13-data-analysis-telemetry-stats.md` | S13 — Data Analysis, Telemetry Pipelines & Statistical Engineering Specialist | 13 | 19156 |
 | `S14-formal-verification-proofs.md` | S14 — Formal Verification, Proofs & State-Machine Specialist | 16 | 23722 |
 | `S15-fuzzing-mutation-metamorphic-dst.md` | S15 — Fuzzing, Mutation, Metamorphic & DST Specialist | 16 | 18307 |
 | `S16-native-compiler-abi-numerics.md` | S16 — Native Compiler, Linker, ABI & Numerical Correctness Specialist | 14 | 26715 |
@@ -241,11 +241,16 @@ Auto-extracted from `25` specialist reports in `research/wave-2/`.
 - **S12-15** [NEXT] **Time-travel repro bundle.** Manifest: git SHA, `closure-hash`, env allowlist, tenant `pg_dump`, span file, seeds, comm — *catches:* "Works on my host" failures. **Rare:** a nondeterministic bundle that looks reproducible. | *tool:* `pg_dump`, `tar`, Docker; the 3× clean-clone receipt already exists | *LOC:* ~80 LOC | *deletes:* Nothing
 - **S12-16** [DEFER_WITH_REASON: no gate needs it, and Linu] **macOS tracing: `xctrace` + `os_signpost` only.** Record with `xctrace record --template 'Time Profiler' --launch -- <o — *catches:* Truth 1 seam extractor and `clang++` timing on macOS | *tool:* Instruments/`xctrace`, `os_signpost` | *LOC:* ~0 LOC (manual) | *deletes:* Nothing
 
-## S13 — Data Analysis, Telemetry Pipelines & Statistical Engineering Specialist (`S13-data-analysis-telemetry-stats.md`, 8 items)
+## S13 — Data Analysis, Telemetry Pipelines & Statistical Engineering Specialist (`S13-data-analysis-telemetry-stats.md`, 13 items)
 - **S13-01** [NOW] One versioned event envelope, appended to NDJSON, one file per process boot — *catches:* Unjoinable streams; results compared across different toolchains or hardware | *tool:* JSON Schema; CloudEvents as naming reference only | *LOC:* ~95 LOC; 1 schema, 1 emitter | *deletes:* Any per-module log format; the Overlay audit sink stays
+- **S13-02** [NOW] ★ Start/finish pairing with `ABANDONED` state and matured cohorts — *catches:* Crashed or OOM runs vanish, so success rises as reliability falls; recent windows look good because only fast runs finished | *tool:* Right-censoring practice (`runs` SQL view) | *LOC:* ~20 SQL | *deletes:* Success rates computed from finish events only
+- **S13-03** [NOW] ★ Loss accounting: rejected lines, duplicates, sequence gaps, late arrival, daily synthetic heartbeat — *catches:* Silent drops; torn lines; a dead emitter read as "no failures" | *tool:* SQL `rejected`/`seq_gaps` views + heartbeat | *LOC:* ~30 SQL; 1 cron entry | *deletes:* Assumption that no data means healthy
 - **S13-04** [NOW] Analytics only on files and read-only snapshots, never the hot Overlay DB — *catches:* Long scans stalling approvals or lease expiry | *tool:* DuckDB; Postgres `COPY` | *LOC:* ~20 shell | *deletes:* No projection database or ETL service
 - **S13-05** [NOW] Paired gate on the same units: resample by unit, BY correction, minimum effect, three verdicts — *catches:* Noise accepted as improvement; one lucky metric out of 20; retries counted as independent sampl | *tool:* `scipy.stats` `permutation_test`, `bootstrap`, `false_discovery_contro | *LOC:* ~60 Python | *deletes:* Point-estimate pass/fail in `run_quality_benchmark.ts`,
+- **S13-06** [NOW] ★ Zero-failure and power floor (Wilson interval, rule of three) — *catches:* "30/30, so 100%" (Wilson 95% LB is 88.6%); gates that can never fire (5 paired units → min two-sided p=0.0625) | *tool:* Wilson interval; rule of three; `scipy` | *LOC:* ~10 | *deletes:* Bare percentages and "all green" as proof
 - **S13-07** [NOW] Adaptive-horizon deltas, stratified by `env`, hardware and toolchain — *catches:* Simpson's paradox from host or repo mix shift; tiny-window noise | *tool:* SQL | *LOC:* ~40 SQL | *deletes:* A dashboard
+- **S13-08** [NOW] ★ Robust anomaly flags with a flat-baseline branch; unavailable counters are null plus reason — *catches:* `MAD=0` makes z undefined so alerts silently never fire; blocked `perf` counters recorded as 0 (`perf_event_paranoid=4`) | *tool:* Iglewicz–Hoaglin modified z, cutoff 3.5 | *LOC:* ~15 SQL | *deletes:* Fixed thresholds
+- **S13-09** [NOW] ★ Keep "as known then" apart from "as corrected", keyed by overlay epoch — *catches:* `RETRACTS_ERROR` rewrites past quality; new `overlay_epoch_uuid` restarts `logical_seq` so cursor deltas break | *tool:* Bitemporal modelling (immutable events + retraction events) | *LOC:* ~30 SQL | *deletes:* In-place updates of history
 - **S13-10** [NEXT] Burn-rate alerts with an event-count floor, first attempts only — *catches:* Slow budget burn; retry-until-green hiding flakes; pages on one failure out of one | *tool:* Google SRE Workbook multiwindow | *LOC:* ~35 SQL | *deletes:* Nothing; add only after 30 days of data sets SLOs
 - **S13-11** [NOW for ages; NEXT for curves] Survival and queue ages: Kaplan–Meier for TTLs; competing risks for holds and PRs; MTTD, MTTR, defect escape — *catches:* Averaging only closed items (survivor bias); treating rejected or expired as censored biases ap | *tool:* `lifelines` (Aalen–Johansen) | *LOC:* ~15 now, ~40 later | *deletes:* Closed-only averages
 - **S13-12** [DEFER_WITH_REASON: no series history yet; STL] Change-point detection plus attribution labelled `CORRELATED_ONLY` — *catches:* Small lasting shifts; blaming the nearest commit | *tool:* Apache Otava (incubating, E-Divisive); CUSUM | *LOC:* ~40 | *deletes:* Hand-written change detector
