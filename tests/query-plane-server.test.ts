@@ -2,8 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { OverlayStore } from "../packages/overlay/src/store.ts";
 import type { OverlayCursor, OverlayNode, PrecisionTier, TrustState } from "../packages/overlay/src/types.ts";
 import { handleMcpRequest, type OverrideAuditEvent, type QueryPlaneDeps } from "../packages/query-plane/src/mcp.ts";
-import { HybridRetriever, type OverlayReader } from "../packages/query-plane/src/retriever.ts";
-import { createQueryPlaneServer } from "../packages/query-plane/src/server.ts";
+import { cosine, HybridRetriever, type OverlayReader } from "../packages/query-plane/src/retriever.ts";
+import { createQueryPlaneServer, handleQueryPlaneRequest } from "../packages/query-plane/src/server.ts";
 
 /* ------------------------------ fixture ------------------------------ */
 
@@ -22,6 +22,7 @@ class OverlayView implements OverlayReader {
   }
 }
 
+const SECRET = "test-override-secret-0123456789";
 const SHA = (c: string) => `sha256:${c.repeat(64)}`;
 const longSummary = (label: string) => `${label}: ` + "Deterministic contract body text for prefix-safety. ".repeat(38);
 
@@ -121,7 +122,8 @@ function makeEnv(): Env {
   const deps: QueryPlaneDeps = {
     retriever,
     nowMs: () => clock.now,
-    overrideActors: new Set(["ops-1"]),
+    overrideSecret: SECRET,
+    verifyOverride: (o) => o.actor_id === "ops-1",
     audit: (e) => audit.push(e),
   };
   const server = createQueryPlaneServer(deps, { port: 0 });
@@ -370,7 +372,7 @@ describe("tail truncation (keep first 30%, strip last 70%)", () => {
     expect(got.taint_flags).toEqual(full.taint_flags);
   };
 
-  const override = (now: number) => ({ "x-override-actor": "ops-1", "x-override-reason": "INC-42", "x-override-expires-ms": String(now + 60_000) });
+  const override = (now: number) => ({ "x-override-actor": "ops-1", "x-override-reason": "INC-42", "x-override-expires-ms": String(now + 60_000), "x-override-token": SECRET });
 
   const targets: Array<{ id: string; headers?: () => Record<string, string>; args?: () => unknown }> = [
     { id: "n-fresh" },
@@ -378,7 +380,7 @@ describe("tail truncation (keep first 30%, strip last 70%)", () => {
     {
       id: "n-tainted", // served under audited override so the taint flag rides in a long 200 body
       headers: () => override(env.clock.now),
-      args: () => ({ node_id: "n-tainted", override: { actor_id: "ops-1", reason_code: "INC-42", expires_at_ms: env.clock.now + 60_000 } }),
+      args: () => ({ node_id: "n-tainted", override: { actor_id: "ops-1", reason_code: "INC-42", expires_at_ms: env.clock.now + 60_000, token: SECRET } }),
     },
   ];
 
@@ -532,8 +534,8 @@ describe("semantic blast radius", () => {
 
 describe("audited overrides", () => {
   const ov = (actor = "ops-1", ms?: number) => ({
-    headers: { "x-override-actor": actor, "x-override-reason": "INC-42", "x-override-expires-ms": String(ms ?? env.clock.now + 60_000) },
-    args: { actor_id: actor, reason_code: "INC-42", expires_at_ms: ms ?? env.clock.now + 60_000 },
+    headers: { "x-override-actor": actor, "x-override-reason": "INC-42", "x-override-expires-ms": String(ms ?? env.clock.now + 60_000), "x-override-token": SECRET },
+    args: { actor_id: actor, reason_code: "INC-42", expires_at_ms: ms ?? env.clock.now + 60_000, token: SECRET },
   });
 
   test("unexpired authorized override serves STALE with an audited override header", async () => {
@@ -599,7 +601,7 @@ describe("audited overrides", () => {
     try {
       const noList = createQueryPlaneServer({ retriever: e2.retriever, nowMs: () => e2.clock.now }, { port: 0 });
       try {
-        const o = { "x-override-actor": "ops-1", "x-override-reason": "r", "x-override-expires-ms": String(e2.clock.now + 5000) };
+        const o = { "x-override-actor": "ops-1", "x-override-reason": "r", "x-override-expires-ms": String(e2.clock.now + 5000), "x-override-token": SECRET };
         const res = await fetch(`http://127.0.0.1:${noList.port}/v1/contracts/n-stale`, { headers: o });
         expect(res.status).toBe(409);
       } finally {
@@ -613,7 +615,7 @@ describe("audited overrides", () => {
 
 describe("MCP JSON-RPC 2.0 surface", () => {
   const rpc = async (body: unknown) => {
-    const res = await fetch(env.base + "/mcp", { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
+    const res = await fetch(env.base + "/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body) });
     return { status: res.status, text: await res.text() };
   };
 
@@ -656,5 +658,201 @@ describe("shutdown", () => {
       failed = true;
     }
     expect(failed).toBe(true);
+  });
+});
+
+describe("critic regressions: override auth, prefix escalation, parity, edge hardening", () => {
+  const goodHeaders = (e: Env, extra: Record<string, string> = {}) => ({
+    "x-override-actor": "ops-1",
+    "x-override-reason": "INC-42",
+    "x-override-expires-ms": String(e.clock.now + 60_000),
+    "x-override-token": SECRET,
+    ...extra,
+  });
+  const goodArgs = (e: Env, extra: Record<string, unknown> = {}) => ({ actor_id: "ops-1", reason_code: "INC-42", expires_at_ms: e.clock.now + 60_000, token: SECRET, ...extra });
+
+  test("self-asserted actor without a valid token/verifier is rejected, with audit", async () => {
+    env.audit.length = 0;
+    const h = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, { "x-override-token": "wrong-secret" }) });
+    expect(h.status).toBe(409);
+    const noTok = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: { ...goodArgs(env), token: undefined } });
+    expect(noTok.httpStatus).toBe(409);
+    expect(env.audit.every((a) => a.kind === "REJECTED")).toBe(true);
+    expect(env.audit.length).toBe(2);
+    const verifierDenies = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: goodArgs(env, { actor_id: "mallory" }) });
+    expect(verifierDenies.httpStatus).toBe(409);
+  });
+
+  test("overrides fail closed when no audit sink is configured", async () => {
+    const e2 = makeEnv();
+    const d = { retriever: e2.retriever, nowMs: () => e2.clock.now, overrideSecret: SECRET };
+    const s2 = createQueryPlaneServer(d, { port: 0 });
+    try {
+      const res = await fetch(`http://127.0.0.1:${s2.port}/v1/contracts/n-stale`, { headers: goodHeaders(e2) });
+      expect(res.status).toBe(409);
+    } finally {
+      s2.stop(true);
+      e2.server.stop(true);
+    }
+  });
+
+  test("expires_at_ms beyond the TTL cap is rejected; within it is granted", async () => {
+    const over = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, { "x-override-expires-ms": String(env.clock.now + 24 * 3600 * 1000 + 1) }) });
+    expect(over.status).toBe(409);
+    const ok = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, { "x-override-expires-ms": String(env.clock.now + 24 * 3600 * 1000) }) });
+    expect(ok.status).toBe(200);
+  });
+
+  test("override field validation is identical over HTTP and MCP (INVALID_OVERRIDE / 400)", async () => {
+    const cases: Array<[Record<string, string>, Record<string, unknown>]> = [
+      [{ "x-override-reason": "a;b" }, { reason_code: "a;b" }],
+      [{ "x-override-actor": "ops 1" }, { actor_id: "ops 1" }],
+      [{ "x-override-actor": "a".repeat(65) }, { actor_id: "a".repeat(65) }],
+      [{ "x-override-expires-ms": "0" }, { expires_at_ms: 0 }],
+      [{ "x-override-expires-ms": "9007199254740993" }, { expires_at_ms: 9007199254740993 }],
+      [{ "x-override-expires-ms": "-5" }, { expires_at_ms: -5 }],
+      [{ "x-override-expires-ms": "1.5" }, { expires_at_ms: 1.5 }],
+    ];
+    for (const [hh, aa] of cases) {
+      const h = await http(env, "GET", "/v1/contracts/n-stale", { headers: goodHeaders(env, hh) });
+      const m = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: goodArgs(env, aa) });
+      expect(h.status).toBe(400);
+      expect(m.httpStatus).toBe(400);
+      expect(expectEnvelope(h.body)._prefix.drift_flags).toEqual(["INVALID_OVERRIDE"]);
+      expect(expectEnvelope(m.text)._prefix.drift_flags).toEqual(["INVALID_OVERRIDE"]);
+    }
+    // large-but-safe values are accepted by the shared validators (then rejected by the TTL cap, not as malformed)
+    const big = await mcp(env, "bp_get_contract", { node_id: "n-stale", override: goodArgs(env, { expires_at_ms: Number.MAX_SAFE_INTEGER }) });
+    expect(big.httpStatus).toBe(409);
+    const pin = await mcp(env, "bp_get_contract", { node_id: "n-fresh", snapshot: { overlay_epoch_uuid: "epoch-test-0001", logical_seq: -1 } });
+    expect(pin.httpStatus).toBe(400);
+  });
+
+  test("POST /mcp and /v1/search require application/json; non-loopback Host is refused", async () => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+    const bad = await fetch(env.base + "/mcp", { method: "POST", headers: { "content-type": "text/plain" }, body });
+    expect(bad.status).toBe(415);
+    const bad2 = await fetch(env.base + "/v1/search", { method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify({ query: "ledgerx" }) });
+    expect(bad2.status).toBe(415);
+    expectEnvelope(await bad2.text());
+    const ok = await fetch(env.base + "/mcp", { method: "POST", headers: { "content-type": "application/json; charset=utf-8" }, body });
+    expect(ok.status).toBe(200);
+    for (const host of ["evil.example", "127.0.0.1.evil.example", ""]) {
+      const r = await handleQueryPlaneRequest(env.deps, new Request("http://x/healthz", { headers: host ? { host } : {} }));
+      expect(r.status).toBe(403);
+    }
+    for (const host of ["127.0.0.1:4000", "localhost", "[::1]:80"]) {
+      const r = await handleQueryPlaneRequest(env.deps, new Request("http://x/healthz", { headers: { host } }));
+      expect(r.status).toBe(200);
+    }
+  });
+
+  test("oversized MCP JSON-RPC id is rejected as INVALID_REQUEST", async () => {
+    const r = handleMcpRequest(env.deps, JSON.stringify({ jsonrpc: "2.0", id: "x".repeat(129), method: "ping" }));
+    expect(r.status).toBe(400);
+    expect(JSON.parse(r.body).error.code).toBe(-32600);
+    expect(handleMcpRequest(env.deps, JSON.stringify({ jsonrpc: "2.0", id: "x".repeat(128), method: "ping" })).status).toBe(200);
+  });
+
+  test("request body is capped while streaming (no unbounded buffering)", async () => {
+    const chunk = new Uint8Array(600_000).fill(32);
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        pulled += 1;
+        if (pulled > 50) return c.close();
+        c.enqueue(chunk);
+      },
+    });
+    const req = new Request("http://127.0.0.1/mcp", { method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json" }, body: stream, duplex: "half" } as RequestInit);
+    const res = await handleQueryPlaneRequest(env.deps, req);
+    expect(res.status).toBe(413);
+    expect(pulled).toBeLessThan(10);
+  });
+
+  test("blast radius: fail-closed dependents escalate the prefix and never get handles; HTTP/MCP parity", async () => {
+    const e2 = makeEnv();
+    try {
+      e2.retriever.addEdge({ from: "n-closure", to: "n-fresh", precision: "COMPILER_EXACT" });
+      e2.retriever.addEdge({ from: "n-retracted", to: "n-fresh", precision: "COMPILER_EXACT" });
+      e2.retriever.addEdge({ from: "b-d1", to: "n-fresh", precision: "COMPILER_EXACT" });
+      const h = await http(e2, "GET", "/v1/blast-radius/n-fresh");
+      const m = await mcp(e2, "bp_blast_radius", { node_id: "n-fresh" });
+      const e = expectParity(h, m);
+      expect(h.status).toBe(200);
+      expect(e._prefix.freshness_state).toBe("TAINTED_PENDING_REVERIFY");
+      expect(e._prefix.taint_flags).toContain("DEPENDENT_FAIL_CLOSED");
+      expect(e._prefix.drift_flags).toContain("DEPENDENT_FAIL_CLOSED");
+      expect(e._prefix.drift_flags).toContain("DEPENDENT_CLOSURE_INCOMPLETE");
+      expect(Object.keys(e.handles).sort()).toEqual(["b-d1", "b-d3"]);
+      expect(e.summary).toContain("n-closure");
+      expect(e._prefix.omitted_sections_count).toBeGreaterThanOrEqual(2);
+    } finally {
+      e2.server.stop(true);
+    }
+  });
+
+  test("blast radius: a dependent that advanced past the pin fails closed with SNAPSHOT_NODE_ADVANCED", async () => {
+    const e2 = makeEnv();
+    try {
+      const pin = e2.store.getCursor();
+      e2.store.retractError("b-d1", "test", "n-fresh"); // advances b-d1 past the pin
+      const q = `?snapshot_epoch=${pin.overlay_epoch_uuid}&snapshot_seq=${pin.logical_seq}`;
+      const h = await http(e2, "GET", `/v1/blast-radius/b-root${q}`);
+      const m = await mcp(e2, "bp_blast_radius", { node_id: "b-root", snapshot: pin });
+      const e = expectParity(h, m);
+      expect(h.status).toBe(412);
+      expect(e._prefix.drift_flags).toEqual(["SNAPSHOT_NODE_ADVANCED"]);
+    } finally {
+      e2.server.stop(true);
+    }
+  });
+
+  test("handles map is prototype-safe for __proto__ node ids", async () => {
+    const e2 = makeEnv();
+    try {
+      e2.store.ingestNode(
+        { logical_node_id: "__proto__", repo_id: "r", git_commit_sha: "c", dep_closure_sha: "d", ir_schema_version: "1.0.0", canonical_sha256: SHA("1"), is_confirmed: true, source_time: "2026-12-29T12:00:00Z", deps: [], closure_complete: true },
+        "test",
+      );
+      e2.retriever.upsertDocument({ node_id: "__proto__", text: "protoz", summary: "s" });
+      e2.retriever.addEdge({ from: "__proto__", to: "n-fresh", precision: "COMPILER_EXACT" });
+      const h = await http(e2, "GET", "/v1/blast-radius/n-fresh");
+      expect(h.status).toBe(200);
+      expect(Object.keys(JSON.parse(h.body).handles)).toContain("__proto__");
+    } finally {
+      e2.server.stop(true);
+    }
+  });
+});
+
+describe("retriever hardening", () => {
+  test("cosine rejects dimension mismatch and survives 1e200 magnitudes", () => {
+    expect(() => cosine([1, 2], [1, 2, 3])).toThrow(/VECTOR_DIM_MISMATCH/);
+    const c = cosine([1e200, 1e200], [1e200, 1e200]);
+    expect(Number.isFinite(c)).toBe(true);
+    expect(c).toBeCloseTo(1, 9);
+    expect(cosine([0, 0], [1, 1])).toBe(0);
+  });
+
+  test("a pure vector match on a fail-closed doc counts as excluded_fail_closed; dim mismatch is a typed error", () => {
+    const nodes: Record<string, { state: TrustState; overlay_seq: number; is_confirmed: boolean; canonical_sha256: string }> = {
+      ok: { state: "FRESH", overlay_seq: 1, is_confirmed: true, canonical_sha256: SHA("1") },
+      bad: { state: "RETRACTED_NO_REPLACEMENT", overlay_seq: 2, is_confirmed: true, canonical_sha256: SHA("2") },
+    };
+    const reader: OverlayReader = {
+      getCursor: () => ({ overlay_epoch_uuid: "e", logical_seq: 5 }),
+      getNode: (id) => nodes[id] as unknown as OverlayNode | undefined,
+    };
+    const r = new HybridRetriever(reader, () => [1, 0, 0]);
+    r.upsertDocument({ node_id: "ok", text: "alpha", summary: "s", vector: [0, 1, 0] });
+    r.upsertDocument({ node_id: "bad", text: "bravo", summary: "s", vector: [1, 0, 0] });
+    const res = r.search("unrelatedquery", { queryVector: [1, 0, 0] });
+    if (!("hits" in res)) throw new Error("search failed");
+    expect(res.hits).toEqual([]);
+    expect(res.excluded_fail_closed).toBe(1);
+    const mism = r.search("x", { queryVector: [1, 0] });
+    expect("hits" in mism).toBe(false);
+    expect((mism as { code: string }).code).toBe("VECTOR_DIM_MISMATCH");
   });
 });
