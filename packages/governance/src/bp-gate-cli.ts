@@ -29,23 +29,43 @@ export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; 
   }
 
   if (cmd === "verify-receipt") {
+    let receipt: ActuationReceipt;
+    try {
+      receipt = readJsonArg(fileArg) as ActuationReceipt;
+      if (!receipt || typeof receipt !== "object" || typeof receipt.overlay_epoch_uuid !== "string" || !Array.isArray(receipt.read_set)) {
+        return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_RECEIPT_JSON","detail":"malformed actuation receipt"}' };
+      }
+    } catch (e) {
+      return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_RECEIPT_JSON", detail: String((e as Error).message).slice(0, 160) })}` };
+    }
     const ledger = new GovernanceLedger(overlayUrl);
     try {
-      const receipt = readJsonArg(fileArg) as ActuationReceipt;
       const res = await ledger.verifyActuationReceipt(receipt);
       return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` };
+    } catch (e) {
+      return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` };
     } finally {
-      await ledger.close();
+      await ledger.close().catch(() => {});
     }
   }
 
+  let plan: Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
+  try {
+    plan = readJsonArg(fileArg) as Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
+    if (!plan || typeof plan !== "object" || !plan.base_cursor || !plan.branch_a || !plan.branch_b) {
+      return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_MERGE_PLAN_JSON","detail":"malformed merge plan"}' };
+    }
+  } catch (e) {
+    return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_MERGE_PLAN_JSON", detail: String((e as Error).message).slice(0, 160) })}` };
+  }
   const overlay = new PgOverlayStore({ connectionUrl: overlayUrl });
   try {
-    const plan = readJsonArg(fileArg) as Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
     const res = await overlay.checkBranchMergeOcc(plan);
     return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` };
+  } catch (e) {
+    return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` };
   } finally {
-    await overlay.close();
+    await overlay.close().catch(() => {});
   }
 }
 

@@ -201,7 +201,12 @@ export class PgFactIndex {
     expectedClosures?: Readonly<Record<string, string>>,
   ): Promise<{ ok: true } | { ok: false; code: "FACT_INDEX_SKEW"; detail: string }> {
     const wm = await this.getWatermark();
-    if (wm !== null) {
+    if (wm === null) {
+      const cntRows = (await this.sql`SELECT count(*)::int AS cnt FROM fact_snapshots`) as Array<{ cnt: number }>;
+      if (Number(cntRows[0]?.cnt ?? 0) > 0) {
+        return { ok: false, code: "FACT_INDEX_SKEW", detail: "fact_snapshots present without overlay_epoch_uuid watermark" };
+      }
+    } else {
       if (wm.overlay_epoch_uuid !== expectedCursor.overlay_epoch_uuid) {
         return { ok: false, code: "FACT_INDEX_SKEW", detail: `epoch mismatch: index=${wm.overlay_epoch_uuid} overlay=${expectedCursor.overlay_epoch_uuid}` };
       }

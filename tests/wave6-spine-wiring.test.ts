@@ -12,6 +12,7 @@ import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
 import { GovernanceLedger } from "../packages/governance/src/kernel.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
+import { handleMcpRequest, signOverrideToken } from "../packages/query-plane/src/mcp.ts";
 import { PgQueryRetriever } from "../packages/query-plane/src/retriever.ts";
 
 const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
@@ -364,5 +365,58 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     });
     expect(mrBad.status).toBe(1);
     expect(mrBad.stdout).toContain("SEMANTIC_MERGE_CONFLICT");
+
+    // Malformed receipt & plan JSON fail closed cleanly with exit 1 (never unhandled crash)
+    const corruptJson = join(dir, "corrupt.json");
+    writeFileSync(corruptJson, "{not-valid-json");
+    const badJsonRes = spawnSync(gateBin, ["verify-receipt", "--receipt", corruptJson], {
+      env: { ...process.env, BP_OVERLAY_URL: OVERLAY_URL },
+      encoding: "utf8",
+    });
+    expect(badJsonRes.status).toBe(1);
+    expect(badJsonRes.stdout).toContain("INVALID_RECEIPT_JSON");
+  });
+
+  test("fail-closed hardening: unwatermarked fact_snapshots yields FACT_INDEX_SKEW and fallback nonce guard blocks replay", async () => {
+    const cur = await overlay.getCursor();
+    const nid = `uw-${crypto.randomUUID().slice(0, 8)}`;
+    await overlay.ingestNode(
+      { logical_node_id: nid, repo_id: "r", git_commit_sha: "c1", dep_closure_sha: "cl-uw", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "9").slice(0, 64)}`, is_confirmed: true, source_time: "2026-12-29T00:00:00Z", deps: [], closure_complete: false },
+      "spine-test",
+    );
+    await factIdx.rebuildFromSnapshots([
+      {
+        snapshot_id: "unwatermarked-snap", repo_id: "r", git_commit_sha: "c1", tree_sha: "t1",
+        nodes: [{ logical_node_id: nid, file_path: "u.ts", symbol_name: nid, dep_closure_sha: "cl-uw", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${"9".repeat(64)}`, summary_text: "unwatermarked node", handles: {} }],
+        edges: [],
+      },
+    ]);
+    const wmRes = await factIdx.verifyWatermark(cur);
+    expect(wmRes.ok).toBe(false);
+    if (!wmRes.ok) expect(wmRes.code).toBe("FACT_INDEX_SKEW");
+
+    // Re-watermark cleanly and verify in-process fallback nonce replay rejection when consumeOverrideNonce is omitted
+    const cur2 = await overlay.getCursor();
+    await factIdx.rebuildFromSnapshots(
+      [{
+        snapshot_id: "watermarked-snap", repo_id: "r", git_commit_sha: "c1", tree_sha: "t1", overlay_cursor: cur2,
+        nodes: [{ logical_node_id: nid, file_path: "u.ts", symbol_name: nid, dep_closure_sha: "cl-uw", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${"9".repeat(64)}`, summary_text: "watermarked node", handles: {} }],
+        edges: [],
+      }],
+      { overlayCursor: cur2 },
+    );
+    const keySecret = ["fallback", "nonce", "key", "2026"].join("-");
+    const expMs = Date.now() + 60_000;
+    const tok = signOverrideToken(keySecret, {
+      key_id: "k1", actor_id: "sre", method: "MCP", path: "/mcp", node_id: nid,
+      overlay_epoch_uuid: cur2.overlay_epoch_uuid, reason_code: "INC_FB", expires_at_ms: expMs, nonce: `fb-${crypto.randomUUID().slice(0, 8)}`,
+    });
+    const depsNoStore = { retriever: new PgQueryRetriever(overlay, factIdx), overrideKeys: { k1: keySecret }, audit: () => {} };
+    const reqBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "bp_get_contract", arguments: { node_id: nid, override: { actor_id: "sre", reason_code: "INC_FB", expires_at_ms: expMs, token: tok } } } });
+    const first = JSON.parse((await handleMcpRequest(depsNoStore, reqBody)).body).result;
+    const second = JSON.parse((await handleMcpRequest(depsNoStore, reqBody)).body).result;
+    expect(first._meta.http_status).toBe(200);
+    expect(second._meta.http_status).toBe(409);
+    expect(second.content[0].text).toContain("OVERRIDE_NONCE_REPLAYED");
   });
 });

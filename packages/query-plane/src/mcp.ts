@@ -75,6 +75,7 @@ const IDENT = /^[A-Za-z0-9._:-]{1,64}$/;
 const TOKEN = /^[\x21-\x7e]{1,2048}$/;
 const ZERO_SHA = `sha256:${"0".repeat(64)}`;
 const CONTRACT_HANDLE_PREFIX = "bp://handle/contract/";
+const FALLBACK_NONCES = new WeakMap<QueryPlaneDeps, Set<string>>();
 type Args = Record<string, unknown>;
 
 const hmacHex = (secret: string, data: string) => createHmac("sha256", secret).update(data, "utf8").digest("hex");
@@ -278,10 +279,16 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
       actor_id: claims?.actor_id ?? override.actor_id, reason_code: override.reason_code, expires_at_ms: override.expires_at_ms,
       ...(claims ? { nonce: claims.nonce, key_id: claims.key_id } : {}), at_ms: nowMs,
     };
-    if (overrideApplied && claims && deps.consumeOverrideNonce) {
+    if (overrideApplied && claims) {
       let consumed: "OK" | "REPLAY";
-      try { consumed = await deps.consumeOverrideNonce(claims.nonce, ev); } catch {
-        return { done: await errorResult(deps, 503, "AUDIT_SINK_UNAVAILABLE", "override nonce persistence failed", snap.cursor), cursor: snap.cursor, taintReasons: ["AUDIT_SINK_UNAVAILABLE"] };
+      if (deps.consumeOverrideNonce) {
+        try { consumed = await deps.consumeOverrideNonce(claims.nonce, ev); } catch {
+          return { done: await errorResult(deps, 503, "AUDIT_SINK_UNAVAILABLE", "override nonce persistence failed", snap.cursor), cursor: snap.cursor, taintReasons: ["AUDIT_SINK_UNAVAILABLE"] };
+        }
+      } else {
+        let seen = FALLBACK_NONCES.get(deps);
+        if (!seen) { seen = new Set(); FALLBACK_NONCES.set(deps, seen); }
+        consumed = seen.has(claims.nonce) ? "REPLAY" : (seen.add(claims.nonce), "OK");
       }
       if (consumed === "REPLAY") {
         await Promise.resolve(deps.audit?.({ ...ev, kind: "REJECTED" })).catch(() => {});
