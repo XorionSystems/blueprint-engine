@@ -189,7 +189,7 @@ describe("PCH-disabled compile_commands preset", () => {
     const cmd: CompileCommand = { directory: "/proj", file: "a.cpp", command: "clang++ -include-pch x.pch -I inc -c a.cpp" };
     const { path, report } = writePchDisabledCompileCommands([cmd], { projectRoot: root, outDir: tmp });
     const written = JSON.parse(readFileSync(path, "utf8")) as CompileCommand[];
-    expect(written[0]!.arguments).toEqual(["clang++", "-I", "/proj/inc", "-c", "a.cpp"]);
+    expect(written[0]!.arguments).toEqual(["clang++", "-I", "/proj/inc", "-c", "/proj/a.cpp"]);
     expect(written[0]!.command).toBeUndefined();
     expect(written[0]!.directory).toBe(root);
     expect(report.removed_flags).toEqual(["-include-pch"]);
@@ -327,5 +327,161 @@ describe("seam extractor", () => {
     ]);
     expect(r.receipt_state).toBeNull();
     expect(r.seams.some((s) => s.kind === "ENV_VAR" && s.name === "LITERAL")).toBe(true);
+  });
+
+  test("critic regressions: lexer handles C++ digit separators, raw strings, JS template literals, multiline dlopen, extern C macros, Bun.env, .cu/.py", () => {
+    const digitSep = computeClosureHash({
+      argv: ["-std=c++23"],
+      transitiveFiles: { "a.cpp": "int n = 1'000; void* h = dlopen(\"x.so\", 0);\n" },
+      compilerDigest: "c",
+      sysrootDigest: "s",
+      targetTriple: "t",
+      indexerVersion: "v",
+      linkerDigest: "l",
+      scopedDepClosureDigest: "d",
+      scopedCodegenDigest: "g",
+      scopedEnvHash: "e",
+    });
+    expect(digitSep.closure_complete).toBe(false);
+    expect(digitSep.incomplete.map((x) => x.reason)).toContain("DLOPEN");
+
+    const rawStr = computeClosureHash({
+      argv: ["-std=c++23"],
+      transitiveFiles: { "a.cpp": 'const char* s = R"(\n/*\n)";\n#include MACRO_H\nvoid* h = dlmopen(0, "x.so", 0);\n' },
+      compilerDigest: "c",
+      sysrootDigest: "s",
+      targetTriple: "t",
+      indexerVersion: "v",
+      linkerDigest: "l",
+      scopedDepClosureDigest: "d",
+      scopedCodegenDigest: "g",
+      scopedEnvHash: "e",
+    });
+    expect(rawStr.closure_complete).toBe(false);
+    expect(rawStr.incomplete.map((x) => x.reason)).toContain("MACRO_INCLUDE");
+    expect(rawStr.incomplete.map((x) => x.reason)).toContain("DLOPEN");
+
+    const multiline = computeClosureHash({
+      argv: ["-std=c++23"],
+      transitiveFiles: { "a.cpp": 'void* h = dlopen\n("x.so", 0);\n' },
+      compilerDigest: "c",
+      sysrootDigest: "s",
+      targetTriple: "t",
+      indexerVersion: "v",
+      linkerDigest: "l",
+      scopedDepClosureDigest: "d",
+      scopedCodegenDigest: "g",
+      scopedEnvHash: "e",
+    });
+    expect(multiline.closure_complete).toBe(false);
+
+    // ABI flags change closure hash; -include-pch fails closed; @toString doesn't crash!
+    const abiA = computeClosureHash({
+      argv: ["-stdlib=libc++", "-mcpu=apple-m4"],
+      transitiveFiles: { "a.cpp": "int f() { return 1; }\n" },
+      compilerDigest: "c",
+      sysrootDigest: "s",
+      targetTriple: "t",
+      indexerVersion: "v",
+      linkerDigest: "l",
+      scopedDepClosureDigest: "d",
+      scopedCodegenDigest: "g",
+      scopedEnvHash: "e",
+    });
+    const abiB = computeClosureHash({
+      argv: ["-stdlib=libstdc++", "-mcpu=neoverse-v2"],
+      transitiveFiles: { "a.cpp": "int f() { return 1; }\n" },
+      compilerDigest: "c",
+      sysrootDigest: "s",
+      targetTriple: "t",
+      indexerVersion: "v",
+      linkerDigest: "l",
+      scopedDepClosureDigest: "d",
+      scopedCodegenDigest: "g",
+      scopedEnvHash: "e",
+    });
+    expect(abiA.closure_hash).not.toBe(abiB.closure_hash);
+
+    const pchBad = computeClosureHash({
+      argv: ["-include-pch", "all.pch", "@toString"],
+      responseFiles: {},
+      transitiveFiles: { "a.cpp": "int f() { return 1; }\n" },
+      compilerDigest: "c",
+      sysrootDigest: "s",
+      targetTriple: "t",
+      indexerVersion: "v",
+      linkerDigest: "l",
+      scopedDepClosureDigest: "d",
+      scopedCodegenDigest: "g",
+      scopedEnvHash: "e",
+    });
+    expect(pchBad.closure_complete).toBe(false);
+    expect(pchBad.incomplete.map((x) => x.reason)).toContain("PCH_FLAG_UNSUPPORTED");
+    expect(pchBad.incomplete.map((x) => x.reason)).toContain("MISSING_RESPONSE_FILE");
+
+    // Seam extractor: template literal with /*, extern "C" macro, Bun.env[k], casted getenv, .cu file
+    const dynChecks = extractSeams([
+      { path: "a.ts", content: "const m = `/*\n`;\napp[method]('/admin', h);\nconst b = Bun.env[dyn];\n" },
+      { path: "b.cpp", content: '#define WRAP_API(fn) extern "C" int api_##fn()\nconst char* p = getenv((const char*)k);\n' },
+      { path: "k.cu", content: 'void* h = dlopen("libcuda.so", 0);\n' },
+    ]);
+    expect(dynChecks.receipt_state).toBe("SEAM_COVERAGE_INCOMPLETE");
+    expect(dynChecks.dynamic.map((d) => d.reason)).toContain("COMPUTED_ROUTE");
+    expect(dynChecks.dynamic.map((d) => d.reason)).toContain("DYNAMIC_ENV_KEY");
+    expect(dynChecks.dynamic.map((d) => d.reason)).toContain("MACRO_CONSTRUCTED_BINDING");
+    expect(dynChecks.dynamic.map((d) => d.reason)).toContain("DLOPEN");
+
+    // stripPch rebases relative paths when moving directory to projectRoot
+    const rebased = stripPch(
+      [
+        {
+          directory: "/proj/build",
+          file: "../src/a.cpp",
+          arguments: ["clang++", "-include-pch", "all.pch", "-include../inc/pre.h", "@includes.rsp", "--sysroot=../sdk", "-c", "../src/a.cpp"],
+        },
+      ],
+      { projectRoot: "/proj", pchSourceHeaders: { "all.pch": "../inc/pch.h" } },
+    );
+    expect(rebased.report.header_order_preserved).toBe(true);
+    const outArgs = rebased.entries[0]!.arguments!;
+    expect(outArgs).toContain("/proj/inc/pre.h");
+    expect(outArgs).toContain("@/proj/build/includes.rsp");
+    expect(outArgs).toContain("--sysroot=/proj/sdk");
+    expect(outArgs).toContain("/proj/src/a.cpp");
+
+    // extractWithClang blocks disallowed binaries & unsafe host path #include
+    const badBin = extractWithClang({ file: "a.cpp", clang: "/bin/sh" });
+    expect(badBin.ok).toBe(false);
+    expect(badBin.isolation_tier).toBe("HOST_CONFINED");
+    expect(badBin.diagnostics).toContain("DISALLOWED_COMPILER_BINARY");
+  });
+
+  test("critic regression: live clang++ preserves macro-defined structs and takes max() across multiple alignas", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bp-clang-crit-"));
+    try {
+      const f = join(dir, "macro_align.cpp");
+      writeFileSync(
+        f,
+        '#include <cstdint>\n#define DEF_S(N) struct alignas(64) N { uint64_t x; };\nDEF_S(FromMacro)\nstruct alignas(128) alignas(64) Multi { uint64_t a; };\n',
+      );
+      const res = extractWithClang({ file: f, cwd: dir, projectRoot: dir });
+      expect(res.ok).toBe(true);
+      expect(res.isolation_tier).toBe("HOST_CONFINED");
+      const fromMacro = res.records.find((r) => r.name === "FromMacro");
+      const multi = res.records.find((r) => r.name === "Multi");
+      expect(fromMacro?.effective_alignas).toBe(64);
+      expect(multi?.effective_alignas).toBe(128);
+      expect(res.cache_line_warnings.some((w) => w.record === "FromMacro")).toBe(true);
+      expect(res.cache_line_warnings.some((w) => w.record === "Multi")).toBe(false);
+
+      // Unsafe #include "/etc/passwd" fails closed before invoking clang!
+      const badFile = join(dir, "escape.cpp");
+      writeFileSync(badFile, '#include "/etc/passwd"\n');
+      const blocked = extractWithClang({ file: badFile, cwd: dir, projectRoot: dir });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

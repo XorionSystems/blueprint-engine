@@ -70,7 +70,8 @@ export interface SeamExtraction {
   receipt_state: "SEAM_COVERAGE_INCOMPLETE" | null;
 }
 
-const isCLike = (p: string) => /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|java|go|rs|cs)$/i.test(p);
+const isCodeFile = (p: string) =>
+  /\.(c|cc|cpp|cxx|cppm|ixx|tpp|cu|cuh|m|mm|h|hh|hpp|hxx|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs)$/i.test(p);
 
 interface Rule {
   kind: SeamKind;
@@ -98,8 +99,8 @@ const RULES: Rule[] = [
   { kind: "C_FFI", re: /\bextern\s+"C"/, tier: "LEXICAL_CANDIDATE" },
   { kind: "C_FFI", re: /\b(PYBIND11_MODULE|pybind11::|NAPI_MODULE(_INIT)?|NAPI_METHOD)\b/, tier: "LEXICAL_CANDIDATE" },
   { kind: "C_FFI", re: /\bnapi_(create_function|define_properties|module_register|get_cb_info|create_\w+)\b/, tier: "LEXICAL_CANDIDATE" },
-  // JSON Schema
-  { kind: "JSON_SCHEMA", re: /["']\$schema["']\s*:\s*["'][^"']*json-schema\.org[^"']*["']/, tier: "SCHEMA_VERIFIED" },
+  // JSON Schema (bounded negated class avoids quadratic backtracking)
+  { kind: "JSON_SCHEMA", re: /["']\$schema["']\s*:\s*["'][^"'\n]{0,200}json-schema\.org[^"'\n]{0,200}["']/, tier: "SCHEMA_VERIFIED" },
   // HTTP / SSE (hand-rolled)
   { kind: "HTTP_SSE", re: new RegExp(`\\b(?:app|router|server|api|svr)\\s*\\.\\s*(?:${HTTP_VERBS})\\s*\\(\\s*["'\`]([^"'\`]+)["'\`]`, "i"), name: 1, tier: "LEXICAL_CANDIDATE" },
   { kind: "HTTP_SSE", re: /\b(?:CROW_ROUTE|CROW_BP_ROUTE)\s*\(\s*\w+\s*,\s*"([^"]+)"/, name: 1, tier: "LEXICAL_CANDIDATE" },
@@ -134,12 +135,13 @@ const DYNAMIC_RULES: DynRule[] = [
   // app.get(`/x/${id}`, ...) / fetch(`${base}/x`) -- dynamic template URLs
   { reason: "DYNAMIC_TEMPLATE_URL", re: new RegExp(`\\b(?:app|router|server|api|svr)\\s*\\.\\s*(?:${HTTP_VERBS}|use)\\s*\\(\\s*\`[^\`]*\\$\\{`, "i"), keepStrings: true },
   { reason: "DYNAMIC_TEMPLATE_URL", re: /\b(?:fetch|axios(?:\.\w+)?|got|request|EventSource)\s*\(\s*`[^`]*\$\{/, keepStrings: true },
-  // process.env[key] with non-literal key; getenv(var)
-  { reason: "DYNAMIC_ENV_KEY", re: /\bprocess\.env\s*\[\s*(?!["'][^"']*["']\s*\])/, keepStrings: true },
-  { reason: "DYNAMIC_ENV_KEY", re: /\b(?:std::)?getenv\s*\(\s*(?!")[A-Za-z_]/ },
-  { reason: "DYNAMIC_ENV_KEY", re: /\bObject\.(?:keys|entries)\s*\(\s*process\.env\s*\)|\.\.\.\s*process\.env\b/ },
-  // dlopen & friends
-  { reason: "DLOPEN", re: /\b(?:dlopen|dlsym|LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\s*\(/ },
+  // process.env[key], Bun.env[key], import.meta.env[key], os.environ[key] with non-literal key; getenv(expr)
+  { reason: "DYNAMIC_ENV_KEY", re: /\b(?:process|Bun|import\.meta)\.env\s*\[\s*(?!["'][^"']*["']\s*\])/, keepStrings: true },
+  { reason: "DYNAMIC_ENV_KEY", re: /\bos\.environ\s*\[\s*(?!["'][^"']*["']\s*\])/, keepStrings: true },
+  { reason: "DYNAMIC_ENV_KEY", re: /\b(?:std::)?getenv\s*\(\s*(?!")\S/ },
+  { reason: "DYNAMIC_ENV_KEY", re: /\bObject\.(?:keys|entries)\s*\(\s*(?:process|Bun)\.env\s*\)|\.\.\.\s*(?:process|Bun)\.env\b/ },
+  // dlopen & friends (including dlmopen, dlvsym, ctypes.CDLL)
+  { reason: "DLOPEN", re: /\b(?:dlopen|dlmopen|dlsym|dlvsym|LoadLibrary(?:Ex)?[AW]?|GetProcAddress|ctypes\.CDLL)\s*\(/ },
   // reflection / Unreal Header Tool
   { reason: "REFLECTION_MACRO", re: /\b(?:UFUNCTION|UPROPERTY|UCLASS|USTRUCT|UENUM|UINTERFACE|UDELEGATE|GENERATED_BODY|GENERATED_UCLASS_BODY|Q_INVOKABLE|Q_PROPERTY|Q_OBJECT)\b/ },
 ];
@@ -169,28 +171,33 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
   const seen = new Set<string>();
 
   for (const f of files) {
-    const code = isCLike(f.path);
+    const code = isCodeFile(f.path);
     const text = code ? stripCommentsAndStrings(f.content, true) : f.content;
     const lines = text.split("\n");
     const rawLines = f.content.split("\n");
 
     for (const rule of RULES) {
       if (rule.paths && !rule.paths.test(f.path)) continue;
+      const flags = rule.re.flags.includes("g") ? rule.re.flags : `${rule.re.flags}g`;
+      const globalRe = new RegExp(rule.re.source, flags);
       for (let i = 0; i < lines.length; i++) {
-        const m = lines[i]!.match(rule.re);
-        if (!m) continue;
-        const key = `${rule.kind}|${f.path}|${i}|${m[0]}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const name = nameFromMatch(m, rule);
-        seams.push({
-          kind: rule.kind,
-          file: f.path,
-          line: i + 1,
-          evidence: (rawLines[i] ?? "").trim().slice(0, 200),
-          ...(name !== undefined ? { name } : {}),
-          precision_tier: rule.tier ?? "LEXICAL_CANDIDATE",
-        });
+        globalRe.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = globalRe.exec(lines[i]!)) !== null) {
+          const key = `${rule.kind}|${f.path}|${i}|${m.index}|${m[0]}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const name = nameFromMatch(m, rule);
+          seams.push({
+            kind: rule.kind,
+            file: f.path,
+            line: i + 1,
+            evidence: (rawLines[i] ?? "").trim().slice(0, 200),
+            ...(name !== undefined ? { name } : {}),
+            precision_tier: rule.tier ?? "LEXICAL_CANDIDATE",
+          });
+          if (m[0].length === 0) break;
+        }
       }
     }
 
@@ -205,7 +212,8 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
           }
         }
       }
-      dynamic.push(...macroBindingFindings(f.path, stripCommentsAndStrings(f.content, false)));
+      // Keep string literals when checking macro definitions so `extern "C"` inside `#define` is preserved!
+      dynamic.push(...macroBindingFindings(f.path, text));
     }
   }
 
