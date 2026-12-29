@@ -6,7 +6,8 @@
  */
 import { Database } from "bun:sqlite";
 import { SQL } from "bun";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson, cmpCodeUnit as cmp, sha256Hex } from "../../shared/src/canonical.ts";
 
@@ -164,6 +165,59 @@ export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: strin
     try { db.run("ROLLBACK"); } catch { /* already committed */ }
     db.close();
   }
+}
+
+const UNSAFE_WAL_FS_RE = /^(virtiofs|nfs|nfs4|smbfs|cifs|9p|afpfs|fuse\.sshfs|webdav)$/i;
+
+function detectFilesystemType(path: string): string {
+  try {
+    if (process.platform === "darwin") {
+      const df = spawnSync("df", ["-P", path], { encoding: "utf8", timeout: 2000 });
+      const mnt = df.status === 0 ? df.stdout.trim().split("\n").pop()?.trim().split(/\s+/).slice(5).join(" ") : "";
+      const m = mnt ? spawnSync("mount", [], { encoding: "utf8", timeout: 2000 }) : null;
+      const ln = m?.status === 0 ? m.stdout.split("\n").find((l) => l.includes(` on ${mnt} (`)) : undefined;
+      return ln ? /\(([^,)\s]+)/.exec(ln)?.[1]?.toLowerCase() ?? "unknown" : "unknown";
+    }
+    const df = spawnSync("df", ["-PT", path], { encoding: "utf8", timeout: 2000 });
+    const t = df.status === 0 ? df.stdout.trim().split("\n").pop()?.trim().split(/\s+/)[1] : "";
+    if (t) return t.toLowerCase();
+    const st = spawnSync("stat", ["-f", "-c", "%T", path], { encoding: "utf8", timeout: 2000 });
+    return st.status === 0 && st.stdout.trim() ? st.stdout.trim().toLowerCase() : "unknown";
+  } catch { return "unknown"; }
+}
+
+export interface SqliteSafetyAudit {
+  ok: boolean; journal_mode: string; wal_bytes: number; filesystem_type: string;
+  fk_orphans_found: number; fk_orphans_truncated: boolean;
+  fk_orphan_sample: Array<{ table: string; rowid: number | null; parent: string; fkid: number }>; flags: string[];
+}
+
+/** W3E-06: Readonly SQLite safety audit (bounded FK orphan check, WAL starvation, unsafe WAL FS). */
+export function auditSqliteSafety(
+  dbPath: string, opts: { maxFkOrphans?: number; maxWalBytes?: number; filesystemType?: string } = {},
+): SqliteSafetyAudit {
+  if (!existsSync(dbPath)) throw new Error(`SQLITE_NOT_FOUND: ${dbPath}`);
+  const maxOrphans = Math.max(0, opts.maxFkOrphans ?? 100), maxWalBytes = opts.maxWalBytes ?? 64 * 1024 * 1024;
+  const wal_bytes = existsSync(`${dbPath}-wal`) ? statSync(`${dbPath}-wal`).size : 0;
+  const filesystem_type = (opts.filesystemType ?? detectFilesystemType(dbPath)).trim() || "unknown";
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    db.run("PRAGMA trusted_schema = OFF");
+    const journal_mode = String((db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode);
+    const fk_orphan_sample: SqliteSafetyAudit["fk_orphan_sample"] = [];
+    let fk_orphans_found = 0, fk_orphans_truncated = false;
+    for (const r of db.query("PRAGMA foreign_key_check").iterate() as Iterable<{ table: string; rowid: number | null; parent: string; fkid: number }>) {
+      if (fk_orphans_found >= maxOrphans) { fk_orphans_truncated = true; break; }
+      fk_orphans_found++;
+      if (fk_orphan_sample.length < 20) fk_orphan_sample.push({ table: r.table, rowid: r.rowid ?? null, parent: r.parent, fkid: r.fkid });
+    }
+    const flags = [
+      ...(fk_orphans_found > 0 || fk_orphans_truncated ? ["SQLITE_FK_ORPHANS_FOUND"] : []),
+      ...(wal_bytes > maxWalBytes ? ["WAL_CHECKPOINT_STARVATION"] : []),
+      ...(journal_mode.toLowerCase() === "wal" && UNSAFE_WAL_FS_RE.test(filesystem_type) ? ["UNSAFE_SQLITE_WAL_FILESYSTEM"] : []),
+    ];
+    return { ok: flags.length === 0, journal_mode, wal_bytes, filesystem_type, fk_orphans_found, fk_orphans_truncated, fk_orphan_sample, flags };
+  } finally { db.close(); }
 }
 
 // ---------------------------------------------------------------------------

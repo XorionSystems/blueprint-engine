@@ -1,0 +1,460 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  computeClosureHash,
+  scanIncompleteClosure,
+  stripCommentsAndStrings,
+  type ClosureInput,
+} from "../forge/truth1-static/closure-hash.ts";
+import {
+  confineResolvedPaths,
+  extractWithClang,
+  probeHostCacheLineAbi,
+  scrubClangStderr,
+} from "../forge/truth1-static/scip-clang-adapter.ts";
+import { auditSqliteSafety } from "../packages/ingest/src/db-intake.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "..");
+const tmps: string[] = [];
+const mkTmp = (prefix = "bp-w6-lane2-") => {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  tmps.push(d);
+  return d;
+};
+afterAll(() => {
+  for (const d of tmps) rmSync(d, { recursive: true, force: true });
+});
+
+function compileNormalizedIr(file: string, cwd: string, extraFlags: string[] = []): string {
+  const r = spawnSync("clang++", ["-std=c++23", "-S", "-emit-llvm", ...extraFlags, "-o", "-", file], {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  expect(r.status).toBe(0);
+  return r.stdout
+    .split("\n")
+    .filter((l) => !l.startsWith("; ModuleID") && !l.startsWith("source_filename =") && !l.trimStart().startsWith(";"))
+    .join("\n")
+    .trim();
+}
+
+function makeClosure(
+  argv: string[],
+  transitiveFiles: Record<string, string>,
+  negativeDepProbes: string[] = [],
+): ClosureInput {
+  return {
+    argv,
+    transitiveFiles,
+    negativeDepProbes,
+    compilerDigest: "clang-21",
+    sysrootDigest: "macos-sdk",
+    targetTriple: "arm64-apple-darwin",
+    indexerVersion: "idx-1",
+    linkerDigest: "ld64",
+    scopedDepClosureDigest: "dep-1",
+    scopedCodegenDigest: "gen-1",
+    scopedEnvHash: "env-1",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Post-clang realpath confinement + stderr scrubbing (SUB-15, S17-05)
+// ---------------------------------------------------------------------------
+
+describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing", () => {
+  test("SUB-15: legacy regex hasUnsafeHostPathDirective is completely deleted from scip-clang-adapter.ts", () => {
+    const adapterSrc = readFileSync(resolve(REPO_ROOT, "forge/truth1-static/scip-clang-adapter.ts"), "utf8");
+    expect(adapterSrc).not.toContain("hasUnsafeHostPathDirective");
+  });
+
+  test("direct #include \"/etc/passwd\" fails closed with UNSAFE_INCLUDE_OR_EMBED and zero /etc/passwd exfiltration", async () => {
+    const dir = mkTmp("bp-conf-direct-");
+    const src = join(dir, "direct.cpp");
+    writeFileSync(src, '#include "/etc/passwd"\nint main() { return 0; }\n');
+
+    const res = await extractWithClang({ file: src, cwd: dir, projectRoot: dir });
+    expect(res.ok).toBe(false);
+    expect(res.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(res.records).toEqual([]);
+    expect(res.functions).toEqual([]);
+    expect(res.transitive_headers).toEqual([]);
+    expect(res.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+    expect(res.diagnostics).not.toContain("root:");
+    expect(res.diagnostics).not.toContain("Nobody");
+    expect(res.diagnostics).not.toContain("User Database");
+  });
+
+  test("in-repo symlink evil.h -> /etc/passwd fails closed with UNSAFE_INCLUDE_OR_EMBED and zero leak", async () => {
+    const dir = mkTmp("bp-conf-sym-");
+    symlinkSync("/etc/passwd", join(dir, "evil.h"));
+    const src = join(dir, "main.cpp");
+    writeFileSync(src, '#include "evil.h"\nint main() { return 0; }\n');
+
+    const res = await extractWithClang({ file: src, cwd: dir, projectRoot: dir });
+    expect(res.ok).toBe(false);
+    expect(res.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(res.records).toEqual([]);
+    expect(res.functions).toEqual([]);
+    expect(res.transitive_headers).toEqual([]);
+    expect(res.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+    expect(res.diagnostics).not.toContain("root:");
+    expect(res.diagnostics).not.toContain("User Database");
+  });
+
+  test("transitive header symlink main.cpp -> a.h -> symlink_outside.h fails closed with UNSAFE_INCLUDE_OR_EMBED", async () => {
+    const proj = mkTmp("bp-conf-trans-proj-");
+    const outside = mkTmp("bp-conf-trans-ext-");
+    const outsideHdr = join(outside, "outside.h");
+    writeFileSync(outsideHdr, "#pragma once\nstruct SecretOutside { int secret_val = 7; };\n");
+    symlinkSync(outsideHdr, join(proj, "symlink_outside.h"));
+    writeFileSync(join(proj, "a.h"), '#pragma once\n#include "symlink_outside.h"\n');
+    const src = join(proj, "main.cpp");
+    writeFileSync(src, '#include "a.h"\nint f() { SecretOutside s; return s.secret_val; }\n');
+
+    const res = await extractWithClang({ file: src, cwd: proj, projectRoot: proj });
+    expect(res.ok).toBe(false);
+    expect(res.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(res.records).toEqual([]);
+    expect(res.functions).toEqual([]);
+    expect(res.transitive_headers).toEqual([]);
+    expect(res.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+    expect(res.diagnostics).not.toContain("SecretOutside");
+  });
+
+  test("#embed path traversal (missing 5-up and real 8-up /etc/passwd) fails closed with zero leak", async () => {
+    const dir = mkTmp("bp-conf-embed-");
+    const embed5 = join(dir, "embed5.cpp");
+    writeFileSync(embed5, 'const unsigned char a[] = {\n#embed "../../../../../etc/passwd"\n};\n');
+    const r5 = await extractWithClang({ file: embed5, cwd: dir, projectRoot: dir });
+    expect(r5.ok).toBe(false);
+    expect(r5.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(r5.records).toEqual([]);
+    expect(r5.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+    expect(r5.diagnostics).not.toContain("root:");
+
+    const embedReal = join(dir, "embed_real.cpp");
+    writeFileSync(embedReal, 'const unsigned char b[] = {\n#embed "../../../../../../../../../../etc/passwd"\n};\n');
+    const rReal = await extractWithClang({ file: embedReal, cwd: dir, projectRoot: dir });
+    expect(rReal.ok).toBe(false);
+    expect(rReal.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(rReal.records).toEqual([]);
+    expect(rReal.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+    expect(rReal.diagnostics).not.toContain("root:");
+  });
+
+  test("valid local headers + <cstdint> pass confinement with COMPILER_EXACT", async () => {
+    const dir = mkTmp("bp-conf-valid-");
+    writeFileSync(join(dir, "local.h"), "#pragma once\ninline constexpr int kLocal = 9;\n");
+    const src = join(dir, "ok.cpp");
+    writeFileSync(src, '#include <cstdint>\n#include "local.h"\nstruct alignas(128) Good { uint64_t x; };\nint val() { return kLocal; }\n');
+
+    const res = await extractWithClang({ file: src, cwd: dir, projectRoot: dir });
+    expect(res.ok).toBe(true);
+    expect(res.precision_tier).toBe("COMPILER_EXACT");
+    expect(res.diagnostics).toBe("");
+    expect(res.transitive_headers.some((h) => h.endsWith("local.h"))).toBe(true);
+    expect(res.records.map((r) => r.name)).toContain("Good");
+    expect(res.functions.map((f) => f.name)).toContain("val");
+  });
+
+  test("confineResolvedPaths rejects prefix collisions & dangling symlinks; scrubClangStderr removes excerpts & redacts host paths", () => {
+    const base = mkTmp("bp-conf-unit-");
+    const proj = join(base, "proj");
+    const sib = join(base, "proj-evil");
+    mkdirSync(proj, { recursive: true });
+    mkdirSync(sib, { recursive: true });
+    writeFileSync(join(proj, "ok.h"), "");
+    writeFileSync(join(sib, "leak.h"), "");
+    symlinkSync("/etc/nonexistent_secret_file", join(proj, "dangling.h"));
+
+    const chk = confineResolvedPaths(
+      [join(proj, "ok.h"), join(sib, "leak.h"), join(proj, "dangling.h")],
+      proj,
+      [],
+    );
+    expect(chk.ok).toBe(false);
+    expect(chk.escaped.length).toBe(2);
+
+    const rawStderr = [
+      `In file included from ${join(proj, "a.cpp")}:1:`,
+      "/etc/passwd:10:1: error: unknown type name 'root'",
+      "   10 | root:*:0:0:System Administrator:/var/root:/bin/sh",
+      "      | ^~~~",
+      `${join(proj, "a.cpp")}:3:5: error: expected ';'`,
+      "    3 | int bad",
+      "      |     ^",
+      "      ^~~~",
+    ].join("\n");
+    const scrubbed = scrubClangStderr(rawStderr, proj);
+    expect(scrubbed).not.toContain("/etc/passwd");
+    expect(scrubbed).not.toContain("root:*:0:0");
+    expect(scrubbed).not.toContain("unknown type name 'root'");
+    expect(scrubbed).not.toContain("    3 | int bad");
+    expect(scrubbed).not.toContain("^~~~");
+    expect(scrubbed).toContain("[REDACTED_HOST_PATH]");
+    expect(scrubbed).toContain("expected ';'");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Metamorphic Closure-Hash Soundness & Raw-Token Lexer Differential (S15-03)
+// ---------------------------------------------------------------------------
+
+describe("S15-03: metamorphic LLVM IR closure soundness and clang raw-token lexer differential", () => {
+  test("comment/whitespace-only edits keep LLVM IR identical while all 6 semantic mutations change LLVM IR and closure hash (0 false-fresh)", async () => {
+    const dir = mkTmp("bp-meta-ir-");
+    const incOverride = join(dir, "inc_override");
+    const incBase = join(dir, "inc_base");
+    mkdirSync(incOverride, { recursive: true });
+    mkdirSync(incBase, { recursive: true });
+    const baseCfg = join(incBase, "cfg.hpp");
+    writeFileSync(baseCfg, "#pragma once\ninline constexpr int kCfg = 10;\n");
+
+    const buildSrc = (o: { memOrder?: string; num?: number; swapFields?: boolean; comments?: boolean }) => [
+      o.comments ? "/* extra block comment\n   spanning lines */\n// line comment" : "",
+      "#include <cstdint>",
+      '#include "cfg.hpp"',
+      "#ifndef FOO",
+      "#define FOO 1",
+      "#endif",
+      "enum memory_order { memory_order_relaxed = __ATOMIC_RELAXED, memory_order_seq_cst = __ATOMIC_SEQ_CST };",
+      o.swapFields
+        ? "struct Payload { uint32_t b; uint64_t a; };"
+        : "struct Payload { uint64_t a; uint32_t b; };",
+      "uint64_t run_op(uint64_t* v, Payload p) {",
+      o.comments ? "  // whitespace + comment only mutation" : "",
+      `  return __atomic_load_n(v, ${o.memOrder ?? "memory_order_seq_cst"}) + ${o.num ?? 42} + FOO + kCfg + p.a + p.b;`,
+      "}",
+      "",
+    ].join("\n");
+
+    const mainPath = join(dir, "tu.cpp");
+    const baseSrc = buildSrc({});
+    writeFileSync(mainPath, baseSrc);
+    const baseFlags = ["-O0", "-DFOO=1", `-I${incOverride}`, `-I${incBase}`];
+    const baseIr = compileNormalizedIr(mainPath, dir, baseFlags);
+    expect(baseIr).toContain("seq_cst");
+    const baseEx = await extractWithClang({ file: mainPath, cwd: dir, projectRoot: dir, includeDirs: [incOverride, incBase], defines: ["FOO=1"] });
+    expect(baseEx.ok).toBe(true);
+    expect(baseEx.negative_dep_probes).toContain("inc_override/cfg.hpp");
+    const baseHash = computeClosureHash(
+      makeClosure(["-std=c++23", "-O0", "-DFOO=1", "-Iinc_override", "-Iinc_base"], { "tu.cpp": baseSrc, "inc_base/cfg.hpp": readFileSync(baseCfg, "utf8") }, baseEx.negative_dep_probes),
+    ).closure_hash;
+
+    // 1. Comment & whitespace-only mutation => normalized LLVM IR is IDENTICAL!
+    writeFileSync(mainPath, buildSrc({ comments: true }));
+    const commentIr = compileNormalizedIr(mainPath, dir, baseFlags);
+    expect(commentIr).toBe(baseIr);
+
+    // 2. Semantic mutations: EVERY single one MUST change BOTH LLVM IR and closure_hash!
+    const sourceMutations: Array<{ name: string; src: string; flags?: string[]; normArgv?: string[] }> = [
+      { name: "memory_order_seq_cst -> memory_order_relaxed", src: buildSrc({ memOrder: "memory_order_relaxed" }) },
+      { name: "constant 42 -> 43", src: buildSrc({ num: 43 }) },
+      { name: "struct field reorder", src: buildSrc({ swapFields: true }) },
+      { name: "-O0 -> -O2", src: baseSrc, flags: ["-O2", "-DFOO=1", `-I${incOverride}`, `-I${incBase}`], normArgv: ["-std=c++23", "-O2", "-DFOO=1", "-Iinc_override", "-Iinc_base"] },
+      { name: "-DFOO=1 -> -DFOO=2", src: baseSrc, flags: ["-O0", "-DFOO=2", `-I${incOverride}`, `-I${incBase}`], normArgv: ["-std=c++23", "-O0", "-DFOO=2", "-Iinc_override", "-Iinc_base"] },
+    ];
+    for (const m of sourceMutations) {
+      writeFileSync(mainPath, m.src);
+      const ir = compileNormalizedIr(mainPath, dir, m.flags ?? baseFlags);
+      expect(ir).not.toBe(baseIr);
+      const ch = computeClosureHash(
+        makeClosure(m.normArgv ?? ["-std=c++23", "-O0", "-DFOO=1", "-Iinc_override", "-Iinc_base"], { "tu.cpp": m.src, "inc_base/cfg.hpp": readFileSync(baseCfg, "utf8") }, baseEx.negative_dep_probes),
+      );
+      expect(ch.closure_complete).toBe(true);
+      expect(ch.closure_hash).not.toBe(baseHash);
+    }
+
+    // Also verify real std::atomic<uint64_t> std::memory_order_seq_cst -> std::memory_order_relaxed flips LLVM IR + closure_hash
+    const stdAtomicPath = join(dir, "std_atomic.cpp");
+    const stdSeq = "#include <atomic>\nuint64_t f(std::atomic<uint64_t>& a) { return a.load(std::memory_order_seq_cst); }\n";
+    const stdRel = "#include <atomic>\nuint64_t f(std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); }\n";
+    writeFileSync(stdAtomicPath, stdSeq);
+    const stdSeqIr = compileNormalizedIr(stdAtomicPath, dir, ["-O0"]);
+    writeFileSync(stdAtomicPath, stdRel);
+    const stdRelIr = compileNormalizedIr(stdAtomicPath, dir, ["-O0"]);
+    expect(stdRelIr).not.toBe(stdSeqIr);
+    expect(computeClosureHash(makeClosure(["-std=c++23", "-O0"], { "std_atomic.cpp": stdRel })).closure_hash).not.toBe(
+      computeClosureHash(makeClosure(["-std=c++23", "-O0"], { "std_atomic.cpp": stdSeq })).closure_hash,
+    );
+
+    // 3. Earlier -I shadowing header mutation => LLVM IR AND closure_hash (via negativeDepProbes + resolved header) both change!
+    writeFileSync(mainPath, baseSrc);
+    const shadowCfg = join(incOverride, "cfg.hpp");
+    writeFileSync(shadowCfg, "#pragma once\ninline constexpr int kCfg = 999;\n");
+    const shadowIr = compileNormalizedIr(mainPath, dir, baseFlags);
+    expect(shadowIr).not.toBe(baseIr);
+    const shadowEx = await extractWithClang({ file: mainPath, cwd: dir, projectRoot: dir, includeDirs: [incOverride, incBase], defines: ["FOO=1"] });
+    expect(shadowEx.ok).toBe(true);
+    expect(shadowEx.negative_dep_probes).not.toContain("inc_override/cfg.hpp");
+    const shadowHash = computeClosureHash(
+      makeClosure(["-std=c++23", "-O0", "-DFOO=1", "-Iinc_override", "-Iinc_base"], { "tu.cpp": baseSrc, "inc_override/cfg.hpp": readFileSync(shadowCfg, "utf8") }, shadowEx.negative_dep_probes),
+    ).closure_hash;
+    expect(shadowHash).not.toBe(baseHash);
+  });
+
+  test("clang++ -Xclang -dump-raw-tokens differential agrees with stripCommentsAndStrings & scanIncompleteClosure", () => {
+    const dir = mkTmp("bp-meta-tok-");
+    writeFileSync(join(dir, "local.h"), "#pragma once\nextern \"C\" void* dlopen(const char*, int);\n");
+    writeFileSync(join(dir, "tail.h"), "#pragma once\ninline constexpr int kTail = 1;\n");
+    const corpus = [
+      '#include "local.h"',
+      "long big_num = 1'000'000;",
+      '// fake comment dlopen("comment.so", 0)',
+      'const char* raw = R"d(/* fake */ dlopen("x"))d";',
+      'const char* str = "dlopen(\\"fake\\")";',
+      "void* load_real() {",
+      '  return dlopen\n("real.so", 0);',
+      "}",
+      '#\\\ninclude "tail.h"',
+      "",
+    ].join("\n");
+    const srcPath = join(dir, "corpus.cpp");
+    writeFileSync(srcPath, corpus);
+
+    const dump = spawnSync("clang++", ["-std=c++23", "-fsyntax-only", "-Xclang", "-dump-raw-tokens", srcPath], {
+      cwd: dir,
+      encoding: "utf8",
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    expect(dump.status).toBe(0);
+    // Count real raw_identifier 'dlopen' tokens emitted by Clang's lexer (excludes comments, raw strings, quoted strings)
+    const clangDlopenTokens = [...dump.stderr.matchAll(/^raw_identifier\s+'dlopen'.*Loc=<[^:>]+:(\d+):\d+>/gm)].map((m) => Number(m[1]));
+    expect(clangDlopenTokens).toEqual([7]);
+    // Clang also lexes `1'000'000` as a single numeric_constant (not a char literal)
+    expect(dump.stderr).toContain("numeric_constant '1'000'000'");
+
+    // Our lexer must agree: digit separator preserved, fake dlopen in comments/raw/quoted strings stripped, real multiline dlopen caught!
+    const stripped = stripCommentsAndStrings(corpus, false);
+    expect(stripped).toContain("1'000'000");
+    expect(stripped).not.toContain("comment.so");
+    expect(stripped).not.toContain("/* fake */");
+    expect(stripped).not.toContain("fake");
+
+    const findings = scanIncompleteClosure("corpus.cpp", corpus);
+    const dlopenFindings = findings.filter((f) => f.reason === "DLOPEN");
+    expect(dlopenFindings.length).toBe(clangDlopenTokens.length);
+    expect(dlopenFindings[0]!.line).toBe(7);
+    expect(dlopenFindings[0]!.evidence).toContain("dlopen");
+    expect(findings.some((f) => f.reason === "MACRO_INCLUDE")).toBe(false);
+
+    // Backslash-newline spliced macro #include MUST still be caught as MACRO_INCLUDE
+    const macroSplice = scanIncompleteClosure("splice.cpp", "#\\\ninclude MY_DYN_HDR\n");
+    expect(macroSplice.map((f) => f.reason)).toContain("MACRO_INCLUDE");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Cross-Host C++ ABI / 128B-vs-64B Probe TU (S03-01)
+// ---------------------------------------------------------------------------
+
+describe("S03-01: cross-host C++ ABI / 128B-vs-64B probe TU", () => {
+  test("probeHostCacheLineAbi verifies 64-bit ABI, flags Probe64 on M4 (128B) only, and keeps Probe128 clean", async () => {
+    const probe = await probeHostCacheLineAbi();
+    expect(probe.ok).toBe(true);
+    expect(probe.target_triple.length).toBeGreaterThan(0);
+    expect(probe.pointer_bytes).toBe(8);
+    expect(probe.long_bytes).toBe(8);
+    expect(probe.cplusplus.length).toBeGreaterThan(0);
+    expect(probe.byte_order.length).toBeGreaterThan(0);
+    expect(probe.alignas128_clean).toBe(true);
+
+    const byName = new Map(probe.records.map((r) => [r.name, r]));
+    expect(byName.get("Probe64")?.effective_alignas).toBe(64);
+    expect(byName.get("Probe128")?.effective_alignas).toBe(128);
+
+    const m4Probe64 = probe.cache_line_warnings.filter((w) => w.record === "Probe64" && w.target === "M4");
+    expect(m4Probe64.length).toBe(1);
+    expect(m4Probe64[0]!.flag).toBe("CACHE_LINE_UNDERALIGNED_64_LT_128");
+    expect(m4Probe64[0]!.risk).toBe("abi_break");
+    expect(probe.cache_line_warnings.some((w) => w.record === "Probe64" && w.target === "GB10")).toBe(false);
+    expect(probe.cache_line_warnings.some((w) => w.record === "Probe128")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. SQLite W3E-06 Safety Audit
+// ---------------------------------------------------------------------------
+
+describe("W3E-06: SQLite readonly safety audit (bounded FK orphans, WAL starvation, unsafe WAL FS)", () => {
+  test("bounded PRAGMA foreign_key_check caps at maxFkOrphans and reports truncation", () => {
+    const p = join(mkTmp("bp-sq-fk-"), "fk.db");
+    const db = new Database(p);
+    db.run("PRAGMA foreign_keys = OFF");
+    db.run("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+    db.run("CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))");
+    for (let i = 1; i <= 5; i++) db.run("INSERT INTO child VALUES (?, ?)", [i, 999]);
+    db.close();
+
+    const audit = auditSqliteSafety(p, { maxFkOrphans: 3, filesystemType: "apfs" });
+    expect(audit.ok).toBe(false);
+    expect(audit.fk_orphans_found).toBe(3);
+    expect(audit.fk_orphans_truncated).toBe(true);
+    expect(audit.fk_orphan_sample.length).toBe(3);
+    expect(audit.flags).toContain("SQLITE_FK_ORPHANS_FOUND");
+  });
+
+  test("uncheckpointed WAL held open by concurrent reader flags WAL_CHECKPOINT_STARVATION", () => {
+    const p = join(mkTmp("bp-sq-wal-"), "wal.db");
+    const writer = new Database(p);
+    const reader = new Database(p, { readonly: true });
+    try {
+      writer.run("PRAGMA journal_mode = WAL");
+      writer.run("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+      writer.run("INSERT INTO items VALUES (1, 'seed')");
+      // Hold an active read snapshot so WAL cannot be checkpointed back into the main DB
+      reader.run("BEGIN");
+      reader.query("SELECT count(*) FROM items").get();
+      for (let i = 2; i <= 40; i++) writer.run("INSERT INTO items VALUES (?, ?)", [i, "x".repeat(256)]);
+
+      const audit = auditSqliteSafety(p, { maxWalBytes: 1024, filesystemType: "apfs" });
+      expect(audit.ok).toBe(false);
+      expect(audit.journal_mode.toLowerCase()).toBe("wal");
+      expect(audit.wal_bytes).toBeGreaterThan(1024);
+      expect(audit.flags).toContain("WAL_CHECKPOINT_STARVATION");
+      expect(audit.flags).not.toContain("UNSAFE_SQLITE_WAL_FILESYSTEM");
+    } finally {
+      try { reader.run("ROLLBACK"); } catch { /* ignore */ }
+      reader.close();
+      writer.close();
+    }
+  });
+
+  test("WAL on virtiofs/nfs flags UNSAFE_SQLITE_WAL_FILESYSTEM; clean apfs/ext4 & live local FS pass", () => {
+    const p = join(mkTmp("bp-sq-fs-"), "fs.db");
+    const db = new Database(p);
+    db.run("PRAGMA journal_mode = WAL");
+    db.run("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+    db.run("CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))");
+    db.run("INSERT INTO parent VALUES (1)");
+    db.run("INSERT INTO child VALUES (1, 1)");
+    db.close();
+
+    for (const badFs of ["virtiofs", "nfs"]) {
+      const bad = auditSqliteSafety(p, { filesystemType: badFs });
+      expect(bad.ok).toBe(false);
+      expect(bad.filesystem_type).toBe(badFs);
+      expect(bad.flags).toContain("UNSAFE_SQLITE_WAL_FILESYSTEM");
+    }
+
+    for (const goodFs of ["apfs", "ext4"]) {
+      const good = auditSqliteSafety(p, { filesystemType: goodFs });
+      expect(good.ok).toBe(true);
+      expect(good.flags).toEqual([]);
+      expect(good.fk_orphans_found).toBe(0);
+      expect(good.fk_orphans_truncated).toBe(false);
+    }
+
+    // Live OS probe on macOS/Linux (no filesystemType override) detects real local FS and passes cleanly
+    const live = auditSqliteSafety(p);
+    expect(live.ok).toBe(true);
+    expect(live.flags).toEqual([]);
+    expect(live.filesystem_type).not.toBe("unknown");
+  });
+});
