@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blueprint-forge.local/schemas/envelope.schema.json",
+  "title": "Blueprint Forge Canonical Prefix-Safe Envelope (HTTP/JSON + MCP)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["_prefix", "summary", "handles"],
+  "properties": {
+    "_prefix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "overlay_cursor",
+        "contract_sha256",
+        "ir_schema_version",
+        "freshness_state",
+        "taint_flags",
+        "non_omittable_risks",
+        "drift_flags",
+        "omitted_sections_count",
+        "retrieval_precedence",
+        "advisory_headers"
+      ],
+      "properties": {
+        "overlay_cursor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["overlay_epoch_uuid", "logical_seq"],
+          "properties": {
+            "overlay_epoch_uuid": { "type": "string", "minLength": 1 },
+            "logical_seq": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "contract_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "ir_schema_version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+        "freshness_state": {
+          "type": "string",
+          "enum": [
+            "FRESH",
+            "SUSPECTED",
+            "PENDING_SUPERSESSION",
+            "DISPUTED",
+            "PROVISIONAL_HOLD",
+            "STALE",
+            "TAINTED_PENDING_REVERIFY",
+            "CLOSURE_INCOMPLETE_UNVERIFIED",
+            "LEASE_EXPIRED_UNVERIFIED",
+            "RETRACTED_NO_REPLACEMENT"
+          ]
+        },
+        "taint_flags": { "type": "array", "items": { "type": "string" } },
+        "non_omittable_risks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["money", "auth", "schema_drop", "external_send", "abi_break", "rollback_disabled"]
+          }
+        },
+        "drift_flags": { "type": "array", "items": { "type": "string" } },
+        "omitted_sections_count": { "type": "integer", "minimum": 0 },
+        "retrieval_precedence": { "type": "string", "const": "CONFIRMED_FIRST" },
+        "advisory_headers": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "summary": { "type": "string", "maxLength": 2048 },
+    "handles": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^bp://handle/" }
+    }
+  }
+}

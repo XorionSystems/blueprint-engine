@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0.0",
+  "non_pass_receipt_truth_table": {
+    "BUDGET_PENDING_RUNNER": { "action": "ESCALATE_WITH_OWNER", "timeout_hours": 72, "allow_expiring_waiver": true },
+    "WITNESS_UNKNOWN": { "action": "ESCALATE_WITH_OWNER", "timeout_hours": 48, "allow_expiring_waiver": true },
+    "EQUIVALENT_MUTANT_SUSPECT": { "action": "ESCALATE_WITH_OWNER", "timeout_hours": 48, "allow_expiring_waiver": true },
+    "SEAM_COVERAGE_INCOMPLETE": { "action": "BLOCK", "timeout_hours": 0, "allow_expiring_waiver": false },
+    "CLOSURE_INCOMPLETE_UNVERIFIED": { "action": "BLOCK", "timeout_hours": 0, "allow_expiring_waiver": false },
+    "FLAKY_DEFECT": { "action": "BLOCK", "timeout_hours": 0, "allow_expiring_waiver": false },
+    "BASELINE_BUG_CANDIDATE": { "action": "ESCALATE_WITH_OWNER", "timeout_hours": 24, "allow_expiring_waiver": false },
+    "UNKNOWN_STATE": { "action": "BLOCK", "timeout_hours": 0, "allow_expiring_waiver": false }
+  },
+  "isolation_tier_gate_matrix": {
+    "untrusted_pr": {
+      "MICROVM_ISOLATED": "ALLOW",
+      "TARGET_VM_ISOLATED": "ALLOW",
+      "HOST_CONFINED": "REJECT"
+    },
+    "release_gate": {
+      "MICROVM_ISOLATED": "ALLOW",
+      "TARGET_VM_ISOLATED": "ALLOW",
+      "HOST_CONFINED": "REJECT"
+    },
+    "local_dev_preflight": {
+      "MICROVM_ISOLATED": "ALLOW",
+      "TARGET_VM_ISOLATED": "ALLOW",
+      "HOST_CONFINED": "ALLOW"
+    }
+  },
+  "non_fresh_read_contract": {
+    "FRESH": "SERVE_NORMAL",
+    "SUSPECTED": "SERVE_WITH_WARN_HEADER",
+    "PENDING_SUPERSESSION": "SERVE_WITH_CHALLENGE_HEADER",
+    "DISPUTED": "FAIL_CLOSED",
+    "PROVISIONAL_HOLD": "FAIL_CLOSED",
+    "STALE": "FAIL_CLOSED",
+    "TAINTED_PENDING_REVERIFY": "FAIL_CLOSED",
+    "CLOSURE_INCOMPLETE_UNVERIFIED": "FAIL_CLOSED",
+    "LEASE_EXPIRED_UNVERIFIED": "FAIL_CLOSED",
+    "RETRACTED_NO_REPLACEMENT": "FAIL_CLOSED"
+  }
+}
