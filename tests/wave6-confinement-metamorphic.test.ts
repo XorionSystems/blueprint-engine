@@ -314,8 +314,12 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scanIncompleteClosure("mc1.cpp", "#include /*\n*/ FOO\n").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(1);
     expect(scanIncompleteClosure("mc2.cpp", "# /*\n*/ include /*\n*/ FOO\n").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(1);
     expect(scanIncompleteClosure("mc3.cpp", "/*\n*/\n#include FOO\n").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(3);
+    expect(scanIncompleteClosure("mc3b.cpp", "/* x\n y */ #include FOO\n").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(2);
     expect(scanIncompleteClosure("mc4.cpp", '#include /*\n*/ "ok.h"\n').some((f) => f.reason === "MACRO_INCLUDE")).toBe(false);
     expect(scanIncompleteClosure("sp2.cpp", 'x = \\\ndlopen("a");').find((f) => f.reason === "DLOPEN")?.line).toBe(2);
+    // Critic B Round 7 P1 #1: lone-CR line endings (\r) normalized like Clang Phase 1
+    expect(scanIncompleteClosure("cr1.cpp", "int x;\r#include FOO\r").find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(2);
+    expect(scanIncompleteClosure("cr2.cpp", '// c\rdlopen("a",1);\n').find((f) => f.reason === "DLOPEN")?.line).toBe(2);
     expect(scanIncompleteClosure("sw.cpp", "void f(int x){switch(x){case'a': dlopen(\"x\",0);}}").some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("bt.cpp", "#if 0\n`\n#endif\nvoid g(){dlopen(\"x\",0);}").some((f) => f.reason === "DLOPEN")).toBe(true);
     const spLines = scanIncompleteClosure("ln.cpp", "int a = 1 + \\\n2;\n#include DYN\ndlopen(\"x\",0);\n");

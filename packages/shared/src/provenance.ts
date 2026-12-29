@@ -28,13 +28,15 @@ export function canonicalizeEvidenceRoot(raw: string): string {
   let s = raw.trim();
   let converged = false;
   for (let i = 0; i < 64; i++) {
-    const step = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").replace(/(?:%[0-9a-fA-F]{2})+/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
+    const step = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").replace(/(?:%[0-9a-fA-F]{2})+/g, (m) => {
+      try { return decodeURIComponent(m); } catch { return m.replace(/%[0-7][0-9a-fA-F]/g, (b) => decodeURIComponent(b)); }
+    });
     if (step === s) { converged = true; break; }
     s = step;
   }
   if (!converged) return "";
   s = s.replace(/\\/g, "/").trim().toLowerCase().replace(/[?#].*$/, "");
-  s = s.replace(/^(?:[a-z][a-z0-9+.-]*:\/\/|(?:git|ssh):(?=\S+[/:]))/, "").replace(/^(?:[^/@]+@)(?=[^/:]+(?::\d+)?\/)/, "").replace(/^[a-z0-9._-]+@([^/:]+):/, "$1/");
+  s = s.replace(/^(?:[a-z][a-z0-9+.-]*:\/\/|(?:git|ssh):(?=\S+[/:]))/, "").replace(/^[^/]+@(?=[^/:]+(?::\d+)?\/)/, "").replace(/^[^/]+@([^/:]+):/, "$1/");
   s = s.replace(/^www\.([^/]+\.[^/]+)(\/|$)/, "$1$2").replace(/^([^/:]+\.[^/:]+):\d+(\/|$)/, "$1$2").replace(/\/+$/, "");
   if (s.includes("/")) s = collapseDotSegments(s).replace(/(\/[^/@]+)@[^/]+(?=\/|$)/g, "$1");
   for (let i = 0; i < 4; i++) {
@@ -59,7 +61,8 @@ export function verifyDisjointEvidenceRoots(evidences: ReadonlyArray<EvidenceRoo
   for (const e of evidences) {
     const root = canonicalizeEvidenceRoot(e.root_id);
     const fam = canonicalizeEvidenceRoot(e.generator_family);
-    const sha = e.artifact_sha256.trim().toLowerCase().replace(/^sha256:/, "");
+    const rawSha = e.artifact_sha256.normalize("NFKC").replace(/\p{Cf}+/gu, "").trim().toLowerCase().replace(/^(?:sha256:)+/, "");
+    const sha = /^[0-9a-f]{64}$/.test(rawSha) ? rawSha : "";
     canonical_roots[e.truth] = root;
     claim(owners.root, root, e.truth, "CANONICAL_ROOT");
     claim(owners.sha, sha, e.truth, "ARTIFACT_SHA256", sha.slice(0, 12));

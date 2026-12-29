@@ -236,6 +236,10 @@ describe("S25-10 — Disjoint Evidence-Root Provenance across Truths 1-4", () =>
       "ssh://git@github.com:22/org/repo",
       "git@github.com:org/repo.git",
       "deploy@github.com:org/repo.git",
+      "my+user@github.com:org/repo",
+      "ssh://my+u@github.com:org/repo",
+      "u!x@github.com:org/repo",
+      "https://u:p@ss@github.com/org/repo",
       "github.com/org/repo.git/",
       "github.com/org/repo/../repo",
       "https://github.com/org/a/%252e%252e/repo",
@@ -294,13 +298,30 @@ describe("S25-10 — Disjoint Evidence-Root Provenance across Truths 1-4", () =>
     expect(aliasRoot.ok).toBe(false);
     expect(aliasRoot.violations.some((v) => v.includes("SHARED_CANONICAL_ROOT:") && v.endsWith(":llvm-ir"))).toBe(true);
 
-    // Shared artifact_sha256 (with mixed sha256: prefix & case) MUST fail closed
+    // Shared artifact_sha256 (mixed sha256: prefix, repeated sha256:sha256:, ZWSP, & case) MUST fail closed
     const sharedSha = verifyDisjointEvidenceRoots([
       { truth: "TRUTH_2_TRACE", root_id: "trace-root", generator_family: "ebpf", artifact_sha256: sha("cc") },
       { truth: "TRUTH_4_PHYSICS", root_id: "pmu-root", generator_family: "perf", artifact_sha256: sha("cc").slice(7).toUpperCase() },
     ]);
     expect(sharedSha.ok).toBe(false);
     expect(sharedSha.violations.some((v) => v.startsWith("SHARED_ARTIFACT_SHA256:"))).toBe(true);
+    const zwspSha = verifyDisjointEvidenceRoots([
+      { truth: "TRUTH_1_STATIC", root_id: "r-a", generator_family: "f-a", artifact_sha256: "a".repeat(64) },
+      { truth: "TRUTH_2_TRACE", root_id: "r-b", generator_family: "f-b", artifact_sha256: `a\u200b${"a".repeat(63)}` },
+    ]);
+    expect(zwspSha.ok).toBe(false);
+    expect(zwspSha.violations.some((v) => v.startsWith("SHARED_ARTIFACT_SHA256:"))).toBe(true);
+    const dupPrefixSha = verifyDisjointEvidenceRoots([
+      { truth: "TRUTH_1_STATIC", root_id: "r-a", generator_family: "f-a", artifact_sha256: `sha256:${"a".repeat(64)}` },
+      { truth: "TRUTH_2_TRACE", root_id: "r-b", generator_family: "f-b", artifact_sha256: `sha256:sha256:${"a".repeat(64)}` },
+    ]);
+    expect(dupPrefixSha.ok).toBe(false);
+    expect(dupPrefixSha.violations.some((v) => v.startsWith("SHARED_ARTIFACT_SHA256:"))).toBe(true);
+    const badHexSha = verifyDisjointEvidenceRoots([
+      { truth: "TRUTH_1_STATIC", root_id: "r-a", generator_family: "f-a", artifact_sha256: "not-a-valid-sha256" },
+    ]);
+    expect(badHexSha.ok).toBe(false);
+    expect(badHexSha.violations).toContain("EMPTY_ARTIFACT_SHA256:TRUTH_1_STATIC");
 
     // Single generator_family masquerading across multiple Truth planes (P2 unified IR common-mode failure)
     const sharedGen = verifyDisjointEvidenceRoots([

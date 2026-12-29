@@ -143,8 +143,8 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     if (!wm.ok) throw new FactIndexSkewError(wm.detail);
     const [fact, ov] = await Promise.all([this.factIndex.getNode(nodeId), this.overlay.getNode(nodeId)]);
     if (!fact) return undefined;
-    if (ov && ov.dep_closure_sha !== fact.dep_closure_sha) {
-      throw new FactIndexSkewError(`dep_closure_sha mismatch for ${nodeId}`);
+    if (!ov || ov.dep_closure_sha !== fact.dep_closure_sha) {
+      throw new FactIndexSkewError(!ov ? `overlay node missing for ${nodeId}` : `dep_closure_sha mismatch for ${nodeId}`);
     }
     return {
       node_id: fact.logical_node_id,
@@ -251,8 +251,8 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq });
     if (!wm.ok) return wm;
     const [rootFact, rootOv] = await Promise.all([this.factIndex.getNode(rootId), this.overlay.getNode(rootId)]);
-    if (!rootFact) return { ok: false, code: "FACT_INDEX_SKEW", detail: `root ${rootId} missing from fact_index` };
-    if (rootOv && rootOv.dep_closure_sha !== rootFact.dep_closure_sha) return { ok: false, code: "FACT_INDEX_SKEW", detail: `dep_closure_sha mismatch for ${rootId}` };
+    if (!rootFact || !rootOv) return { ok: false, code: "FACT_INDEX_SKEW", detail: `root ${rootId} missing from ${!rootFact ? "fact_index" : "overlay"}` };
+    if (rootOv.dep_closure_sha !== rootFact.dep_closure_sha) return { ok: false, code: "FACT_INDEX_SKEW", detail: `dep_closure_sha mismatch for ${rootId}` };
     const raw = await this.factIndex.semanticBlastRadiusDetailed(rootId, opts.maxDepth ?? 3);
     const ovMap = await this.overlay.getNodesBatch(raw.dependents.map((d) => d.node_id));
     const dependents: BlastDependent[] = [];

@@ -329,6 +329,7 @@ function isNumericDigitSeparator(src: string, idx: number): boolean {
  * JS/TS template literals (`` `...` `` when `allowBacktick` is true), and line/block comments without desyncing.
  */
 export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false): string {
+  src = src.replace(/\r\n|\r/g, "\n");
   let out = "";
   let i = 0;
   const n = src.length;
@@ -444,14 +445,13 @@ function lineOfOffset(src: string, offset: number): number {
 export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
   const findings: IncompleteFinding[] = [];
   const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path);
-  // ISO C++ Phase 2 backslash-newline splice while preserving original 1-based line numbers.
+  // ISO C++ Phase 1 (CR/CRLF -> LF) + Phase 2 backslash-newline splice preserving original 1-based line numbers.
+  const normSrc = source.replace(/\r\n|\r/g, "\n");
   const splicePos: number[] = [];
   let spliced = "";
-  for (let i = 0; i < source.length; ) {
-    if (source[i] === "\\" && (source[i + 1] === "\n" || (source[i + 1] === "\r" && source[i + 2] === "\n"))) {
-      splicePos.push(spliced.length);
-      i += source[i + 1] === "\r" ? 3 : 2;
-    } else spliced += source[i++];
+  for (let i = 0; i < normSrc.length; ) {
+    if (normSrc[i] === "\\" && normSrc[i + 1] === "\n") { splicePos.push(spliced.length); i += 2; }
+    else spliced += normSrc[i++];
   }
   const origLineAt = (off: number) => {
     let ln = lineOfOffset(spliced, off);
@@ -465,11 +465,11 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
   for (let i = 0, lineOff = 0; i < wsLines.length; lineOff += wsLines[i]!.length + 1, i++) {
     const line = wsLines[i]!;
     if (MACRO_INCLUDE_RE.test(line)) {
-      findings.push({ reason: "MACRO_INCLUDE", file: path, line: origLineAt(lineOff), evidence: line.trim() });
+      findings.push({ reason: "MACRO_INCLUDE", file: path, line: origLineAt(lineOff + Math.max(0, line.search(/\S/))), evidence: line.trim() });
     }
   }
   // Scan whole-buffer `noStrings` so multiline calls like `dlopen\n("x.so", 0)` and `dl\\\nopen("x.so", 0)` are caught!
-  const rawLines = source.split("\n");
+  const rawLines = normSrc.split("\n");
   for (const [reason, re] of DL_RES) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
