@@ -42,18 +42,16 @@ ALTER TABLE decision_receipts
 
 DO $$
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conname = 'chk_decision_receipt_independent_family'
-      AND connamespace = current_schema()::regnamespace
-  ) THEN
-    ALTER TABLE decision_receipts
-      ADD CONSTRAINT chk_decision_receipt_independent_family CHECK (
-        NOT independent_family
-        OR author_model_family IS NULL
-        OR lower(trim(critic_model_family)) <> lower(trim(author_model_family))
-      );
-  END IF;
+  ALTER TABLE decision_receipts DROP CONSTRAINT IF EXISTS chk_decision_receipt_independent_family;
+  ALTER TABLE decision_receipts
+    ADD CONSTRAINT chk_decision_receipt_independent_family CHECK (
+      NOT independent_family
+      OR (
+        author_model_family IS NOT NULL
+        AND length(trim(author_model_family)) > 0
+        AND lower(trim(critic_model_family)) <> lower(trim(author_model_family))
+      )
+    );
 END $$;
 
 -- 4. Single-use override nonce uniqueness, output-hash retraction lookup & session taint indexes on bp_ledger (S17-04, S25-03, W3E-11).

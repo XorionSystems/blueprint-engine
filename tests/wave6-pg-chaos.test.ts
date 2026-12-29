@@ -715,6 +715,9 @@ describe("Wave 6 Lane 1 — Live PG16 Chaos, Barrier Interleaving, Failpoints, R
               approved_contract_sha256: n2.canonical_sha256,
               risk: "R2",
               non_omittable_risks: [],
+              render_sha256: "render-post-retract",
+              shown_order: ["sq", "opt1"],
+              author_model_family: "gemini",
             }),
           ).rejects.toThrow("CONTRACT_INELIGIBLE");
         } finally {
@@ -1043,6 +1046,9 @@ describe("Wave 6 Lane 1 — Live PG16 Chaos, Barrier Interleaving, Failpoints, R
             approved_contract_sha256: badRoot.canonical_sha256,
             risk: "R2",
             non_omittable_risks: ["auth"],
+            render_sha256: "render-kill-1",
+            shown_order: ["sq", "opt1"],
+            author_model_family: "gemini",
           });
           await ephemStore.retractError(badRootId, "sec-owner");
           const durNode = await ephemStore.ingestNode(mkNode(durableId, "ok1"), "seed");

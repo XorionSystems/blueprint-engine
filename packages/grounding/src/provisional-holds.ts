@@ -104,14 +104,29 @@ export class PgProvisionalHoldStore {
     opts: { nextStatus: string; action: HoldAuditEntry["action"]; actor: string; detail: string; requireHuman: boolean; verifyS1ClaimId?: string; renewTtlMs?: number; setResolved?: boolean },
   ): Promise<PersistedHoldRecord> {
     return this.sql.begin(async (tx) => {
-      const cur = (await tx`SELECT status, audit_json, allowed_humans FROM provisional_holds WHERE hold_id = ${holdId}::uuid FOR UPDATE`) as Array<{
-        status: string; audit_json: unknown; allowed_humans: string[] | null;
+      const cur = (await tx`SELECT claim_id, status, audit_json, allowed_humans FROM provisional_holds WHERE hold_id = ${holdId}::uuid FOR UPDATE`) as Array<{
+        claim_id: string; status: string; audit_json: unknown; allowed_humans: string[] | null;
       }>;
       if (cur.length === 0) throw new Error(`HOLD_NOT_FOUND: ${holdId}`);
       if (opts.verifyS1ClaimId) {
         const s1Ok = (await tx`
-          SELECT 1 FROM s1_claims
-          WHERE claim_id = ${opts.verifyS1ClaimId} AND tier = 'S1_AUTHORITATIVE'::source_tier AND state = 'FRESH'::trust_state
+          SELECT 1
+          FROM s1_claims s1
+          LEFT JOIN s1_claims h ON h.claim_id = ${cur[0]!.claim_id}
+          WHERE s1.claim_id = ${opts.verifyS1ClaimId}
+            AND s1.tier = 'S1_AUTHORITATIVE'::source_tier
+            AND s1.state = 'FRESH'::trust_state
+            AND (
+              s1.claim_id = ${cur[0]!.claim_id}
+              OR (
+                h.claim_id IS NOT NULL
+                AND s1.subject_id = h.subject_id
+                AND s1.pinned_ref_sha = h.pinned_ref_sha
+                AND s1.target_platform_abi = h.target_platform_abi
+                AND s1.claim_scope = h.claim_scope
+              )
+            )
+          FOR SHARE OF s1
         `) as Array<{ "?column?": number }>;
         if (s1Ok.length === 0) throw new Error(`S1_CLAIM_NOT_VERIFIED: ${opts.verifyS1ClaimId}`);
       }

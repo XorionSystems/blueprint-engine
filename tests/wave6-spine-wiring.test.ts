@@ -200,10 +200,16 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
       "spine-test",
     );
 
-    // R0/R1 suppression (S21-01)
+    // R0/R1 suppression (S21-01) and mandatory R2/R3 render_sha256/shown_order/author_model_family bindings (Critic A P1)
     await expect(
-      overlay.createApprovalPause({ decision_id: `r0-${crypto.randomUUID().slice(0, 8)}`, approved_ir_schema_version: "1.0.0", approved_contract_sha256: sha, risk: "R0", non_omittable_risks: [] }),
+      overlay.createApprovalPause({ decision_id: `r0-${crypto.randomUUID().slice(0, 8)}`, approved_ir_schema_version: "1.0.0", approved_contract_sha256: sha, risk: "R0", non_omittable_risks: [], render_sha256: "r", shown_order: ["sq"], author_model_family: "gemini" }),
     ).rejects.toThrow(/R0_R1_APPROVAL_SUPPRESSED/);
+    await expect(
+      overlay.createApprovalPause({ decision_id: `no-bind-${crypto.randomUUID().slice(0, 8)}`, approved_ir_schema_version: "1.0.0", approved_contract_sha256: sha, risk: "R2", non_omittable_risks: [], render_sha256: "", shown_order: ["sq"], author_model_family: "gemini" }),
+    ).rejects.toThrow(/RENDER_SHA_REQUIRED/);
+    await expect(
+      overlay.createApprovalPause({ decision_id: `no-auth-${crypto.randomUUID().slice(0, 8)}`, approved_ir_schema_version: "1.0.0", approved_contract_sha256: sha, risk: "R2", non_omittable_risks: [], render_sha256: "r", shown_order: ["sq"], author_model_family: "" }),
+    ).rejects.toThrow(/AUTHOR_MODEL_FAMILY_REQUIRED/);
 
     const decId = `dec-bind-${crypto.randomUUID().slice(0, 8)}`;
     await overlay.createApprovalPause({
@@ -294,6 +300,18 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
             independent_family, risk, author_model_family
           ) VALUES (
             ${decId}, 'carter', '1.0.0', ${sha}, ARRAY['sq'], 'sq', 'sq', 'ctx', 'Claude', true, 'R3', 'claude'
+          )
+        `,
+      ).rejects.toThrow(/chk_decision_receipt_independent_family/);
+      // NULL author_model_family with independent_family=true MUST ALSO fail DB CHECK!
+      await expect(
+        rawSql`
+          INSERT INTO decision_receipts (
+            decision_id, reviewer_id, approved_ir_schema_version, approved_contract_sha256, shown_order,
+            chosen_option_id, status_quo_baseline_ref, decision_context_snapshot_sha, critic_model_family,
+            independent_family, risk, author_model_family
+          ) VALUES (
+            ${decId}, 'carter', '1.0.0', ${sha}, ARRAY['sq'], 'sq', 'sq', 'ctx', 'Claude', true, 'R3', NULL
           )
         `,
       ).rejects.toThrow(/chk_decision_receipt_independent_family/);
@@ -551,5 +569,21 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     expect((await callContract("bp_get_contract", { node_id: nid, session_id: "bad session!" }))._meta.http_status).toBe(400);
     const nanGate = evaluatePairedRegressionGate({ baseline: [10, 10, 10, 10, 10], candidate: [20, 20, 20, 20, 20], budget: 0.05, alpha: Number.NaN });
     expect(nanGate.status).toBe("INCONCLUSIVE");
+
+    // 7. Critic A P1 #3: retractOutputHash MUST reverse-transitively taint dependents AND invalidate pending approval pauses
+    const ohRoot = `oh-root-${crypto.randomUUID().slice(0, 8)}`;
+    const ohChild = `oh-child-${crypto.randomUUID().slice(0, 8)}`;
+    const ohRootSha = `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "3").slice(0, 64)}`;
+    const ohChildSha = `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "4").slice(0, 64)}`;
+    await overlay.ingestNode({ logical_node_id: ohRoot, repo_id: "r", git_commit_sha: "r1", dep_closure_sha: "cl-r1", ir_schema_version: "1.0.0", canonical_sha256: ohRootSha, is_confirmed: true, source_time: "2026-12-29T00:00:00Z", deps: [], closure_complete: true }, "ca");
+    await overlay.ingestNode({ logical_node_id: ohChild, repo_id: "r", git_commit_sha: "c1", dep_closure_sha: "cl-c1", ir_schema_version: "1.0.0", canonical_sha256: ohChildSha, is_confirmed: true, source_time: "2026-12-29T00:00:00Z", deps: [{ to_node_id: ohRoot, precision: "COMPILER_EXACT" }], closure_complete: true }, "ca");
+    const ohDec = `dec-oh-${crypto.randomUUID().slice(0, 8)}`;
+    await overlay.createApprovalPause({ decision_id: ohDec, approved_ir_schema_version: "1.0.0", approved_contract_sha256: ohChildSha, risk: "R2", non_omittable_risks: ["abi_break"], render_sha256: "r-oh", shown_order: ["sq", "opt1"], author_model_family: "gemini" });
+    const affected = await overlay.retractOutputHash(ohRootSha, "sec-ops", "bad_output_hash");
+    expect(affected).toContain(ohRoot);
+    expect(await overlay.getEffectiveState(ohChild)).toBe("TAINTED_PENDING_REVERIFY");
+    await expect(
+      overlay.resolveApprovalPause({ decision_id: ohDec, reviewer_id: "carter", status: "APPROVED", shown_order: ["sq", "opt1"], chosen_option_id: "opt1", status_quo_baseline_ref: "sq", decision_context_snapshot_sha: "ctx", critic_model_family: "claude", independent_family: true, render_sha256: "r-oh", worst_downside_ack: true }),
+    ).rejects.toThrow(/APPROVAL_PAUSE_NOT_PENDING/);
   });
 });

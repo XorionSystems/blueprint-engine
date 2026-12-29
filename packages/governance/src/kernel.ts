@@ -477,29 +477,14 @@ export class GovernanceLedger {
       }
       for (const item of receipt.read_set) {
         const rows = (await tx`
-          SELECT state, canonical_sha256, dep_closure_sha,
-                 (SELECT count(*)::int FROM verification_leases l WHERE l.logical_node_id = n.logical_node_id) AS lease_cnt,
-                 EXISTS (
-                   SELECT 1 FROM verification_leases l
-                   WHERE l.logical_node_id = n.logical_node_id
-                     AND l.dep_closure_sha = n.dep_closure_sha
-                     AND clock_timestamp() < l.expires_at
-                 ) AS has_live_lease
-          FROM bp_overlay_nodes n
-          WHERE n.logical_node_id = ${item.logical_node_id}
-        `) as Array<{
-          state: TrustState;
-          canonical_sha256: string;
-          dep_closure_sha: string;
-          lease_cnt: number;
-          has_live_lease: boolean;
-        }>;
+          SELECT effective_state, canonical_sha256, dep_closure_sha
+          FROM v_node_verdict
+          WHERE logical_node_id = ${item.logical_node_id}
+        `) as Array<{ effective_state: TrustState; canonical_sha256: string; dep_closure_sha: string }>;
         if (rows.length === 0) return { ok: false, code: "READ_SET_MISSING", detail: `node missing: ${item.logical_node_id}` };
         const n = rows[0]!;
-        const eff: TrustState =
-          !FAIL_CLOSED_STATES.has(n.state) && n.lease_cnt > 0 && !n.has_live_lease ? "LEASE_EXPIRED_UNVERIFIED" : n.state;
-        if (FAIL_CLOSED_STATES.has(eff)) {
-          return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${eff}` };
+        if (FAIL_CLOSED_STATES.has(n.effective_state)) {
+          return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${n.effective_state}` };
         }
         if (n.canonical_sha256 !== item.canonical_sha256 || n.dep_closure_sha !== item.dep_closure_sha) {
           return { ok: false, code: "READ_SET_MUTATED", detail: `${item.logical_node_id} changed since receipt` };
@@ -534,8 +519,10 @@ export class GovernanceLedger {
       });
       return "OK";
     } catch (err) {
-      const msg = String((err as Error)?.message ?? err);
-      if (msg.includes("idx_bp_ledger_override_nonce_unique")) {
+      const e = err as { errno?: string; code?: string; message?: string };
+      const msg = String(e?.message ?? err);
+      const isUnique = e?.errno === "23505" || e?.code === "23505" || msg.includes("23505") || msg.includes("duplicate key");
+      if (isUnique && msg.includes("idx_bp_ledger_override_nonce_unique")) {
         return "REPLAY";
       }
       throw err;

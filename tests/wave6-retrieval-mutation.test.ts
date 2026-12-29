@@ -1162,15 +1162,35 @@ describe("S15-01 — Seeded Stateful Model-Based Differential Fuzz (>=200 steps)
 
     retractOutputHash(canonicalSha: string): void {
       this.logicalSeq += 1;
+      const seq = this.logicalSeq;
       this.retractedShas.add(canonicalSha);
+      const affectedIds: string[] = [];
       for (const n of this.nodes.values()) {
         if (n.canonical_sha256 === canonicalSha) {
           n.stored_state = "RETRACTED_NO_REPLACEMENT";
           n.retracted_output_sha256 = canonicalSha;
           n.replaced_by_node_id = null;
-          n.overlay_seq = this.logicalSeq;
+          n.overlay_seq = seq;
+          affectedIds.push(n.logical_node_id);
         }
       }
+      const tainted = new Set<string>();
+      for (const aId of affectedIds) {
+        for (const rId of this.reverseDeps(aId)) {
+          const rn = this.nodes.get(rId)!;
+          if (rn.stored_state !== "RETRACTED_NO_REPLACEMENT") {
+            rn.stored_state = "TAINTED_PENDING_REVERIFY";
+            rn.overlay_seq = seq;
+            tainted.add(rId);
+          }
+        }
+      }
+      const shas = new Set<string>([canonicalSha]);
+      for (const id of [...affectedIds, ...tainted]) {
+        const nd = this.nodes.get(id);
+        if (nd) shas.add(nd.canonical_sha256);
+      }
+      this.invalidatePausesForShas(shas);
     }
 
     recordRuntimeDrift(nodeId: string, severity: "HIGH" | "MEDIUM"): boolean {

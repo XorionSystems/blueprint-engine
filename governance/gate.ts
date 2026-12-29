@@ -335,7 +335,7 @@ export function runGate(
       const r = spawnSync("bun", ["test", "--reporter=junit", `--reporter-outfile=${xmlPath}`], {
         cwd: root,
         encoding: "utf8",
-        timeout: 120_000,
+        timeout: 240_000,
       });
       const stderr = r.stderr ?? "";
       const junit = existsSync(xmlPath) ? parseJunitSummary(readFileSync(xmlPath, "utf8")) : null;

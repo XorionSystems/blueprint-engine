@@ -312,7 +312,44 @@ export class PgOverlayStore {
     return rows[0]?.retracted === true;
   }
 
-  /** S25-03: Retract an output hash in bp_ledger and mark matching nodes RETRACTED_NO_REPLACEMENT. */
+  private async taintDependentsAndInvalidatePausesTx(
+    tx: SQL,
+    rootIds: ReadonlyArray<string>,
+    seq: number,
+    extraContractSha?: string,
+  ): Promise<string[]> {
+    let taintedIds: string[] = [];
+    if (rootIds.length > 0) {
+      const taintedRows = (await tx`
+        WITH RECURSIVE rev_deps(node_id) AS (
+          SELECT e.from_node_id FROM bp_overlay_edges e WHERE e.to_node_id = ANY(${[...rootIds]}::text[]) AND e.kind = 'DEPENDS_ON'
+          UNION
+          SELECT e.from_node_id FROM bp_overlay_edges e JOIN rev_deps r ON e.to_node_id = r.node_id WHERE e.kind = 'DEPENDS_ON'
+        )
+        UPDATE bp_overlay_nodes n
+        SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${seq},
+            taint_flags = CASE WHEN 'ANCESTOR_RETRACTED' = ANY(n.taint_flags) THEN n.taint_flags ELSE array_append(n.taint_flags, 'ANCESTOR_RETRACTED') END
+        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps) AND n.state <> 'RETRACTED_NO_REPLACEMENT'
+        RETURNING n.logical_node_id
+      `) as Array<{ logical_node_id: string }>;
+      taintedIds = taintedRows.map((r) => r.logical_node_id).sort(cmpCodeUnit);
+    }
+    const allIds = [...rootIds, ...taintedIds];
+    if (allIds.length > 0 || extraContractSha) {
+      await tx`
+        UPDATE approval_pauses SET status = 'INVALIDATED_BY_TAINT', resolved_at = clock_timestamp()
+        WHERE status = 'PENDING' AND (
+          (${extraContractSha ?? null}::text IS NOT NULL AND approved_contract_sha256 = ${extraContractSha ?? null})
+          OR approved_contract_sha256 IN (
+            SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${allIds}::text[])
+          )
+        )
+      `;
+    }
+    return taintedIds;
+  }
+
+  /** S25-03: Retract an output hash in bp_ledger, mark matching nodes RETRACTED_NO_REPLACEMENT, taint dependents & invalidate pauses. */
   async retractOutputHash(canonicalSha256: string, actorId: string, reason: string): Promise<string[]> {
     return this.sql.begin(async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(732003)`;
@@ -334,7 +371,9 @@ export class PgOverlayStore {
             taint_flags = CASE WHEN 'OUTPUT_HASH_RETRACTED' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'OUTPUT_HASH_RETRACTED') END
         WHERE canonical_sha256 = ${canonicalSha256} RETURNING logical_node_id
       `) as Array<{ logical_node_id: string }>;
-      return affected.map((r) => r.logical_node_id).sort(cmpCodeUnit);
+      const affectedIds = affected.map((r) => r.logical_node_id).sort(cmpCodeUnit);
+      await this.taintDependentsAndInvalidatePausesTx(tx, affectedIds, seq, canonicalSha256);
+      return affectedIds;
     });
   }
 
@@ -521,25 +560,7 @@ export class PgOverlayStore {
       }));
       await tx`INSERT INTO bp_ledger (prev_hash, entry_hash, kind, subject_id, state, overlay_epoch_uuid, overlay_seq, actor_id, payload_json)
                VALUES (${prevHash}, ${eHash}, 'AUDIT'::bp_ledger_kind, ${subj}, 'TAINTED', ${epUuid}::uuid, ${seq}, ${actorId}, ${canonicalJson(pay)}::jsonb)`;
-      const taintedRows = (await tx`
-        WITH RECURSIVE rev_deps(node_id) AS (
-          SELECT e.from_node_id FROM bp_overlay_edges e WHERE e.to_node_id = ${logicalNodeId} AND e.kind = 'DEPENDS_ON'
-          UNION
-          SELECT e.from_node_id FROM bp_overlay_edges e JOIN rev_deps r ON e.to_node_id = r.node_id WHERE e.kind = 'DEPENDS_ON'
-        )
-        UPDATE bp_overlay_nodes n
-        SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${seq},
-            taint_flags = CASE WHEN 'ANCESTOR_RETRACTED' = ANY(n.taint_flags) THEN n.taint_flags ELSE array_append(n.taint_flags, 'ANCESTOR_RETRACTED') END
-        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps) AND n.state <> 'RETRACTED_NO_REPLACEMENT'
-        RETURNING n.logical_node_id
-      `) as Array<{ logical_node_id: string }>;
-      const taintedIds = taintedRows.map((r) => r.logical_node_id).sort(cmpCodeUnit);
-      await tx`
-        UPDATE approval_pauses SET status = 'INVALIDATED_BY_TAINT', resolved_at = clock_timestamp()
-        WHERE status = 'PENDING' AND approved_contract_sha256 IN (
-          SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${[logicalNodeId, ...taintedIds]})
-        )
-      `;
+      const taintedIds = await this.taintDependentsAndInvalidatePausesTx(tx, [logicalNodeId], seq, target[0]!.canonical_sha256);
       await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
                VALUES (${seq}, ${epUuid}::uuid, 'RETRACTS_ERROR', ${logicalNodeId}, ${actorId},
                        ${JSON.stringify({ replacement_node_id: replacementNodeId, tainted_dependents: taintedIds })}::jsonb)`;
@@ -572,12 +593,15 @@ export class PgOverlayStore {
     approved_contract_sha256: string;
     risk: RiskTier;
     non_omittable_risks: ReadonlyArray<NonOmittableRisk>;
-    render_sha256?: string;
-    shown_order?: ReadonlyArray<string>;
+    render_sha256: string;
+    shown_order: ReadonlyArray<string>;
     expected_dep_shas?: Readonly<Record<string, string>>;
-    author_model_family?: string;
+    author_model_family: string;
   }): Promise<string> {
     if (params.risk === "R0" || params.risk === "R1") throw new Error(`R0_R1_APPROVAL_SUPPRESSED: ${params.risk}`);
+    if (!params.render_sha256?.trim()) throw new Error("RENDER_SHA_REQUIRED");
+    if (!params.shown_order || params.shown_order.length === 0) throw new Error("SHOWN_ORDER_REQUIRED");
+    if (!params.author_model_family?.trim()) throw new Error("AUTHOR_MODEL_FAMILY_REQUIRED");
     return this.sql.begin(async (tx) => {
       await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR SHARE`;
       await this.assertContractEligibleTx(tx, params.approved_contract_sha256);
@@ -589,8 +613,8 @@ export class PgOverlayStore {
         )
         VALUES (
           ${params.decision_id}, ${params.approved_ir_schema_version}, ${params.approved_contract_sha256},
-          ${params.risk}::risk_tier, 'PENDING', ${[...params.non_omittable_risks]}, ${params.render_sha256 ?? null},
-          ${[...(params.shown_order ?? [])]}, ${canonicalJson(params.expected_dep_shas ?? {})}::jsonb, ${params.author_model_family ?? null}
+          ${params.risk}::risk_tier, 'PENDING', ${[...params.non_omittable_risks]}, ${params.render_sha256.trim()},
+          ${[...params.shown_order]}, ${canonicalJson(params.expected_dep_shas ?? {})}::jsonb, ${params.author_model_family.trim()}
         ) RETURNING pause_id::text
       `) as Array<{ pause_id: string }>;
       return rows[0]!.pause_id;
@@ -632,8 +656,9 @@ export class PgOverlayStore {
         throw new Error(`AUTHOR_MODEL_FAMILY_MISMATCH: stored=${p.author_model_family} supplied=${params.author_model_family}`);
       }
       const boundAuthor = p.author_model_family ?? params.author_model_family ?? null;
-      if (params.status === "APPROVED" && p.author_model_family !== null && params.independent_family !== true) {
-        throw new Error(`INDEPENDENT_FAMILY_REQUIRED: author=${p.author_model_family}`);
+      if (params.status === "APPROVED") {
+        if (!boundAuthor?.trim()) throw new Error("AUTHOR_MODEL_FAMILY_REQUIRED");
+        if (params.independent_family !== true) throw new Error(`INDEPENDENT_FAMILY_REQUIRED: author=${boundAuthor}`);
       }
       if (params.independent_family && boundAuthor !== null && params.critic_model_family.trim().toLowerCase() === boundAuthor.trim().toLowerCase()) {
         throw new Error(`INDEPENDENT_FAMILY_VIOLATION: author=${boundAuthor} critic=${params.critic_model_family}`);
@@ -648,8 +673,8 @@ export class PgOverlayStore {
       const mergedDeps = { ...(params.expected_dep_shas ?? {}), ...storedDeps };
       if (params.status === "APPROVED") {
         if ((p.risk === "R2" || p.risk === "R3") && params.worst_downside_ack !== true) throw new Error(`WORST_DOWNSIDE_ACK_REQUIRED: ${p.risk}`);
-        if (p.render_sha256 !== null && params.render_sha256 !== p.render_sha256) throw new Error("RENDER_SHA_MISMATCH");
-        if (p.shown_order && p.shown_order.length > 0 && JSON.stringify(p.shown_order) !== JSON.stringify([...params.shown_order])) {
+        if (!p.render_sha256 || params.render_sha256 !== p.render_sha256) throw new Error("RENDER_SHA_MISMATCH");
+        if (!p.shown_order || p.shown_order.length === 0 || JSON.stringify(p.shown_order) !== JSON.stringify([...params.shown_order])) {
           throw new Error("SHOWN_ORDER_MISMATCH");
         }
         if (Object.keys(mergedDeps).length > 0) await this.assertExpectedDepShasTx(tx, mergedDeps);

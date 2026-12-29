@@ -6,6 +6,6 @@
   "license": "MIT",
   "scripts": {
     "test": "bun test",
-    "spike": "python3 scripts/run_phase0_spike.py"
+    "gate": "/bin/bash bin/gate"
   }
 }

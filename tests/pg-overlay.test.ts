@@ -125,6 +125,9 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
       approved_contract_sha256: n.canonical_sha256,
       risk: "R2",
       non_omittable_risks: ["abi_break"],
+      render_sha256: "render-lease-1",
+      shown_order: ["sq", "opt1"],
+      author_model_family: "gemini",
     });
 
     // Attach already-expired lease -> effective state immediately demotes inline!
@@ -260,6 +263,9 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
         approved_contract_sha256: `sha256:${"9997".padEnd(64, "0")}`,
         risk: "R2",
         non_omittable_risks: [],
+        render_sha256: "render-retract",
+        shown_order: ["sq", "opt1"],
+        author_model_family: "gemini",
       }),
     ).rejects.toThrow("CONTRACT_INELIGIBLE");
 

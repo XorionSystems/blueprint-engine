@@ -65,6 +65,9 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
       approved_contract_sha256: root.canonical_sha256,
       risk: "R3",
       non_omittable_risks: ["abi_break"],
+      render_sha256: "render-storm-1",
+      shown_order: ["sq", "opt1"],
+      author_model_family: "gemini",
     });
 
     const staleCursor = await store.getCursor();
@@ -101,6 +104,7 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
           decision_context_snapshot_sha: "sha256:00",
           critic_model_family: "claude",
           independent_family: true,
+          render_sha256: "render-storm-1",
           worst_downside_ack: true,
         })
         .then(() => "APPROVED")
@@ -125,6 +129,9 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
       approved_contract_sha256: durable.canonical_sha256,
       risk: "R2",
       non_omittable_risks: ["money"],
+      render_sha256: "render-restart-1",
+      shown_order: ["sq", "opt1"],
+      author_model_family: "gemini",
     });
     expect(pauseId.length).toBeGreaterThan(10);
 
@@ -156,6 +163,7 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
       decision_context_snapshot_sha: "sha256:11",
       critic_model_family: "claude",
       independent_family: true,
+      render_sha256: "render-restart-1",
       worst_downside_ack: true,
     });
     expect(resolved.pause_status).toBe("APPROVED");

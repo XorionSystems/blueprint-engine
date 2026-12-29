@@ -527,6 +527,9 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
         approved_contract_sha256: childSha,
         risk: "R2",
         non_omittable_risks: ["abi_break"],
+        render_sha256: "render-w5-content",
+        shown_order: ["sq", "opt1"],
+        author_model_family: "gemini",
       });
       await store.ingestNode(
         {

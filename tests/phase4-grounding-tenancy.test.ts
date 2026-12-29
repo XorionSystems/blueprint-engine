@@ -250,10 +250,16 @@ describe("PROVISIONAL_HOLD expiry (PG-backed provisional_holds)", () => {
         capture: { canonical_url: "https://example.com/b", verbatim_quote: "q", context_window: "q", dom_anchor: "#1", snapshot: "ok", redirect_chain: [], fetched_at: "2026-12-29T00:00:00Z" },
       });
       const h = await holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 10_000 });
-      // Forged/unverified S1 ref or S2 claim MUST fail closed (Critic A P1-6)
+      // Forged/unverified S1 ref, S2 claim, OR unrelated fresh S1 claim for different subject MUST fail closed (Critic A P1)
       await expect(holds.resolveS1(h.hold_id, "forged:S1")).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
       await expect(holds.resolveS1(h.hold_id, claimId)).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
-      // Seed real S1_AUTHORITATIVE FRESH claim in s1_claims, then resolveS1 succeeds!
+      const unrelatedS1 = `osv:UNRELATED-${crypto.randomUUID().slice(0, 6)}`;
+      await sql`
+        INSERT INTO s1_claims (claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope, tier, typed_payload_json, verified_at, source_ttl_secs, watcher_heartbeat, state)
+        VALUES (${unrelatedS1}, 'sub-OTHER', ${"c".repeat(40)}, 'arm64', 'pkg', 'S1_AUTHORITATIVE'::source_tier, '{}'::jsonb, clock_timestamp(), 3600, clock_timestamp(), 'FRESH'::trust_state)
+      `;
+      await expect(holds.resolveS1(h.hold_id, unrelatedS1)).rejects.toThrow(/S1_CLAIM_NOT_VERIFIED/);
+      // Seed real S1_AUTHORITATIVE FRESH claim bound to the exact same (subject_id, pinned_ref_sha, abi, scope), then resolveS1 succeeds!
       const s1RefId = `osv:OSV-1-${crypto.randomUUID().slice(0, 6)}`;
       await sql`
         INSERT INTO s1_claims (claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope, tier, typed_payload_json, verified_at, source_ttl_secs, watcher_heartbeat, state)

@@ -253,6 +253,9 @@ describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint
       approved_contract_sha256: fixedSha,
       risk: "R3",
       non_omittable_risks: ["schema_drop", "auth"],
+      render_sha256: card.approved_contract_sha256,
+      shown_order: card.shown_order,
+      author_model_family: "gemini",
     });
     const receipt = await overlay.resolveApprovalPause({
       decision_id: card.decision_id,
@@ -264,6 +267,7 @@ describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint
       decision_context_snapshot_sha: bundle.bundle_sha256,
       critic_model_family: "claude",
       independent_family: true,
+      render_sha256: card.approved_contract_sha256,
       worst_downside_ack: true,
     });
     expect(receipt.pause_status).toBe("APPROVED");
