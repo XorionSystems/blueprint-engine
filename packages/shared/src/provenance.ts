@@ -24,26 +24,34 @@ function collapseDotSegments(p: string): string {
   return out.join("/");
 }
 
+const UTF8_PCT_RE = /%[0-7][0-9a-fA-F]|%[cCdD][0-9a-fA-F]%[89abAB][0-9a-fA-F]|%[eE][0-9a-fA-F](?:%[89abAB][0-9a-fA-F]){2}|%[fF][0-4][0-9a-fA-F](?:%[89abAB][0-9a-fA-F]){3}/g;
+const stripAuth = (v: string) =>
+  v
+    .replace(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#]*@)?/i, "")
+    .replace(/^(?:git|ssh):(?=\S+[/:])/i, "")
+    .replace(/^[^/?#]*@(?=[^/:?#]+(?::\d+)?\/)/, "")
+    .replace(/^[^/?#]*@([^/:?#]+):/, "$1/")
+    .replace(/^([^/:?#]+\.[^/:?#]+):(?![0-9]+(?:\/|$))/, "$1/");
+
 export function canonicalizeEvidenceRoot(raw: string): string {
-  let s = raw.trim();
+  let s = stripAuth(raw.normalize("NFKC").replace(/\p{Cf}+/gu, "").trim());
   let converged = false;
   for (let i = 0; i < 64; i++) {
-    const step = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").replace(/(?:%[0-9a-fA-F]{2})+/g, (m) => {
-      try { return decodeURIComponent(m); } catch { return m.replace(/%[0-7][0-9a-fA-F]/g, (b) => decodeURIComponent(b)); }
-    });
+    const step = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").replace(UTF8_PCT_RE, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
     if (step === s) { converged = true; break; }
     s = step;
   }
   if (!converged) return "";
-  s = s.replace(/\\/g, "/").trim().toLowerCase().replace(/[?#].*$/, "");
-  s = s.replace(/^(?:[a-z][a-z0-9+.-]*:\/\/|(?:git|ssh):(?=\S+[/:]))/, "").replace(/^[^/]+@(?=[^/:]+(?::\d+)?\/)/, "").replace(/^[^/]+@([^/:]+):/, "$1/");
+  s = stripAuth(s.replace(/\\/g, "/").trim().toLowerCase().replace(/[?#].*$/, ""));
   s = s.replace(/^www\.([^/]+\.[^/]+)(\/|$)/, "$1$2").replace(/^([^/:]+\.[^/:]+):\d+(\/|$)/, "$1$2").replace(/\/+$/, "");
   if (s.includes("/")) s = collapseDotSegments(s).replace(/(\/[^/@]+)@[^/]+(?=\/|$)/g, "$1");
-  for (let i = 0; i < 4; i++) {
+  let sufDone = false;
+  for (let i = 0; i < 64; i++) {
     const next = s.replace(/\/+$/, "").replace(SPLIT_SUFFIX_RE, "");
-    if (next === s) break;
+    if (next === s) { sufDone = true; break; }
     s = next;
   }
+  if (!sufDone) return "";
   return s.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "").replace(/[-_\s./:]+/g, "-");
 }
 

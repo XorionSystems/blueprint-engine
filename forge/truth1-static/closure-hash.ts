@@ -312,10 +312,7 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
 // Incomplete / unprovable closure detection
 // ---------------------------------------------------------------------------
 
-function isHexOrDecDigit(ch: string | undefined): boolean {
-  return ch !== undefined && /[0-9A-Fa-f]/.test(ch);
-}
-
+const isHexOrDecDigit = (ch: string | undefined) => ch !== undefined && /[0-9A-Fa-f]/.test(ch);
 function isNumericDigitSeparator(src: string, idx: number): boolean {
   if (!isHexOrDecDigit(src[idx - 1]) || !isHexOrDecDigit(src[idx + 1])) return false;
   let j = idx - 1;
@@ -323,12 +320,8 @@ function isNumericDigitSeparator(src: string, idx: number): boolean {
   return /[0-9]/.test(src[j]!) && (j === 0 || !/[A-Za-z0-9_$]/.test(src[j - 1]!));
 }
 
-/**
- * Fail-closed comment & string lexer preserving line numbers.
- * Handles C++14/23 digit separators (`1'000`), C++ raw strings (`R"d(...)d"`),
- * JS/TS template literals (`` `...` `` when `allowBacktick` is true), and line/block comments without desyncing.
- */
-export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false): string {
+/** Fail-closed comment & string lexer preserving line numbers (C++14 digit separators, raw strings, comments). */
+export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false, allowRawStrings = true): string {
   src = src.replace(/\r\n|\r/g, "\n");
   let out = "";
   let i = 0;
@@ -350,8 +343,8 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
       if (i < n) (out += "  "), (i += 2);
       continue;
     }
-    // C++ raw string literal: optional prefix (u8|u|U|L) + R"delim(...)delim"
-    if (c === "R" && d === '"' && (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]!) || (i >= 1 && (src[i - 1] === "L" || src[i - 1] === "u" || src[i - 1] === "U" || (i >= 2 && src.slice(i - 2, i) === "u8"))))) {
+    // C++ raw string literal (C++ only — disabled for C/JS/TS/Go): optional prefix (u8|u|U|L) + R"delim(...)delim"
+    if (allowRawStrings && c === "R" && d === '"' && (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]!) || (i >= 1 && (src[i - 1] === "L" || src[i - 1] === "u" || src[i - 1] === "U" || (i >= 2 && src.slice(i - 2, i) === "u8"))))) {
       const openParen = src.indexOf("(", i + 2);
       if (openParen !== -1 && openParen - (i + 2) <= 16 && !/[\s)\\]/.test(src.slice(i + 2, openParen))) {
         const delim = src.slice(i + 2, openParen);
@@ -445,21 +438,27 @@ function lineOfOffset(src: string, offset: number): number {
 export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
   const findings: IncompleteFinding[] = [];
   const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path);
-  // ISO C++ Phase 1 (CR/CRLF -> LF) + Phase 2 backslash-newline splice preserving original 1-based line numbers.
+  const allowRaw = !allowBacktick && !/\.c$/i.test(path);
+  // ISO C++ Phase 1 (CR/CRLF -> LF) + Phase 2 backslash/trigraph (`??/`) + trailing whitespace splice.
   const normSrc = source.replace(/\r\n|\r/g, "\n");
   const splicePos: number[] = [];
   let spliced = "";
   for (let i = 0; i < normSrc.length; ) {
-    if (normSrc[i] === "\\" && normSrc[i + 1] === "\n") { splicePos.push(spliced.length); i += 2; }
-    else spliced += normSrc[i++];
+    const bs = normSrc[i] === "\\" ? 1 : normSrc.startsWith("??/", i) ? 3 : 0;
+    if (bs > 0) {
+      let k = i + bs;
+      while (k < normSrc.length && (normSrc[k] === " " || normSrc[k] === "\t")) k++;
+      if (normSrc[k] === "\n") { splicePos.push(spliced.length); i = k + 1; continue; }
+    }
+    spliced += normSrc[i++];
   }
   const origLineAt = (off: number) => {
     let ln = lineOfOffset(spliced, off);
     for (const sp of splicePos) if (sp <= off) ln++; else break;
     return ln;
   };
-  const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true);
-  const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick);
+  const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw);
+  const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw);
 
   const wsLines = withStrings.split("\n");
   for (let i = 0, lineOff = 0; i < wsLines.length; lineOff += wsLines[i]!.length + 1, i++) {
