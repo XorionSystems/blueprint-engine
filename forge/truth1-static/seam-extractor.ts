@@ -1,0 +1,219 @@
+/**
+ * Cross-boundary seam extractor (Truth 1) with a dynamic/unextracted seam oracle.
+ *
+ * Typed seams are found with static patterns; anything the extractor cannot enumerate statically
+ * (computed routes, dynamic env keys, dlopen, reflection macros, macro-built bindings) raises
+ * `SEAM_COVERAGE_INCOMPLETE`, which maps to BLOCK in the receipt truth table.
+ */
+import { stripCommentsAndStrings } from "./closure-hash.ts";
+
+export type SeamKind =
+  | "OPENAPI"
+  | "PROTOBUF"
+  | "GRAPHQL"
+  | "SQL_DDL"
+  | "C_FFI"
+  | "JSON_SCHEMA"
+  | "HTTP_SSE"
+  | "POSTGREST"
+  | "AWS_EVENTBRIDGE_DDB_KV"
+  | "ENV_VAR";
+
+export const ALL_SEAM_KINDS: readonly SeamKind[] = [
+  "OPENAPI",
+  "PROTOBUF",
+  "GRAPHQL",
+  "SQL_DDL",
+  "C_FFI",
+  "JSON_SCHEMA",
+  "HTTP_SSE",
+  "POSTGREST",
+  "AWS_EVENTBRIDGE_DDB_KV",
+  "ENV_VAR",
+];
+
+export type DynamicReason =
+  | "COMPUTED_ROUTE"
+  | "DYNAMIC_TEMPLATE_URL"
+  | "DYNAMIC_ENV_KEY"
+  | "DLOPEN"
+  | "REFLECTION_MACRO"
+  | "MACRO_CONSTRUCTED_BINDING";
+
+export interface SourceFile {
+  path: string;
+  content: string;
+}
+
+export interface Seam {
+  kind: SeamKind;
+  file: string;
+  line: number;
+  evidence: string;
+  /** Names/paths/keys when statically known. */
+  name?: string;
+  precision_tier: "SCHEMA_VERIFIED" | "LEXICAL_CANDIDATE";
+}
+
+export interface DynamicSeam {
+  reason: DynamicReason;
+  file: string;
+  line: number;
+  evidence: string;
+}
+
+export interface SeamExtraction {
+  seams: Seam[];
+  dynamic: DynamicSeam[];
+  kinds_found: SeamKind[];
+  /** `SEAM_COVERAGE_INCOMPLETE` whenever any dynamic/unextracted seam exists, else `null`. */
+  receipt_state: "SEAM_COVERAGE_INCOMPLETE" | null;
+}
+
+const isCLike = (p: string) => /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|java|go|rs|cs)$/i.test(p);
+
+interface Rule {
+  kind: SeamKind;
+  re: RegExp;
+  /** When set, only applied to paths matching. */
+  paths?: RegExp;
+  /** Capture-group index for `name`. */
+  name?: number;
+  tier?: Seam["precision_tier"];
+}
+
+const HTTP_VERBS = "get|post|put|delete|patch|head|options|all";
+
+const RULES: Rule[] = [
+  // OpenAPI
+  { kind: "OPENAPI", re: /^\s*["']?(openapi|swagger)["']?\s*:\s*["']?\d/, paths: /\.(ya?ml|json)$/i, tier: "SCHEMA_VERIFIED" },
+  // Protobuf
+  { kind: "PROTOBUF", re: /^\s*(syntax\s*=\s*["']proto[23]["']|service\s+(\w+)\s*\{|rpc\s+(\w+)\s*\()/, paths: /\.proto$/i, name: 2, tier: "SCHEMA_VERIFIED" },
+  // GraphQL
+  { kind: "GRAPHQL", re: /^\s*(type\s+(Query|Mutation|Subscription)\b|schema\s*\{|extend\s+type\s+\w+)/, paths: /\.(graphql|gql|graphqls)$/i, tier: "SCHEMA_VERIFIED" },
+  { kind: "GRAPHQL", re: /\bgql\s*`|\bbuildSchema\s*\(|\bmakeExecutableSchema\s*\(/, tier: "LEXICAL_CANDIDATE" },
+  // SQL DDL
+  { kind: "SQL_DDL", re: /\b(CREATE|ALTER|DROP)\s+(OR\s+REPLACE\s+)?(TABLE|INDEX|VIEW|TYPE|SCHEMA|POLICY|FUNCTION)\b\s*(IF\s+(NOT\s+)?EXISTS\s+)?([\w."]+)?/i, paths: /\.(sql|ddl)$/i, name: 6, tier: "SCHEMA_VERIFIED" },
+  // C FFI
+  { kind: "C_FFI", re: /\bextern\s+"C"/, tier: "LEXICAL_CANDIDATE" },
+  { kind: "C_FFI", re: /\b(PYBIND11_MODULE|pybind11::|NAPI_MODULE(_INIT)?|NAPI_METHOD)\b/, tier: "LEXICAL_CANDIDATE" },
+  { kind: "C_FFI", re: /\bnapi_(create_function|define_properties|module_register|get_cb_info|create_\w+)\b/, tier: "LEXICAL_CANDIDATE" },
+  // JSON Schema
+  { kind: "JSON_SCHEMA", re: /["']\$schema["']\s*:\s*["'][^"']*json-schema\.org[^"']*["']/, tier: "SCHEMA_VERIFIED" },
+  // HTTP / SSE (hand-rolled)
+  { kind: "HTTP_SSE", re: new RegExp(`\\b(?:app|router|server|api|svr)\\s*\\.\\s*(?:${HTTP_VERBS})\\s*\\(\\s*["'\`]([^"'\`]+)["'\`]`, "i"), name: 1, tier: "LEXICAL_CANDIDATE" },
+  { kind: "HTTP_SSE", re: /\b(?:CROW_ROUTE|CROW_BP_ROUTE)\s*\(\s*\w+\s*,\s*"([^"]+)"/, name: 1, tier: "LEXICAL_CANDIDATE" },
+  { kind: "HTTP_SSE", re: /\b(?:http|https)\.createServer\s*\(|\bBun\.serve\s*\(/, tier: "LEXICAL_CANDIDATE" },
+  { kind: "HTTP_SSE", re: /text\/event-stream/, tier: "LEXICAL_CANDIDATE" },
+  // PostgREST
+  { kind: "POSTGREST", re: /\/rest\/v1\/([\w-]+)?|\bpostgrest\b|\bPGRST\d+\b|Prefer\s*:\s*return=/i, name: 1, tier: "LEXICAL_CANDIDATE" },
+  // AWS EventBridge / DynamoDB / KV
+  { kind: "AWS_EVENTBRIDGE_DDB_KV", re: /\b(EventBridgeClient|PutEventsCommand|DynamoDBClient|DynamoDBDocumentClient|PutItemCommand|GetItemCommand|UpdateItemCommand|QueryCommand|aws_cloudwatch_event_rule|@aws-sdk\/client-(dynamodb|eventbridge))\b/, tier: "LEXICAL_CANDIDATE" },
+  { kind: "AWS_EVENTBRIDGE_DDB_KV", re: /@aws-sdk\/client-(dynamodb|eventbridge)|\bevents\.putEvents\b|\bKVNamespace\b/, tier: "LEXICAL_CANDIDATE" },
+  // Env vars (static key)
+  { kind: "ENV_VAR", re: /\bprocess\.env\.([A-Za-z_]\w*)|\bprocess\.env\[\s*["']([^"']+)["']\s*\]|\b(?:std::)?getenv\s*\(\s*"([^"]+)"\s*\)|\bBun\.env\.([A-Za-z_]\w*)|\bimport\.meta\.env\.([A-Za-z_]\w*)/, tier: "LEXICAL_CANDIDATE" },
+];
+
+function nameFromMatch(m: RegExpMatchArray, rule: Rule): string | undefined {
+  if (rule.kind === "ENV_VAR") return m.slice(1).find((x) => x !== undefined);
+  return rule.name !== undefined ? m[rule.name] || undefined : undefined;
+}
+
+// ----- dynamic seam oracle -----
+
+interface DynRule {
+  reason: DynamicReason;
+  re: RegExp;
+  /** Run against comment-stripped text with string contents kept (needed for template literals). */
+  keepStrings?: boolean;
+}
+
+const DYNAMIC_RULES: DynRule[] = [
+  // app[method]( / router[verb](  -- computed route registration
+  { reason: "COMPUTED_ROUTE", re: /\b(?:app|router|server|api|svr|express)\s*\[[^\]]+\]\s*\(/ },
+  // app.get(`/x/${id}`, ...) / fetch(`${base}/x`) -- dynamic template URLs
+  { reason: "DYNAMIC_TEMPLATE_URL", re: new RegExp(`\\b(?:app|router|server|api|svr)\\s*\\.\\s*(?:${HTTP_VERBS}|use)\\s*\\(\\s*\`[^\`]*\\$\\{`, "i"), keepStrings: true },
+  { reason: "DYNAMIC_TEMPLATE_URL", re: /\b(?:fetch|axios(?:\.\w+)?|got|request|EventSource)\s*\(\s*`[^`]*\$\{/, keepStrings: true },
+  // process.env[key] with non-literal key; getenv(var)
+  { reason: "DYNAMIC_ENV_KEY", re: /\bprocess\.env\s*\[\s*(?!["'][^"']*["']\s*\])/, keepStrings: true },
+  { reason: "DYNAMIC_ENV_KEY", re: /\b(?:std::)?getenv\s*\(\s*(?!")[A-Za-z_]/ },
+  { reason: "DYNAMIC_ENV_KEY", re: /\bObject\.(?:keys|entries)\s*\(\s*process\.env\s*\)|\.\.\.\s*process\.env\b/ },
+  // dlopen & friends
+  { reason: "DLOPEN", re: /\b(?:dlopen|dlsym|LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\s*\(/ },
+  // reflection / Unreal Header Tool
+  { reason: "REFLECTION_MACRO", re: /\b(?:UFUNCTION|UPROPERTY|UCLASS|USTRUCT|UENUM|UINTERFACE|UDELEGATE|GENERATED_BODY|GENERATED_UCLASS_BODY|Q_INVOKABLE|Q_PROPERTY|Q_OBJECT)\b/ },
+];
+
+const BINDING_WORDS = /\.def\s*\(|napi_(?:create_function|define_properties)|extern\s+"C"|PYBIND11_|NAPI_|__attribute__\s*\(\(\s*(?:visibility|export)|__declspec\s*\(\s*dllexport|EXPORT_|BIND_|REGISTER_/;
+
+function macroBindingFindings(path: string, stripped: string): DynamicSeam[] {
+  const out: DynamicSeam[] = [];
+  const lines = stripped.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*#\s*define\b/.test(lines[i]!)) continue;
+    const start = i;
+    let body = lines[i]!;
+    while (body.trimEnd().endsWith("\\") && i + 1 < lines.length) body += "\n" + lines[++i]!;
+    const hasPaste = /##/.test(body);
+    const isFnMacro = /^\s*#\s*define\s+\w+\s*\(/.test(body);
+    if (BINDING_WORDS.test(body) && (hasPaste || isFnMacro)) {
+      out.push({ reason: "MACRO_CONSTRUCTED_BINDING", file: path, line: start + 1, evidence: body.split("\n")[0]!.trim() });
+    }
+  }
+  return out;
+}
+
+export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
+  const seams: Seam[] = [];
+  const dynamic: DynamicSeam[] = [];
+  const seen = new Set<string>();
+
+  for (const f of files) {
+    const code = isCLike(f.path);
+    const text = code ? stripCommentsAndStrings(f.content, true) : f.content;
+    const lines = text.split("\n");
+    const rawLines = f.content.split("\n");
+
+    for (const rule of RULES) {
+      if (rule.paths && !rule.paths.test(f.path)) continue;
+      for (let i = 0; i < lines.length; i++) {
+        const m = lines[i]!.match(rule.re);
+        if (!m) continue;
+        const key = `${rule.kind}|${f.path}|${i}|${m[0]}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const name = nameFromMatch(m, rule);
+        seams.push({
+          kind: rule.kind,
+          file: f.path,
+          line: i + 1,
+          evidence: (rawLines[i] ?? "").trim().slice(0, 200),
+          ...(name !== undefined ? { name } : {}),
+          precision_tier: rule.tier ?? "LEXICAL_CANDIDATE",
+        });
+      }
+    }
+
+    // Dynamic oracle only runs on code files (JSON/YAML/SQL cannot compute routes).
+    if (code) {
+      const noStr = stripCommentsAndStrings(f.content, false).split("\n");
+      for (const dr of DYNAMIC_RULES) {
+        const src = dr.keepStrings ? lines : noStr;
+        for (let i = 0; i < src.length; i++) {
+          if (dr.re.test(src[i]!)) {
+            dynamic.push({ reason: dr.reason, file: f.path, line: i + 1, evidence: (rawLines[i] ?? "").trim().slice(0, 200) });
+          }
+        }
+      }
+      dynamic.push(...macroBindingFindings(f.path, stripCommentsAndStrings(f.content, false)));
+    }
+  }
+
+  const kinds = ALL_SEAM_KINDS.filter((k) => seams.some((s) => s.kind === k));
+  return {
+    seams,
+    dynamic,
+    kinds_found: [...kinds],
+    receipt_state: dynamic.length > 0 ? "SEAM_COVERAGE_INCOMPLETE" : null,
+  };
+}
