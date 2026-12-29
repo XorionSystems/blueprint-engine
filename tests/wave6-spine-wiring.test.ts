@@ -573,6 +573,23 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     if (!nullCheck.ok) expect(nullCheck.reason).toBe("BAD_TOKEN_PAYLOAD");
     expect(verifySessionAckToken("k", "é".repeat(64), { session_id: "s1", tainted_node_ids: ["n1"], non_omittable_risks: ["r1"], epoch_uuid: "e1", taint_seq: 1 })).toBe(false);
     expect((await callContract("bp_get_contract", { node_id: nid, session_id: "bad session!" }))._meta.http_status).toBe(400);
+    // Critic B Round 5 P1 #4: bp_blast_radius MUST fail closed (NOT 200 empty!) when root exists in overlay but is missing from fact_index
+    const missFactId = `cb-nofact-${crypto.randomUUID().slice(0, 8)}`;
+    await overlay.ingestNode(
+      { logical_node_id: missFactId, repo_id: "r", git_commit_sha: "c3", dep_closure_sha: "cl-mf", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "c").slice(0, 64)}`, is_confirmed: true, source_time: "2026-12-29T00:00:00Z", deps: [], closure_complete: true },
+      "critic-b",
+    );
+    const curMf = await overlay.getCursor();
+    await factIdx.rebuildFromSnapshots(
+      [{ snapshot_id: "cb-snap-mf", repo_id: "r", git_commit_sha: "c3", tree_sha: "t1", overlay_cursor: curMf, nodes: [{ logical_node_id: nid, file_path: "a.ts", symbol_name: nid, dep_closure_sha: "cl-match", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${"a".repeat(64)}`, summary_text: "s", handles: {} }], edges: [] }],
+      { overlayCursor: curMf },
+    );
+    const brMiss = await callContract("bp_blast_radius", { node_id: missFactId });
+    expect(brMiss._meta.http_status).toBe(404);
+    expect(brMiss.content[0].text).toContain("NO_CONTRACT_DOCUMENT");
+    const brDirect = await deps.retriever.blastRadius(missFactId);
+    expect("dependents" in brDirect).toBe(false);
+    if (!("dependents" in brDirect)) expect(brDirect.code).toBe("FACT_INDEX_SKEW");
     const nanGate = evaluatePairedRegressionGate({ baseline: [10, 10, 10, 10, 10], candidate: [20, 20, 20, 20, 20], budget: 0.05, alpha: Number.NaN });
     expect(nanGate.status).toBe("INCONCLUSIVE");
 

@@ -75,7 +75,7 @@ const IDENT = /^[A-Za-z0-9._:-]{1,64}$/;
 const TOKEN = /^[\x21-\x7e]{1,2048}$/;
 const ZERO_SHA = `sha256:${"0".repeat(64)}`;
 const CONTRACT_HANDLE_PREFIX = "bp://handle/contract/";
-const FALLBACK_NONCES = new WeakMap<QueryPlaneDeps, Set<string>>();
+const FALLBACK_NONCES = new WeakMap<QueryPlaneDeps, Map<string, number>>();
 type Args = Record<string, unknown>;
 
 const hmacHex = (secret: string, data: string) => createHmac("sha256", secret).update(data, "utf8").digest("hex");
@@ -299,8 +299,11 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
         }
       } else {
         let seen = FALLBACK_NONCES.get(deps);
-        if (!seen) { seen = new Set(); FALLBACK_NONCES.set(deps, seen); }
-        consumed = seen.has(claims.nonce) ? "REPLAY" : (seen.add(claims.nonce), "OK");
+        if (!seen) { seen = new Map(); FALLBACK_NONCES.set(deps, seen); }
+        for (const [k, exp] of seen) if (exp <= nowMs) seen.delete(k);
+        if (seen.has(claims.nonce)) consumed = "REPLAY";
+        else if (seen.size >= 10_000) return { done: await errorResult(deps, 503, "AUDIT_SINK_UNAVAILABLE", "fallback nonce cache saturated", snap.cursor), cursor: snap.cursor, taintReasons: ["AUDIT_SINK_UNAVAILABLE"] };
+        else { seen.set(claims.nonce, claims.expires_at_ms); consumed = "OK"; }
       }
       if (consumed === "REPLAY") {
         await Promise.resolve(deps.audit?.({ ...ev, kind: "REJECTED" })).catch(() => {});
@@ -408,7 +411,7 @@ async function opBlastRadius(deps: QueryPlaneDeps, args: Args, ctx: RequestConte
   const snap = parseSnapshotPin(args.snapshot);
   if (!snap.ok) return errorResult(deps, 400, "INVALID_ARGUMENT", snap.detail);
 
-  const g = await gate(deps, nodeId, snap.pin, undefined, false, ctx);
+  const g = await gate(deps, nodeId, snap.pin, undefined, true, ctx);
   if (g.done) return applySessionTaintAfter(deps, ctx, g.done, g.cursor, g.taintReasons);
   const res = await deps.retriever.blastRadius(nodeId, { maxDepth, pin: g.cursor });
   if (!("dependents" in res)) return errorResult(deps, res.code === "FACT_INDEX_SKEW" ? 503 : 412, res.code, res.detail, g.cursor);

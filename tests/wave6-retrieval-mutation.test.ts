@@ -244,7 +244,13 @@ describe("S25-10 — Disjoint Evidence-Root Provenance across Truths 1-4", () =>
       "github.com/org/repo/tree/main",
       "https://github.com/org/repo/commit/deadbeef",
       "https://github.com/org/repo/pull/42/files",
+      "https://github.com/org/repo/refs/pull/1/head",
       "https://github.com/org/repo@main",
+      "https://github.com/org/rep%2525256f",
+      "git+https://github.com/org/repo.git",
+      "git+ssh://git@github.com/org/repo",
+      "ftp://github.com/org/repo",
+      "github.com\\org\\repo",
       "ｇｉｔｈｕｂ．ｃｏｍ／ｏｒｇ／ｒｅｐｏ",
     ];
     for (const alias of urlAliases) expect(canonicalizeEvidenceRoot(alias)).toBe("github-com-org-repo");

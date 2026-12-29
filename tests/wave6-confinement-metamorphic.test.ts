@@ -263,6 +263,7 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
           "clang++", "-Xpreprocessor", "-load", "-Xpreprocessor", "evil.so",
           "-Wp,-DFOO,-load,/x.so", "-Wp,-DFOO,-add-plugin,p", "-Wp,-DFOO,-plugin,p", "-Wp,-DFOO,-Xclang,-load",
           "-Wl,-O1,--plugin,/y.so",
+          "--config-user-dir=/tmp/evilcfg", "--config-system-dir=/tmp/evilcfg", "--no-default-config",
           "--include=pre.PCH", "-Xclang", "-include", "-Xclang", "other.pch",
           "-Xclang", "-imacros", "-Xclang", "m.h", "-Xclang", "-isystem", "-Xclang", "rel",
           "a.cpp",
@@ -270,12 +271,12 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
       }],
       { projectRoot: proj },
     );
-    expect(xprep.report.problems.filter((p) => p.includes("UNSAFE_COMPILER_FLAG")).length).toBe(6);
+    expect(xprep.report.problems.filter((p) => p.includes("UNSAFE_COMPILER_FLAG")).length).toBe(9);
     expect(xprep.report.header_order_preserved).toBe(true);
     const xArgs = xprep.entries[0]!.arguments!;
     expect(xArgs).not.toContain("-load");
     expect(xArgs).not.toContain("evil.so");
-    expect(xArgs.some((a) => a.includes("/x.so") || a.includes("/y.so") || a.includes("-add-plugin") || a.includes("-plugin"))).toBe(false);
+    expect(xArgs.some((a) => a.includes("/x.so") || a.includes("/y.so") || a.includes("-add-plugin") || a.includes("-plugin") || a.includes("--config") || a.includes("--no-default-config"))).toBe(false);
     expect(xArgs).not.toContain("--include=pre.PCH");
     expect(xArgs).not.toContain("other.pch");
     expect(xArgs).toContain(join(proj, "sub", "m.h"));
@@ -300,11 +301,19 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(doubleDashHdr.incomplete.some((f) => f.reason === "MISSING_FORCED_INCLUDE")).toBe(true);
     const splitImac = computeClosureHash(makeClosure(["-Xclang", "-imacros", "-Xclang", "missing_m.h", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
     expect(splitImac.incomplete.some((f) => f.reason === "MISSING_FORCED_INCLUDE")).toBe(true);
-    // Critic B Round 3 P1 #2: split -Xpreprocessor -D -Xpreprocessor FOO=1 vs FOO=2 MUST produce distinct closure hashes!
+    // Critic B Round 3/5: split -Xpreprocessor -D, -Wp,-isystem, case'a' char literal, C++ lone backtick, and post-splice line numbers
     const xp1 = computeClosureHash(makeClosure(["-Xpreprocessor", "-D", "-Xpreprocessor", "FOO=1", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
     const xp2 = computeClosureHash(makeClosure(["-Xpreprocessor", "-D", "-Xpreprocessor", "FOO=2", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
     expect(xp1.closure_hash).not.toBe(xp2.closure_hash);
+    const wpIso = computeClosureHash(makeClosure(["-Wp,-isystem,/inc1", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
+    const wpIso2 = computeClosureHash(makeClosure(["-Wp,-isystem,/inc2", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
+    expect(wpIso.closure_hash).not.toBe(wpIso2.closure_hash);
     expect(scanIncompleteClosure("d.cpp", "%:include DYNAMIC_HDR\n").some((f) => f.reason === "MACRO_INCLUDE")).toBe(true);
+    expect(scanIncompleteClosure("sw.cpp", "void f(int x){switch(x){case'a': dlopen(\"x\",0);}}").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("bt.cpp", "#if 0\n`\n#endif\nvoid g(){dlopen(\"x\",0);}").some((f) => f.reason === "DLOPEN")).toBe(true);
+    const spLines = scanIncompleteClosure("ln.cpp", "int a = 1 + \\\n2;\n#include DYN\ndlopen(\"x\",0);\n");
+    expect(spLines.find((f) => f.reason === "MACRO_INCLUDE")?.line).toBe(3);
+    expect(spLines.find((f) => f.reason === "DLOPEN")?.line).toBe(4);
   });
 });
 
@@ -542,7 +551,7 @@ describe("W3E-06: SQLite readonly safety audit (bounded FK orphans, WAL starvati
     db.run("INSERT INTO child VALUES (1, 1)");
     db.close();
 
-    for (const badFs of ["virtiofs", "nfs", "fuseblk", "macfuse", "glusterfs", "unknown"]) {
+    for (const badFs of ["virtiofs", "nfs", "fuseblk", "fusefs", "macfuse", "glusterfs", "unknown"]) {
       const bad = auditSqliteSafety(p, { filesystemType: badFs });
       expect(bad.ok).toBe(false);
       expect(bad.filesystem_type).toBe(badFs);

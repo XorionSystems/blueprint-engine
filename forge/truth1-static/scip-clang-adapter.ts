@@ -46,7 +46,8 @@ const PCH_EXT_RE = /\.(pch|gch)$/i;
 const isPassThruFlag = (a: string) => a === "-Xclang" || a === "-Xpreprocessor";
 const isUnsafePluginSubflag = (s: string) =>
   s === "-load" || s === "-plugin" || s === "-add-plugin" || s === "-fplugin" || s.startsWith("-fplugin=") ||
-  s === "-fpass-plugin" || s.startsWith("-fpass-plugin=") || s.startsWith("-plugin-arg-");
+  s === "-fpass-plugin" || s.startsWith("-fpass-plugin=") || s.startsWith("-plugin-arg-") ||
+  s === "--config" || s.startsWith("--config=") || s.startsWith("--config-") || s === "--no-default-config";
 const isIncOrImacSubflag = (s: string) =>
   s === "-include-pch" || s === "--include-pch" || s.startsWith("-include-pch=") || s.startsWith("--include-pch=") ||
   s === "-include" || s === "--include" || s.startsWith("-include=") || s.startsWith("--include=") ||
@@ -245,6 +246,8 @@ export function stripPch(
         a.startsWith("-fpass-plugin=") ||
         a === "--config" ||
         a.startsWith("--config=") ||
+        a.startsWith("--config-") ||
+        a === "--no-default-config" ||
         a === "-B" ||
         (a.startsWith("-B") && a.length > 2) ||
         isUnsafeWpOrWl(a) ||
@@ -252,7 +255,7 @@ export function stripPch(
       ) {
         removed.add(a);
         problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}${isUnsafePassThru ? ` ${nextArg}` : ""}`);
-        if (a === "-fplugin" || a === "-fpass-plugin" || a === "--config" || a === "-B") i++;
+        if (a === "-fplugin" || a === "-fpass-plugin" || a === "--config" || a === "--config-user-dir" || a === "--config-system-dir" || a === "-B") i++;
         else if (isUnsafePassThru) {
           i++; // consume subflag
           if (!nextArg.includes("=")) {

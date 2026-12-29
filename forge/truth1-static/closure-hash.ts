@@ -270,7 +270,7 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
           if (v) pushInclude(p.includes("imacros") ? "-imacros" : "-include", v, a);
         }
       }
-      if (parts.some((p) => p.startsWith("-D") || p.startsWith("-U") || p.startsWith("-I"))) norm.push(a);
+      if (parts.some((p) => /^-(?:D|U|I|isystem|iquote|idirafter)/.test(p))) norm.push(a);
       continue;
     }
     if (a === "-include" || a === "--include" || a === "-imacros" || a === "--imacros") {
@@ -316,12 +316,19 @@ function isHexOrDecDigit(ch: string | undefined): boolean {
   return ch !== undefined && /[0-9A-Fa-f]/.test(ch);
 }
 
+function isNumericDigitSeparator(src: string, idx: number): boolean {
+  if (!isHexOrDecDigit(src[idx - 1]) || !isHexOrDecDigit(src[idx + 1])) return false;
+  let j = idx - 1;
+  while (j > 0 && /[0-9a-fA-FxXbB']/.test(src[j - 1]!)) j--;
+  return /[0-9]/.test(src[j]!) && (j === 0 || !/[A-Za-z0-9_$]/.test(src[j - 1]!));
+}
+
 /**
  * Fail-closed comment & string lexer preserving line numbers.
  * Handles C++14/23 digit separators (`1'000`), C++ raw strings (`R"d(...)d"`),
- * JS/TS template literals (`` `...` ``), and line/block comments without desyncing.
+ * JS/TS template literals (`` `...` `` when `allowBacktick` is true), and line/block comments without desyncing.
  */
-export function stripCommentsAndStrings(src: string, keepStrings = false): string {
+export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true): string {
   let out = "";
   let i = 0;
   const n = src.length;
@@ -360,8 +367,8 @@ export function stripCommentsAndStrings(src: string, keepStrings = false): strin
         continue;
       }
     }
-    // JS/TS template literal (`...`)
-    if (c === "`") {
+    // JS/TS template literal (`...`) — disabled for C/C++ where backtick is not a string delimiter
+    if (allowBacktick && c === "`") {
       out += "`";
       i++;
       while (i < n && src[i] !== "`") {
@@ -390,8 +397,8 @@ export function stripCommentsAndStrings(src: string, keepStrings = false): strin
       if (i < n && src[i] === "`") (out += "`"), i++;
       continue;
     }
-    // C++14/23 digit separator: `1'000` or `0xFF'FF` is NOT a char literal!
-    if (c === "'" && isHexOrDecDigit(src[i - 1]) && isHexOrDecDigit(src[i + 1])) {
+    // C++14/23 digit separator: `1'000` or `0xFF'FF` is NOT a char literal (identifiers like `case'a'` or `u8'a'` ARE char literals).
+    if (c === "'" && isNumericDigitSeparator(src, i)) {
       out += c;
       i++;
       continue;
@@ -436,25 +443,38 @@ function lineOfOffset(src: string, offset: number): number {
 
 export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
   const findings: IncompleteFinding[] = [];
-  // Normalize backslash-newline line splices for preprocessor directives while keeping line offsets.
-  const spliced = source.replace(/\\\r?\n/g, "  ");
-  const withStrings = stripCommentsAndStrings(spliced, true);
-  const noStrings = stripCommentsAndStrings(spliced, false);
+  const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path);
+  // ISO C++ Phase 2 backslash-newline splice while preserving original 1-based line numbers.
+  const splicePos: number[] = [];
+  let spliced = "";
+  for (let i = 0; i < source.length; ) {
+    if (source[i] === "\\" && (source[i + 1] === "\n" || (source[i + 1] === "\r" && source[i + 2] === "\n"))) {
+      splicePos.push(spliced.length);
+      i += source[i + 1] === "\r" ? 3 : 2;
+    } else spliced += source[i++];
+  }
+  const origLineAt = (off: number) => {
+    let ln = lineOfOffset(spliced, off);
+    for (const sp of splicePos) if (sp < off) ln++; else break;
+    return ln;
+  };
+  const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick);
+  const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick);
 
   const wsLines = withStrings.split("\n");
-  for (let i = 0; i < wsLines.length; i++) {
+  for (let i = 0, lineOff = 0; i < wsLines.length; lineOff += wsLines[i]!.length + 1, i++) {
     const line = wsLines[i]!;
     if (MACRO_INCLUDE_RE.test(line)) {
-      findings.push({ reason: "MACRO_INCLUDE", file: path, line: i + 1, evidence: line.trim() });
+      findings.push({ reason: "MACRO_INCLUDE", file: path, line: origLineAt(lineOff), evidence: line.trim() });
     }
   }
-  // Scan whole-buffer `noStrings` so multiline calls like `dlopen\n("x.so", 0)` are caught!
+  // Scan whole-buffer `noStrings` so multiline calls like `dlopen\n("x.so", 0)` and `dl\\\nopen("x.so", 0)` are caught!
   const rawLines = source.split("\n");
   for (const [reason, re] of DL_RES) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(noStrings)) !== null) {
-      const lineNo = lineOfOffset(noStrings, m.index);
+      const lineNo = origLineAt(m.index);
       findings.push({ reason, file: path, line: lineNo, evidence: (rawLines[lineNo - 1] ?? m[0]).trim() });
     }
   }

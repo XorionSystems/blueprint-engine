@@ -12,7 +12,7 @@ export interface DisjointProvenanceResult {
   canonical_roots: Record<string, string>;
 }
 
-const SPLIT_SUFFIX_RE = /(?:\/(?:tree|blob|commit|pull)\/[^/]+(?:\/.*)?|[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
+const SPLIT_SUFFIX_RE = /(?:\/(?:tree|blob|commit|pull|refs)\/[^/]+(?:\/.*)?|[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
 
 function collapseDotSegments(p: string): string {
   const out: string[] = [];
@@ -26,13 +26,13 @@ function collapseDotSegments(p: string): string {
 
 export function canonicalizeEvidenceRoot(raw: string): string {
   let s = raw.trim();
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 64; i++) {
     const dec = s.replace(/(?:%[0-9a-fA-F]{2})+/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } });
     if (dec === s) break;
     s = dec;
   }
-  s = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").trim().toLowerCase().replace(/[?#].*$/, "");
-  s = s.replace(/^(?:https?|ssh|git):\/\/(?:[^/@]+@)?/, "").replace(/^[a-z0-9._-]+@([^/:]+):/, "$1/");
+  s = s.normalize("NFKC").replace(/\p{Cf}+/gu, "").replace(/\\/g, "/").trim().toLowerCase().replace(/[?#].*$/, "");
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/@]+@)?/, "").replace(/^[a-z0-9._-]+@([^/:]+):/, "$1/");
   s = s.replace(/^www\.([^/]+\.[^/]+)(\/|$)/, "$1$2").replace(/^([^/:]+\.[^/:]+):\d+(\/|$)/, "$1$2").replace(/\/+$/, "");
   if (s.includes("/")) s = collapseDotSegments(s).replace(/(\/[^/@]+)@[^/]+$/, "$1");
   for (let i = 0; i < 4; i++) {

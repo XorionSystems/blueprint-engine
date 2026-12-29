@@ -172,7 +172,8 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
 
   for (const f of files) {
     const code = isCodeFile(f.path);
-    const text = code ? stripCommentsAndStrings(f.content, true) : f.content;
+    const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(f.path);
+    const text = code ? stripCommentsAndStrings(f.content, true, allowBacktick) : f.content;
     const lines = text.split("\n");
     const rawLines = f.content.split("\n");
 
@@ -203,7 +204,7 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
 
     // Dynamic oracle only runs on code files (JSON/YAML/SQL cannot compute routes).
     if (code) {
-      const noStr = stripCommentsAndStrings(f.content, false).split("\n");
+      const noStr = stripCommentsAndStrings(f.content, false, allowBacktick).split("\n");
       for (const dr of DYNAMIC_RULES) {
         const src = dr.keepStrings ? lines : noStr;
         for (let i = 0; i < src.length; i++) {

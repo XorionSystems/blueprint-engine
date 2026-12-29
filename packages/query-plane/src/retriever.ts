@@ -172,7 +172,7 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     let afterPin = 0;
     for (const f of allFacts) {
       const ov = ovMap.get(f.logical_node_id);
-      if (!ov) continue;
+      if (!ov) return { ok: false, code: "FACT_INDEX_SKEW", detail: `fact node ${f.logical_node_id} missing from overlay` };
       if (opts.pin && ov.overlay_seq > opts.pin.logical_seq) {
         afterPin++;
         continue;
@@ -250,13 +250,16 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     if (!snap.ok) return snap;
     const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq });
     if (!wm.ok) return wm;
+    const [rootFact, rootOv] = await Promise.all([this.factIndex.getNode(rootId), this.overlay.getNode(rootId)]);
+    if (!rootFact) return { ok: false, code: "FACT_INDEX_SKEW", detail: `root ${rootId} missing from fact_index` };
+    if (rootOv && rootOv.dep_closure_sha !== rootFact.dep_closure_sha) return { ok: false, code: "FACT_INDEX_SKEW", detail: `dep_closure_sha mismatch for ${rootId}` };
     const raw = await this.factIndex.semanticBlastRadiusDetailed(rootId, opts.maxDepth ?? 3);
     const ovMap = await this.overlay.getNodesBatch(raw.dependents.map((d) => d.node_id));
     const dependents: BlastDependent[] = [];
     let afterPin = 0;
     for (const d of raw.dependents) {
       const ov = ovMap.get(d.node_id);
-      if (!ov) continue;
+      if (!ov) return { ok: false, code: "FACT_INDEX_SKEW", detail: `dependent ${d.node_id} missing from overlay` };
       if (opts.pin && ov.overlay_seq > opts.pin.logical_seq) {
         afterPin++;
         continue;
