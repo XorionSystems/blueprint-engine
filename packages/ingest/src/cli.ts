@@ -78,6 +78,11 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   const repoRoot = resolve(opts.repoRoot);
   const blocks: IngestBlock[] = [];
   const repo = await ingestGitRepo(repoRoot);
+  for (const ex of repo.excluded) {
+    if (ex.reason === "UNSAFE_PATH") {
+      blocks.push(mkBlock("UNSAFE_REPO_PATH", `repo:${ex.path}`, `Rejected unsafe repository tree path "${ex.path}".`, "Remove path traversal or absolute path entries from the git tree before re-running `bp-ingest`."));
+    }
+  }
 
   const databases: DatabaseResult[] = [];
   for (const url of opts.postgresUrls ?? []) {

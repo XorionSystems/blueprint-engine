@@ -229,6 +229,16 @@ describe("S25-10 — Disjoint Evidence-Root Provenance across Truths 1-4", () =>
     expect(canonicalizeEvidenceRoot("clang-ast#2")).toBe("clang-ast");
     expect(canonicalizeEvidenceRoot("LLVM_IR:part3")).toBe("llvm-ir");
     expect(canonicalizeEvidenceRoot("  llvm-ir@shard-a?v=2  ")).toBe("llvm-ir");
+    // Critic B Round 3 P1 #3: URL schemes, git@ SSH, .git/, .., fullwidth NFKC, and /tree/main collapse identically
+    const urlAliases = [
+      "https://github.com/org/repo",
+      "git@github.com:org/repo.git",
+      "github.com/org/repo.git/",
+      "github.com/org/repo/../repo",
+      "github.com/org/repo/tree/main",
+      "ｇｉｔｈｕｂ．ｃｏｍ／ｏｒｇ／ｒｅｐｏ",
+    ];
+    for (const alias of urlAliases) expect(canonicalizeEvidenceRoot(alias)).toBe("github-com-org-repo");
 
     const good = verifyDisjointEvidenceRoots([
       { truth: "TRUTH_1_STATIC", root_id: "clang-scip-ast", generator_family: "llvm-clang-19", artifact_sha256: sha("11") },

@@ -1,15 +1,17 @@
 diff --git a/packages/shared/src/provenance.ts b/packages/shared/src/provenance.ts
 --- a/packages/shared/src/provenance.ts
 +++ b/packages/shared/src/provenance.ts
-@@ -14,15 +14,7 @@
- const SPLIT_SUFFIX_RE = /(?:[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
+@@ -24,17 +24,7 @@
+ }
  
  export function canonicalizeEvidenceRoot(raw: string): string {
 -  let s = raw.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
 -  try { s = decodeURIComponent(s); } catch { /* keep raw */ }
--  s = s.toLowerCase().replace(/[?#].*$/, "");
+-  s = s.normalize("NFKC").toLowerCase().replace(/[?#].*$/, "");
+-  s = s.replace(/^(?:https?|ssh|git):\/\/(?:[^/@]+@)?/, "").replace(/^git@([^:]+):/, "$1/").replace(/\/+$/, "");
+-  if (s.includes("/")) s = collapseDotSegments(s);
 -  for (let i = 0; i < 4; i++) {
--    const next = s.replace(SPLIT_SUFFIX_RE, "");
+-    const next = s.replace(/\/+$/, "").replace(SPLIT_SUFFIX_RE, "");
 -    if (next === s) break;
 -    s = next;
 -  }

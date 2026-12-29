@@ -243,6 +243,16 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
         }
         continue;
       }
+      if (sub) {
+        i++;
+        if (VALUE_FLAGS.has(sub) && isPassThru(expanded[i + 1] ?? "") && expanded[i + 2] !== undefined) {
+          i += 2;
+          norm.push(`${a}${sub}=${expanded[i]!}`);
+        } else {
+          norm.push(`${a}${sub}`);
+        }
+        continue;
+      }
     }
     if (a === "-include" || a === "--include" || a === "-imacros" || a === "--imacros") {
       const v = expanded[++i];

@@ -639,7 +639,11 @@ export function scrubClangStderr(stderr: string, projectRoot: string, allowedSys
     if (loc && !okPath(loc[1]!)) { out.push("[REDACTED_HOST_PATH]: diagnostic redacted"); continue; }
     const incFrom = /^(In file included from\s+)(.+?):\d+(?::\d+)?:(.*)$/.exec(line);
     if (incFrom && !okPath(incFrom[2]!)) { out.push(`${incFrom[1]}[REDACTED_HOST_PATH]:`); continue; }
-    out.push(line.replace(/(?<![A-Za-z0-9_./])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")));
+    out.push(
+      line
+        .replace(/(['"<])(\/[^'"<>\n]+)(['">])/g, (m, q1: string, p: string, q2: string) => (okPath(p) ? m : `${q1}[REDACTED_HOST_PATH]${q2}`))
+        .replace(/(?<![A-Za-z0-9_./])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*(?: [^\s:'"<>|()[\],;]*\/[^\s:'"<>|()[\],;]*)*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")),
+    );
   }
   return out.join("\n");
 }

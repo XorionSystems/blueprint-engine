@@ -202,10 +202,17 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scrubbed).toContain("[REDACTED_HOST_PATH]");
     expect(scrubbed).toContain("expected ';'");
 
-    // Critic B P2: paths with spaces and colon-prefixed paths (foo:/etc/shadow) are scrubbed cleanly
-    const spaceScrub = scrubClangStderr("/Users/victim/My Project/secret.h:1:1: error: boom\nfoo:/etc/shadow", proj);
+    // Critic B P2 & Round 3 P1 #1: paths with spaces (quoted, unquoted, In file included from) and colon-prefixed paths are scrubbed cleanly
+    const spaceScrub = scrubClangStderr(
+      "/Users/victim/My Project/secret.h:1:1: error: boom\nfoo:/etc/shadow\nfatal error: '/Users/John Doe/secret proj/x.h' file not found\ncannot open /Users/John Doe/secret proj/y.h\nIn file included from /Users/John Doe/secret proj/z.h:3:",
+      proj,
+    );
     expect(spaceScrub).not.toContain("Project/secret.h");
     expect(spaceScrub).not.toContain("/etc/shadow");
+    expect(spaceScrub).not.toContain("Doe/secret");
+    expect(spaceScrub).not.toContain("proj/x.h");
+    expect(spaceScrub).not.toContain("proj/y.h");
+    expect(spaceScrub).not.toContain("proj/z.h");
     expect(spaceScrub).toContain("foo:[REDACTED_HOST_PATH]");
   });
 
@@ -271,6 +278,10 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     }
     const doubleDashHdr = computeClosureHash(makeClosure(["--include=missing.h", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
     expect(doubleDashHdr.incomplete.some((f) => f.reason === "MISSING_FORCED_INCLUDE")).toBe(true);
+    // Critic B Round 3 P1 #2: split -Xpreprocessor -D -Xpreprocessor FOO=1 vs FOO=2 MUST produce distinct closure hashes!
+    const xp1 = computeClosureHash(makeClosure(["-Xpreprocessor", "-D", "-Xpreprocessor", "FOO=1", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
+    const xp2 = computeClosureHash(makeClosure(["-Xpreprocessor", "-D", "-Xpreprocessor", "FOO=2", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
+    expect(xp1.closure_hash).not.toBe(xp2.closure_hash);
     expect(scanIncompleteClosure("d.cpp", "%:include DYNAMIC_HDR\n").some((f) => f.reason === "MACRO_INCLUDE")).toBe(true);
   });
 });

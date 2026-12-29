@@ -12,14 +12,26 @@ export interface DisjointProvenanceResult {
   canonical_roots: Record<string, string>;
 }
 
-const SPLIT_SUFFIX_RE = /(?:[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
+const SPLIT_SUFFIX_RE = /(?:\/(?:tree|blob)\/[^/]+(?:\/.*)?|[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
+
+function collapseDotSegments(p: string): string {
+  const out: string[] = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") { if (out.length > 0) out.pop(); continue; }
+    out.push(seg);
+  }
+  return out.join("/");
+}
 
 export function canonicalizeEvidenceRoot(raw: string): string {
   let s = raw.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
   try { s = decodeURIComponent(s); } catch { /* keep raw */ }
-  s = s.toLowerCase().replace(/[?#].*$/, "");
+  s = s.normalize("NFKC").toLowerCase().replace(/[?#].*$/, "");
+  s = s.replace(/^(?:https?|ssh|git):\/\/(?:[^/@]+@)?/, "").replace(/^git@([^:]+):/, "$1/").replace(/\/+$/, "");
+  if (s.includes("/")) s = collapseDotSegments(s);
   for (let i = 0; i < 4; i++) {
-    const next = s.replace(SPLIT_SUFFIX_RE, "");
+    const next = s.replace(/\/+$/, "").replace(SPLIT_SUFFIX_RE, "");
     if (next === s) break;
     s = next;
   }
