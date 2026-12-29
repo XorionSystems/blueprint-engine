@@ -225,9 +225,13 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
     }
     if (isPassThru(a)) {
       const sub = expanded[i + 1] ?? "";
-      if (sub === "-include-pch" || sub === "--include-pch" || sub.startsWith("-include-pch=") || sub.startsWith("--include-pch=") || sub === "-include" || sub === "--include" || sub.startsWith("-include=") || sub.startsWith("--include=")) {
+      if (
+        sub === "-include-pch" || sub === "--include-pch" || sub.startsWith("-include-pch=") || sub.startsWith("--include-pch=") ||
+        sub === "-include" || sub === "--include" || sub.startsWith("-include=") || sub.startsWith("--include=") ||
+        sub === "-imacros" || sub === "--imacros" || sub.startsWith("-imacros=") || sub.startsWith("--imacros=")
+      ) {
         i++;
-        const isPchFlag = sub.includes("-pch");
+        const isPchFlag = sub.includes("-pch"), isImac = sub.includes("imacros");
         let v: string;
         if (sub.includes("=")) v = sub.slice(sub.indexOf("=") + 1);
         else {
@@ -235,11 +239,11 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
           if (isPassThru(expanded[i] ?? "")) i++;
           v = expanded[i] ?? "";
         }
-        if (isPchFlag || PCH_EXT_RE.test(v)) {
+        if (!isImac && (isPchFlag || PCH_EXT_RE.test(v))) {
           problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `${a} ${sub} ${v}`.trim() });
         } else if (v) {
           forced.push(v);
-          norm.push(`-include${v}`);
+          norm.push(`${isImac ? "-imacros" : "-include"}${v}`);
         }
         continue;
       }
@@ -253,6 +257,21 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
         }
         continue;
       }
+    }
+    if (a.startsWith("-Wp,")) {
+      const parts = a.slice(4).split(",");
+      for (let k = 0; k < parts.length; k++) {
+        const p = parts[k]!;
+        if (p === "-include-pch" || p === "--include-pch" || p.startsWith("-include-pch=") || p.startsWith("--include-pch=")) {
+          const v = p.includes("=") ? p.slice(p.indexOf("=") + 1) : (parts[++k] ?? "");
+          problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: a });
+        } else if (p === "-include" || p === "--include" || p.startsWith("-include=") || p.startsWith("--include=") || p === "-imacros" || p === "--imacros" || p.startsWith("-imacros=") || p.startsWith("--imacros=")) {
+          const v = p.includes("=") ? p.slice(p.indexOf("=") + 1) : (parts[++k] ?? "");
+          if (v) pushInclude(p.includes("imacros") ? "-imacros" : "-include", v, a);
+        }
+      }
+      if (parts.some((p) => p.startsWith("-D") || p.startsWith("-U") || p.startsWith("-I"))) norm.push(a);
+      continue;
     }
     if (a === "-include" || a === "--include" || a === "-imacros" || a === "--imacros") {
       const v = expanded[++i];

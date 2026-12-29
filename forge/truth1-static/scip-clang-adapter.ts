@@ -44,6 +44,26 @@ const PATH_VALUE_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-i
 const ORDER_FLAGS = ["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros"];
 const PCH_EXT_RE = /\.(pch|gch)$/i;
 const isPassThruFlag = (a: string) => a === "-Xclang" || a === "-Xpreprocessor";
+const isUnsafePluginSubflag = (s: string) =>
+  s === "-load" || s === "-plugin" || s === "-add-plugin" || s === "-fplugin" || s.startsWith("-fplugin=") ||
+  s === "-fpass-plugin" || s.startsWith("-fpass-plugin=") || s.startsWith("-plugin-arg-");
+const isIncOrImacSubflag = (s: string) =>
+  s === "-include-pch" || s === "--include-pch" || s.startsWith("-include-pch=") || s.startsWith("--include-pch=") ||
+  s === "-include" || s === "--include" || s.startsWith("-include=") || s.startsWith("--include=") ||
+  s === "-imacros" || s === "--imacros" || s.startsWith("-imacros=") || s.startsWith("--imacros=");
+const isUnsafeWpOrWl = (a: string): boolean => {
+  if (a.startsWith("-Wp,")) {
+    return a.slice(4).split(",").some((t) =>
+      isUnsafePluginSubflag(t) || isPassThruFlag(t) || isIncOrImacSubflag(t) || t === "-emit-pch" ||
+      t === "--config" || t.startsWith("--config=") || t === "-B" || (t.startsWith("-B") && t.length > 2) || t.startsWith("@"));
+  }
+  if (a.startsWith("-Wl,")) {
+    return a.slice(4).split(",").some((t) =>
+      t === "--plugin" || t.startsWith("--plugin=") || t === "-plugin" || t.startsWith("-plugin=") ||
+      t.startsWith("--plugin-opt") || t.startsWith("--load-pass-plugin") || t.startsWith("-load-pass-plugin") || t.startsWith("@"));
+  }
+  return false;
+};
 
 function argvOf(e: CompileCommand): string[] {
   if (e.arguments) return [...e.arguments];
@@ -95,23 +115,25 @@ function computePreStripExpectedOrder(
     }
     if (isPassThruFlag(a)) {
       const sub = args[i + 1] ?? "";
-      if (sub === "-include-pch" || sub === "--include-pch" || sub.startsWith("-include-pch=") || sub.startsWith("--include-pch=") || sub === "-include" || sub === "--include" || sub.startsWith("-include=") || sub.startsWith("--include=")) {
+      if (isIncOrImacSubflag(sub)) {
         i++;
-        const isPchFlag = sub.includes("-pch");
+        const isPchFlag = sub.includes("-pch"), isImac = sub.includes("imacros");
         let val: string;
-        if (sub.includes("=")) {
-          val = sub.slice(sub.indexOf("=") + 1);
-        } else {
-          i++;
-          if (isPassThruFlag(args[i] ?? "")) i++;
-          val = args[i] ?? "";
-        }
-        if (isPchFlag || PCH_EXT_RE.test(val)) {
+        if (sub.includes("=")) val = sub.slice(sub.indexOf("=") + 1);
+        else { i++; if (isPassThruFlag(args[i] ?? "")) i++; val = args[i] ?? ""; }
+        if (!isImac && (isPchFlag || PCH_EXT_RE.test(val))) {
           const header = lookupPchHeader(pchSourceHeaders, val);
           if (header) expected.push(`-include ${absolutize(header, origDir)}`);
         } else if (val) {
-          expected.push(`-include ${absolutize(val, origDir)}`);
+          expected.push(`${isImac ? "-imacros" : "-include"} ${absolutize(val, origDir)}`);
         }
+        continue;
+      }
+      if (ORDER_FLAGS.includes(sub)) {
+        i += 2;
+        if (isPassThruFlag(args[i] ?? "")) i++;
+        const val = args[i] ?? "";
+        if (val) expected.push(`${sub} ${absolutize(val, origDir)}`);
         continue;
       }
     }
@@ -215,16 +237,7 @@ export function stripPch(
       const a = args[i]!;
       // Reject code-execution & untrusted-search compiler flags from untrusted compile_commands.json (W3-C V-01 / S17-05)
       const nextArg = args[i + 1] ?? "";
-      const isUnsafePassThru =
-        isPassThruFlag(a) &&
-        (nextArg === "-load" ||
-          nextArg === "-plugin" ||
-          nextArg === "-add-plugin" ||
-          nextArg === "-fplugin" ||
-          nextArg.startsWith("-fplugin=") ||
-          nextArg === "-fpass-plugin" ||
-          nextArg.startsWith("-fpass-plugin=") ||
-          nextArg.startsWith("-plugin-arg-"));
+      const isUnsafePassThru = isPassThruFlag(a) && isUnsafePluginSubflag(nextArg);
       if (
         a === "-fplugin" ||
         a.startsWith("-fplugin=") ||
@@ -234,8 +247,7 @@ export function stripPch(
         a.startsWith("--config=") ||
         a === "-B" ||
         (a.startsWith("-B") && a.length > 2) ||
-        a.startsWith("-Wp,-load") ||
-        a.startsWith("-Wl,--plugin") ||
+        isUnsafeWpOrWl(a) ||
         isUnsafePassThru
       ) {
         removed.add(a);
@@ -275,31 +287,27 @@ export function stripPch(
       }
       if (isPassThruFlag(a)) {
         const sub = args[i + 1] ?? "";
-        if (sub === "-emit-pch" || sub === "-include-pch" || sub === "--include-pch" || sub.startsWith("-include-pch=") || sub.startsWith("--include-pch=") || sub === "-include" || sub === "--include" || sub.startsWith("-include=") || sub.startsWith("--include=")) {
+        if (sub === "-emit-pch" || isIncOrImacSubflag(sub)) {
           i++;
-          if (sub === "-emit-pch") {
-            removed.add(`${a} ${sub}`);
-            continue;
-          }
-          const isPchFlag = sub.includes("-pch");
+          if (sub === "-emit-pch") { removed.add(`${a} ${sub}`); continue; }
+          const isPchFlag = sub.includes("-pch"), isImac = sub.includes("imacros");
           let val: string;
-          if (sub.includes("=")) {
-            val = sub.slice(sub.indexOf("=") + 1);
-          } else {
-            i++;
-            if (isPassThruFlag(args[i] ?? "")) i++;
-            val = args[i] ?? "";
-          }
-          if (isPchFlag || PCH_EXT_RE.test(val)) {
+          if (sub.includes("=")) val = sub.slice(sub.indexOf("=") + 1);
+          else { i++; if (isPassThruFlag(args[i] ?? "")) i++; val = args[i] ?? ""; }
+          if (!isImac && (isPchFlag || PCH_EXT_RE.test(val))) {
             removed.add(`${a} ${sub.split("=")[0]}`);
             const header = lookupPchHeader(opts.pchSourceHeaders, val);
-            if (header) {
-              out.push("-include", absolutize(header, origDir));
-              replaced.push(val);
-            }
+            if (header) { out.push("-include", absolutize(header, origDir)); replaced.push(val); }
           } else if (val) {
-            out.push("-include", absolutize(val, origDir));
+            out.push(isImac ? "-imacros" : "-include", absolutize(val, origDir));
           }
+          continue;
+        }
+        if (PATH_VALUE_FLAGS.has(sub)) {
+          i += 2;
+          if (isPassThruFlag(args[i] ?? "")) i++;
+          const val = args[i] ?? "";
+          if (val) out.push(sub, absolutize(val, origDir));
           continue;
         }
       }
@@ -642,7 +650,7 @@ export function scrubClangStderr(stderr: string, projectRoot: string, allowedSys
     out.push(
       line
         .replace(/(['"<])(\/[^'"<>\n]+)(['">])/g, (m, q1: string, p: string, q2: string) => (okPath(p) ? m : `${q1}[REDACTED_HOST_PATH]${q2}`))
-        .replace(/(?<![A-Za-z0-9_./])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*(?: [^\s:'"<>|()[\],;]*\/[^\s:'"<>|()[\],;]*)*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")),
+        .replace(/(?<![A-Za-z0-9_./])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*(?:(?: [^\s/:'"<>|()[\],;]+){0,5} [^\s/:'"<>|()[\],;]+\/[^\s:'"<>|()[\],;]*)*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")),
     );
   }
   return out.join("\n");

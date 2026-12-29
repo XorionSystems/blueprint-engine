@@ -79,7 +79,10 @@ const FALLBACK_NONCES = new WeakMap<QueryPlaneDeps, Set<string>>();
 type Args = Record<string, unknown>;
 
 const hmacHex = (secret: string, data: string) => createHmac("sha256", secret).update(data, "utf8").digest("hex");
-const safeEq = (a: string, b: string) => a.length > 0 && a.length === b.length && timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+const safeEq = (a: string, b: string) => {
+  const ab = Buffer.from(a, "utf8"), bb = Buffer.from(b, "utf8");
+  return ab.length > 0 && ab.length === bb.length && timingSafeEqual(ab, bb);
+};
 
 /** S17-04: Mint HMAC-SHA256 override token bound to key, actor, method, path, node, epoch, reason, expiry, and single-use nonce. */
 export function signOverrideToken(secret: string, claims: OverrideTokenClaims): string {

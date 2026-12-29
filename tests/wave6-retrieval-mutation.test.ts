@@ -229,13 +229,22 @@ describe("S25-10 — Disjoint Evidence-Root Provenance across Truths 1-4", () =>
     expect(canonicalizeEvidenceRoot("clang-ast#2")).toBe("clang-ast");
     expect(canonicalizeEvidenceRoot("LLVM_IR:part3")).toBe("llvm-ir");
     expect(canonicalizeEvidenceRoot("  llvm-ir@shard-a?v=2  ")).toBe("llvm-ir");
-    // Critic B Round 3 P1 #3: URL schemes, git@ SSH, .git/, .., fullwidth NFKC, and /tree/main collapse identically
+    // Critic B Round 3 & 4: URL schemes, any SCP user, ports, www., %E2%80%8B / \p{Cf}, double-encoded .., refs/commits/pulls, and NFKC collapse identically
     const urlAliases = [
       "https://github.com/org/repo",
+      "https://www.github.com:443/org/repo",
+      "ssh://git@github.com:22/org/repo",
       "git@github.com:org/repo.git",
+      "deploy@github.com:org/repo.git",
       "github.com/org/repo.git/",
       "github.com/org/repo/../repo",
+      "https://github.com/org/a/%252e%252e/repo",
+      "https://github.com/org/re%E2%80%8Bpo",
+      "https://github.com/org/re\u00ADp\u2060o",
       "github.com/org/repo/tree/main",
+      "https://github.com/org/repo/commit/deadbeef",
+      "https://github.com/org/repo/pull/42/files",
+      "https://github.com/org/repo@main",
       "ｇｉｔｈｕｂ．ｃｏｍ／ｏｒｇ／ｒｅｐｏ",
     ];
     for (const alias of urlAliases) expect(canonicalizeEvidenceRoot(alias)).toBe("github-com-org-repo");

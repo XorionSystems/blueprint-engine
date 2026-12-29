@@ -202,9 +202,9 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scrubbed).toContain("[REDACTED_HOST_PATH]");
     expect(scrubbed).toContain("expected ';'");
 
-    // Critic B P2 & Round 3 P1 #1: paths with spaces (quoted, unquoted, In file included from) and colon-prefixed paths are scrubbed cleanly
+    // Critic B P2 & Round 3/4: paths with spaces (quoted, unquoted incl. multi-word, In file included from) and colon-prefixed paths are scrubbed cleanly
     const spaceScrub = scrubClangStderr(
-      "/Users/victim/My Project/secret.h:1:1: error: boom\nfoo:/etc/shadow\nfatal error: '/Users/John Doe/secret proj/x.h' file not found\ncannot open /Users/John Doe/secret proj/y.h\nIn file included from /Users/John Doe/secret proj/z.h:3:",
+      "/Users/victim/My Project/secret.h:1:1: error: boom\nfoo:/etc/shadow\nfatal error: '/Users/John Doe/secret proj/x.h' file not found\ncannot open /Users/John Doe/secret proj/y.h\nIn file included from /Users/John Doe/secret proj/z.h:3:\nfatal: cannot open /Users/John Q Smith/work/x.h now",
       proj,
     );
     expect(spaceScrub).not.toContain("Project/secret.h");
@@ -213,7 +213,9 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(spaceScrub).not.toContain("proj/x.h");
     expect(spaceScrub).not.toContain("proj/y.h");
     expect(spaceScrub).not.toContain("proj/z.h");
+    expect(spaceScrub).not.toContain("Q Smith");
     expect(spaceScrub).toContain("foo:[REDACTED_HOST_PATH]");
+    expect(spaceScrub).toContain("fatal: cannot open [REDACTED_HOST_PATH] now");
   });
 
   test("Critic B P1 #3/#4/#5: POSIX symlink-before-.. confinement, Make dep unescaping (#embed x#/x$), and -Xclang -include-pch fail closed", async () => {
@@ -252,22 +254,40 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
       expect(embRes.diagnostics).not.toContain("root:");
     }
 
-    // P1 #5 & Round 2 P1 #1/#2: -Xclang/-Xpreprocessor plugin loads, --include=*.pch, case-insensitive .PCH, and -Xclang -include -Xclang *.pch
+    // P1 #5 & Round 2/4: -Xclang/-Xpreprocessor/-Wp,/-Wl, plugin loads, --include=*.pch, case-insensitive .PCH, and split -Xclang -imacros/-isystem
     const xprep = stripPch(
-      [{ directory: proj, file: "a.cpp", arguments: ["clang++", "-Xpreprocessor", "-load", "-Xpreprocessor", "evil.so", "--include=pre.PCH", "-Xclang", "-include", "-Xclang", "other.pch", "a.cpp"] }],
+      [{
+        directory: join(proj, "sub"),
+        file: "a.cpp",
+        arguments: [
+          "clang++", "-Xpreprocessor", "-load", "-Xpreprocessor", "evil.so",
+          "-Wp,-DFOO,-load,/x.so", "-Wp,-DFOO,-add-plugin,p", "-Wp,-DFOO,-plugin,p", "-Wp,-DFOO,-Xclang,-load",
+          "-Wl,-O1,--plugin,/y.so",
+          "--include=pre.PCH", "-Xclang", "-include", "-Xclang", "other.pch",
+          "-Xclang", "-imacros", "-Xclang", "m.h", "-Xclang", "-isystem", "-Xclang", "rel",
+          "a.cpp",
+        ],
+      }],
       { projectRoot: proj },
     );
-    expect(xprep.report.problems.some((p) => p.includes("UNSAFE_COMPILER_FLAG"))).toBe(true);
-    expect(xprep.entries[0]!.arguments).not.toContain("-load");
-    expect(xprep.entries[0]!.arguments).not.toContain("evil.so");
-    expect(xprep.entries[0]!.arguments).not.toContain("--include=pre.PCH");
-    expect(xprep.entries[0]!.arguments).not.toContain("other.pch");
+    expect(xprep.report.problems.filter((p) => p.includes("UNSAFE_COMPILER_FLAG")).length).toBe(6);
+    expect(xprep.report.header_order_preserved).toBe(true);
+    const xArgs = xprep.entries[0]!.arguments!;
+    expect(xArgs).not.toContain("-load");
+    expect(xArgs).not.toContain("evil.so");
+    expect(xArgs.some((a) => a.includes("/x.so") || a.includes("/y.so") || a.includes("-add-plugin") || a.includes("-plugin"))).toBe(false);
+    expect(xArgs).not.toContain("--include=pre.PCH");
+    expect(xArgs).not.toContain("other.pch");
+    expect(xArgs).toContain(join(proj, "sub", "m.h"));
+    expect(xArgs).toContain(join(proj, "sub", "rel"));
+    expect(xArgs).not.toContain(join(proj, "sub", "-Xclang"));
 
     for (const argv of [
       ["-Xclang", "-include-pch", "-Xclang", "pre.pch", "a.cpp"],
       ["-Xclang", "-include-pch", "pre.pch", "a.cpp"],
       ["-Xclang", "-include-pch=pre.pch", "a.cpp"],
       ["-Xclang", "-include", "-Xclang", "pre.pch", "a.cpp"],
+      ["-Wp,-DFOO,-include-pch,pre.pch", "a.cpp"],
       ["--include=pre.pch", "a.cpp"],
       ["-include", "pre.PCH", "a.cpp"],
     ]) {
@@ -278,6 +298,8 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     }
     const doubleDashHdr = computeClosureHash(makeClosure(["--include=missing.h", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
     expect(doubleDashHdr.incomplete.some((f) => f.reason === "MISSING_FORCED_INCLUDE")).toBe(true);
+    const splitImac = computeClosureHash(makeClosure(["-Xclang", "-imacros", "-Xclang", "missing_m.h", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
+    expect(splitImac.incomplete.some((f) => f.reason === "MISSING_FORCED_INCLUDE")).toBe(true);
     // Critic B Round 3 P1 #2: split -Xpreprocessor -D -Xpreprocessor FOO=1 vs FOO=2 MUST produce distinct closure hashes!
     const xp1 = computeClosureHash(makeClosure(["-Xpreprocessor", "-D", "-Xpreprocessor", "FOO=1", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
     const xp2 = computeClosureHash(makeClosure(["-Xpreprocessor", "-D", "-Xpreprocessor", "FOO=2", "a.cpp"], { "a.cpp": "int x = 1;\n" }));
@@ -520,7 +542,7 @@ describe("W3E-06: SQLite readonly safety audit (bounded FK orphans, WAL starvati
     db.run("INSERT INTO child VALUES (1, 1)");
     db.close();
 
-    for (const badFs of ["virtiofs", "nfs"]) {
+    for (const badFs of ["virtiofs", "nfs", "fuseblk", "macfuse", "glusterfs", "unknown"]) {
       const bad = auditSqliteSafety(p, { filesystemType: badFs });
       expect(bad.ok).toBe(false);
       expect(bad.filesystem_type).toBe(badFs);

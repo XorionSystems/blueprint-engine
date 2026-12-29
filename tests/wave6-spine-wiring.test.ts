@@ -15,7 +15,7 @@ import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { ingestCodebase } from "../packages/ingest/src/codebase-intake.ts";
 import { auditSqliteSafety, ingestMigrationDir } from "../packages/ingest/src/db-intake.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
-import { handleMcpRequest, signOverrideToken, verifyOverrideToken } from "../packages/query-plane/src/mcp.ts";
+import { handleMcpRequest, signOverrideToken, verifyOverrideToken, verifySessionAckToken } from "../packages/query-plane/src/mcp.ts";
 import { PgQueryRetriever } from "../packages/query-plane/src/retriever.ts";
 import { spawnIsolatedGroup } from "../packages/shared/src/proc.ts";
 import { evaluatePairedRegressionGate } from "../packages/shared/src/stats.ts";
@@ -571,6 +571,7 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     const nullCheck = verifyOverrideToken({ k1: "sec" }, `v1.${nullPayload}.deadbeef`, { method: "MCP", path: "/mcp", node_id: "n", overlay_epoch_uuid: "e", reason_code: "R", expires_at_ms: 999 }, 1, 1000);
     expect(nullCheck.ok).toBe(false);
     if (!nullCheck.ok) expect(nullCheck.reason).toBe("BAD_TOKEN_PAYLOAD");
+    expect(verifySessionAckToken("k", "é".repeat(64), { session_id: "s1", tainted_node_ids: ["n1"], non_omittable_risks: ["r1"], epoch_uuid: "e1", taint_seq: 1 })).toBe(false);
     expect((await callContract("bp_get_contract", { node_id: nid, session_id: "bad session!" }))._meta.http_status).toBe(400);
     const nanGate = evaluatePairedRegressionGate({ baseline: [10, 10, 10, 10, 10], candidate: [20, 20, 20, 20, 20], budget: 0.05, alpha: Number.NaN });
     expect(nanGate.status).toBe("INCONCLUSIVE");

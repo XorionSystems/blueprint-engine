@@ -167,7 +167,7 @@ export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: strin
   }
 }
 
-const UNSAFE_WAL_FS_RE = /^(virtiofs|nfs|nfs4|smbfs|cifs|9p|afpfs|fuse(?:\.[^\s]+)?|webdav|vboxsf|fakeowner|prl_fs|vmhgfs|ceph)$/i;
+const UNSAFE_WAL_FS_RE = /^(virtiofs|nfs|nfs4|smbfs|cifs|9p|afpfs|fuse(?:\.[^\s]+)?|fuseblk|macfuse|osxfuse|glusterfs|lustre|webdav|vboxsf|fakeowner|prl_fs|vmhgfs|ceph|unknown)$/i;
 
 function detectFilesystemType(path: string): string {
   try {
