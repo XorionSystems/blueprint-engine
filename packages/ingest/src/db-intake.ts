@@ -1,0 +1,218 @@
+/**
+ * Track 1 — database schema intake (schema + stats shape ONLY; never user rows).
+ * Postgres: pg_catalog / information_schema SELECTs inside a READ ONLY transaction.
+ * SQLite: bun:sqlite opened readonly; sqlite_master + PRAGMAs; version floor guard.
+ * Migrations: *.sql files hashed with a numeric-prefix-ordered chain.
+ */
+import { Database } from "bun:sqlite";
+import { SQL } from "bun";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { canonicalJson, sha256Hex } from "../../../forge/truth1-static/closure-hash.ts";
+
+const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const sortRows = <T>(rows: T[]): T[] => rows.map((r) => [canonicalJson(r), r] as const).sort((a, b) => cmp(a[0], b[0])).map((x) => x[1]);
+
+// ---------------------------------------------------------------------------
+// Postgres
+// ---------------------------------------------------------------------------
+const NOT_SYSTEM = (col: string) =>
+  `${col} NOT IN ('pg_catalog','information_schema','pg_toast') AND ${col} NOT LIKE 'pg_temp_%' AND ${col} NOT LIKE 'pg_toast_temp_%'`;
+
+/** The complete, closed set of statements ever sent. Every relation is pg_catalog.* or information_schema.*. */
+export const PG_INTROSPECTION_QUERIES = {
+  tables: `SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS kind, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS rls_forced, c.reltuples::float8 AS reltuples FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND ${NOT_SYSTEM("n.nspname")}`,
+  columns: `SELECT table_schema AS schema, table_name AS "table", column_name AS name, ordinal_position::int AS pos, data_type, udt_name, is_nullable, column_default, character_maximum_length::int AS max_len, is_identity, is_generated FROM information_schema.columns WHERE ${NOT_SYSTEM("table_schema")}`,
+  constraints: `SELECT n.nspname AS schema, c.relname AS "table", con.conname AS name, con.contype::text AS type, pg_catalog.pg_get_constraintdef(con.oid) AS definition FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE ${NOT_SYSTEM("n.nspname")}`,
+  indexes: `SELECT schemaname AS schema, tablename AS "table", indexname AS name, indexdef AS definition FROM pg_catalog.pg_indexes WHERE ${NOT_SYSTEM("schemaname")}`,
+  triggers: `SELECT n.nspname AS schema, c.relname AS "table", t.tgname AS name, pg_catalog.pg_get_triggerdef(t.oid) AS definition FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND ${NOT_SYSTEM("n.nspname")}`,
+  views: `SELECT schemaname AS schema, viewname AS name, definition FROM pg_catalog.pg_views WHERE ${NOT_SYSTEM("schemaname")}`,
+  matviews: `SELECT schemaname AS schema, matviewname AS name, definition FROM pg_catalog.pg_matviews WHERE ${NOT_SYSTEM("schemaname")}`,
+  policies: `SELECT schemaname AS schema, tablename AS "table", policyname AS name, permissive, array_to_string(roles, ',') AS roles, cmd, qual, with_check FROM pg_catalog.pg_policies WHERE ${NOT_SYSTEM("schemaname")}`,
+  extensions: `SELECT e.extname AS name, e.extversion AS version, n.nspname AS schema FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace`,
+} as const;
+
+export interface PgSchema {
+  kind: "postgres";
+  /** Database name only — host, port and credentials are never recorded. */
+  database: string;
+  tables: unknown[];
+  columns: unknown[];
+  constraints: unknown[];
+  indexes: unknown[];
+  triggers: unknown[];
+  views: unknown[];
+  matviews: unknown[];
+  policies: unknown[];
+  extensions: unknown[];
+  /** Advisory shape stats (order of magnitude of pg_class.reltuples). Excluded from schema_sha256: they drift without schema change. */
+  stats: Array<{ schema: string; name: string; rows_magnitude: number }>;
+  queries_executed: string[];
+  schema_sha256: string;
+}
+
+export async function ingestPostgresSchema(connectionUrl: string): Promise<PgSchema> {
+  const database = decodeURIComponent(new URL(connectionUrl).pathname.replace(/^\//, ""));
+  const sql = new SQL(connectionUrl);
+  const executed: string[] = [];
+  try {
+    const raw = await sql.begin(async (tx) => {
+      await tx.unsafe("SET TRANSACTION READ ONLY");
+      const out: Record<string, Record<string, unknown>[]> = {};
+      for (const [k, q] of Object.entries(PG_INTROSPECTION_QUERIES)) {
+        executed.push(q);
+        out[k] = Array.from(await tx.unsafe(q)).map((r) => ({ ...(r as Record<string, unknown>) }));
+      }
+      return out;
+    });
+    const tablesRaw = raw.tables!;
+    const stats = tablesRaw
+      .map((t) => {
+        const n = Number(t.reltuples);
+        return { schema: String(t.schema), name: String(t.name), rows_magnitude: n < 0 ? -1 : Math.floor(Math.log10(n + 1)) };
+      })
+      .sort((a, b) => cmp(`${a.schema}.${a.name}`, `${b.schema}.${b.name}`));
+    const tables = sortRows(tablesRaw.map(({ reltuples: _r, ...rest }) => rest));
+    const parts = {
+      tables,
+      columns: sortRows(raw.columns!),
+      constraints: sortRows(raw.constraints!),
+      indexes: sortRows(raw.indexes!),
+      triggers: sortRows(raw.triggers!),
+      views: sortRows(raw.views!),
+      matviews: sortRows(raw.matviews!),
+      policies: sortRows(raw.policies!),
+      extensions: sortRows(raw.extensions!),
+    };
+    const schema_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-pg/1", database, ...parts }));
+    return { kind: "postgres", database, ...parts, stats, queries_executed: executed, schema_sha256 };
+  } finally {
+    await sql.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite
+// ---------------------------------------------------------------------------
+export const SQLITE_VERSION_FLOOR = "3.51.3";
+export const SQLITE_WITHDRAWN_VERSIONS = ["3.52.0"] as const;
+
+const parseVer = (v: string): number[] => v.split(".").map((x) => Number.parseInt(x, 10) || 0);
+export function checkSqliteVersionFloor(version: string): { ok: boolean; reason: string | null } {
+  if ((SQLITE_WITHDRAWN_VERSIONS as readonly string[]).includes(version)) {
+    return { ok: false, reason: `SQLITE_VERSION_WITHDRAWN: ${version} was withdrawn upstream` };
+  }
+  const a = parseVer(version);
+  const b = parseVer(SQLITE_VERSION_FLOOR);
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) {
+      return (a[i] ?? 0) > (b[i] ?? 0) ? { ok: true, reason: null } : { ok: false, reason: `SQLITE_VERSION_BELOW_FLOOR: ${version} < ${SQLITE_VERSION_FLOOR}` };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+export class SqliteVersionFloorError extends Error {
+  readonly code = "SQLITE_VERSION_FLOOR";
+  constructor(message: string, readonly version: string) {
+    super(message);
+  }
+}
+
+export interface SqliteSchema {
+  kind: "sqlite";
+  journal_mode: string;
+  objects: unknown[];
+  tables: unknown[];
+  schema_sha256: string;
+}
+
+export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: string } = {}): SqliteSchema {
+  if (!existsSync(dbPath)) throw new Error(`SQLITE_NOT_FOUND: ${dbPath}`);
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const version = opts.sqliteVersion ?? (db.query("SELECT sqlite_version() AS v").get() as { v: string }).v;
+    const gate = checkSqliteVersionFloor(version);
+    if (!gate.ok) throw new SqliteVersionFloorError(gate.reason!, version);
+    const objects = db
+      .query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+      .all() as Array<{ type: string; name: string; tbl_name: string; sql: string | null }>;
+    const tables = objects
+      .filter((o) => o.type === "table")
+      .map((t) => {
+        const indexes = (db.query("SELECT * FROM pragma_index_list(?)").all(t.name) as Array<Record<string, unknown>>).map((ix) => ({
+          ...ix,
+          columns: db.query("SELECT seqno, cid, name FROM pragma_index_info(?)").all(String(ix.name)),
+        }));
+        return {
+          name: t.name,
+          columns: db.query("SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?)").all(t.name),
+          foreign_keys: db.query("SELECT * FROM pragma_foreign_key_list(?)").all(t.name),
+          indexes: sortRows(indexes),
+        };
+      });
+    const journal_mode = String((db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode);
+    const body = { objects, tables, journal_mode };
+    return { kind: "sqlite", ...body, schema_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-sqlite/1", ...body })) };
+  } finally {
+    db.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Migration directories
+// ---------------------------------------------------------------------------
+export interface MigrationFile {
+  file: string;
+  prefix: number | null;
+  sha256: string;
+  chain_sha256: string;
+}
+export interface MigrationDirResult {
+  kind: "migrations";
+  dir_name: string;
+  files: MigrationFile[];
+  duplicate_prefixes: Array<{ prefix: number; files: string[] }>;
+  non_numeric: string[];
+  gaps: number[];
+  lexical_order_mismatch: boolean;
+  flags: string[];
+  migrations_sha256: string;
+}
+
+export function ingestMigrationDir(dirPath: string): MigrationDirResult {
+  const names = readdirSync(dirPath).filter((n) => n.endsWith(".sql"));
+  const parsed = names.map((file) => {
+    const m = /^(\d+)(?:[_\-.]|$)/.exec(file);
+    return { file, prefix: m ? Number(m[1]) : null };
+  });
+  const numeric = parsed.filter((p) => p.prefix !== null) as Array<{ file: string; prefix: number }>;
+  numeric.sort((a, b) => a.prefix - b.prefix || cmp(a.file, b.file));
+  const non_numeric = parsed.filter((p) => p.prefix === null).map((p) => p.file).sort(cmp);
+  const lexical = [...numeric].sort((a, b) => cmp(a.file, b.file)).map((p) => p.file);
+  const lexical_order_mismatch = lexical.join("\0") !== numeric.map((p) => p.file).join("\0");
+
+  const byPrefix = new Map<number, string[]>();
+  for (const p of numeric) byPrefix.set(p.prefix, [...(byPrefix.get(p.prefix) ?? []), p.file]);
+  const duplicate_prefixes = [...byPrefix.entries()].filter(([, f]) => f.length > 1).map(([prefix, files]) => ({ prefix, files }));
+  const gaps: number[] = [];
+  const uniq = [...byPrefix.keys()];
+  for (let i = 1; i < uniq.length; i++) for (let n = uniq[i - 1]! + 1; n < uniq[i]!; n++) gaps.push(n);
+
+  let chain = sha256Hex("bp-ingest-migrations/1");
+  const files: MigrationFile[] = [];
+  for (const p of [...numeric, ...non_numeric.map((file) => ({ file, prefix: null as number | null }))]) {
+    const text = readFileSync(join(dirPath, p.file), "utf8").replace(/\r\n/g, "\n");
+    const sha = sha256Hex(text);
+    chain = sha256Hex(`${chain}\n${p.file}\n${sha}`);
+    files.push({ file: p.file, prefix: p.prefix, sha256: sha, chain_sha256: chain });
+  }
+  const flags = [
+    ...(duplicate_prefixes.length ? ["MIGRATION_DUPLICATE_PREFIX"] : []),
+    ...(non_numeric.length ? ["MIGRATION_NON_NUMERIC_PREFIX"] : []),
+    ...(lexical_order_mismatch ? ["MIGRATION_LEXICAL_ORDER_MISMATCH"] : []),
+  ];
+  const dir_name = dirPath.replace(/\/+$/, "").split("/").pop() ?? dirPath;
+  const body = { files, duplicate_prefixes, non_numeric, gaps, lexical_order_mismatch };
+  return { kind: "migrations", dir_name, ...body, flags, migrations_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-mig/1", ...body })) };
+}
