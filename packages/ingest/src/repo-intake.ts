@@ -54,26 +54,12 @@ const isUnsafeTreePath = (p: string): boolean => !p || p.startsWith("/") || p.in
 
 async function git(repoRoot: string, args: string[], input?: Buffer): Promise<Buffer> {
   const safeArgs = [
-    "--no-replace-objects",
-    "-c", "core.fsmonitor=false",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.pager=cat",
-    "-c", "protocol.ext.allow=never",
-    "-c", "diff.external=",
-    ...args,
+    "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+    "-c", "core.pager=cat", "-c", "protocol.ext.allow=never", "-c", "diff.external=", ...args,
   ];
   const r = await spawnIsolatedGroup("git", safeArgs, {
-    cwd: repoRoot,
-    input,
-    timeoutMs: 60_000,
-    maxOutputBytes: 512 * 1024 * 1024,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_TERMINAL_PROMPT: "0",
-      LC_ALL: "C",
-    },
+    cwd: repoRoot, input, timeoutMs: 60_000, maxOutputBytes: 512 * 1024 * 1024,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C" },
   });
   if (r.errorCode || r.timedOut || r.exitCode !== 0 || r.stdoutTruncated) {
     const why = r.stdoutTruncated ? "output truncated (exceeded cap)" : (r.stderr || r.errorCode || "timeout").trim().slice(0, 300);

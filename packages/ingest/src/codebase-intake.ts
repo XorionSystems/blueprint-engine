@@ -42,9 +42,9 @@ export interface CodebaseIntake {
   codebase_sha256: string;
 }
 
-const CPP_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl)$/i;
-const CPP_SRC_RE = /\.(c|cc|cpp|cxx)$/i;
-const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sql|proto|json|ya?ml|toml)$/i;
+const CPP_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx)$/i;
+const CPP_SRC_RE = /\.(c|cc|cpp|cxx|mm|cu|cppm|ixx)$/i;
+const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sql|proto|json|ya?ml|toml)$/i;
 
 async function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
   const r = await spawnIsolatedGroup(cmd, args, {

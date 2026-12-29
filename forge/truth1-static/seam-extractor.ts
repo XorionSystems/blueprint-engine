@@ -5,7 +5,7 @@
  * (computed routes, dynamic env keys, dlopen, reflection macros, macro-built bindings) raises
  * `SEAM_COVERAGE_INCOMPLETE`, which maps to BLOCK in the receipt truth table.
  */
-import { splicePhase12, stripCommentsAndStrings } from "./closure-hash.ts";
+import { isCFamilyPath, rawStringModesFor, splicePhase12, stripCommentsAndStrings } from "./closure-hash.ts";
 
 export type SeamKind =
   | "OPENAPI"
@@ -169,9 +169,10 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
   for (const f of files) {
     const code = isCodeFile(f.path);
     const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(f.path);
-    const allowRaw = !allowBacktick && !/\.(?:c|h)$/.test(f.path);
-    const { normSrc, spliced, origLineAt } = code ? splicePhase12(f.content) : { normSrc: f.content, spliced: f.content, origLineAt: (o: number) => f.content.slice(0, o).split("\n").length };
-    const text = code ? stripCommentsAndStrings(spliced, true, allowBacktick, false, allowRaw) : f.content;
+    const rawModes = rawStringModesFor(f.path);
+    const cFam = isCFamilyPath(f.path);
+    const { normSrc, spliced, origLineAt } = code ? splicePhase12(f.content, cFam) : { normSrc: f.content, spliced: f.content, origLineAt: (o: number) => f.content.slice(0, o).split("\n").length };
+    const text = code ? stripCommentsAndStrings(spliced, true, allowBacktick, false, rawModes[rawModes.length - 1]!) : f.content;
     const lines = text.split("\n");
     const rawLines = normSrc.split("\n");
 
@@ -193,20 +194,24 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
       }
     }
 
-    // Whole-buffer spliced dynamic oracle (catches multiline, line-spliced, trigraph, and C/header raw-string bypasses).
     if (code) {
-      const noStr = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw);
-      for (const dr of DYNAMIC_RULES) {
-        const src = dr.keepStrings ? text : noStr;
-        const gRe = new RegExp(dr.re.source, dr.re.flags.includes("g") ? dr.re.flags : `${dr.re.flags}g`);
-        let m: RegExpExecArray | null;
-        while ((m = gRe.exec(src)) !== null) {
-          const ln = origLineAt(m.index);
-          dynamic.push({ reason: dr.reason, file: f.path, line: ln, evidence: (rawLines[ln - 1] ?? m[0]).trim().slice(0, 200) });
-          if (m[0].length === 0) break;
+      const seenDyn = new Set<string>();
+      for (const allowRaw of rawModes) {
+        const wStr = stripCommentsAndStrings(spliced, true, allowBacktick, false, allowRaw);
+        const noStr = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw);
+        for (const dr of DYNAMIC_RULES) {
+          const gRe = new RegExp(dr.re.source, dr.re.flags.includes("g") ? dr.re.flags : `${dr.re.flags}g`);
+          for (let m: RegExpExecArray | null; (m = gRe.exec(dr.keepStrings ? wStr : noStr)) !== null; ) {
+            const ln = origLineAt(m.index), dk = `${dr.reason}|${ln}`;
+            if (!seenDyn.has(dk)) { seenDyn.add(dk); dynamic.push({ reason: dr.reason, file: f.path, line: ln, evidence: (rawLines[ln - 1] ?? m[0]).trim().slice(0, 200) }); }
+            if (m[0].length === 0) break;
+          }
+        }
+        for (const mb of macroBindingFindings(f.path, stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw), origLineAt)) {
+          const dk = `${mb.reason}|${mb.line}`;
+          if (!seenDyn.has(dk)) { seenDyn.add(dk); dynamic.push(mb); }
         }
       }
-      dynamic.push(...macroBindingFindings(f.path, stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw), origLineAt));
     }
   }
 

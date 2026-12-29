@@ -559,12 +559,22 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     expect(ingNode!.is_confirmed).toBe(false);
     expect(ingNode!.state).toBe("DISPUTED");
 
-    // 5. P1 #9: codebase-intake rejects '..' path traversal entries before writeFileSync
+    // 5. P1 #9 & Round 10 P1 #5: codebase-intake rejects '..' traversal, scans .tpp/.mm, and runBpIngest blocks on oversized source exclusions
     const travRes = await ingestCodebase(repoDir, {
       repo_id: "git:fake", commit_sha: "abc", tree_sha: "def", max_file_bytes: 1024,
       files: [{ path: "../escape.cpp", blob_sha: "1", size: 10 }], excluded: [], lockfiles: [], lockfile_manifest_sha256: "0", repo_sha256: "0",
     });
     expect(travRes.blocks.some((b) => b.code === "UNSAFE_REPO_PATH")).toBe(true);
+    const extRepo = mkTmp();
+    expect(spawnSync("git", ["init", "-q"], { cwd: extRepo }).status).toBe(0);
+    writeFileSync(join(extRepo, "dyn.tpp"), 'void f(){ dlopen("x.so", 0); }\n');
+    writeFileSync(join(extRepo, "big.cpp"), `${" ".repeat(1_100_000)}\nvoid g(){ dlopen("y.so", 0); }\n`);
+    expect(spawnSync("git", ["add", "dyn.tpp", "big.cpp"], { cwd: extRepo }).status).toBe(0);
+    expect(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], { cwd: extRepo }).status).toBe(0);
+    const extBundle = await runBpIngest({ repoRoot: extRepo });
+    expect(extBundle.codebase.seams.dynamic_count).toBeGreaterThan(0);
+    expect(extBundle.blocks.some((b) => b.code === "SEAM_COVERAGE_INCOMPLETE" && b.scope === "repo:big.cpp")).toBe(true);
+    expect(extBundle.blocks.some((b) => b.code === "CLOSURE_INCOMPLETE_UNVERIFIED" && b.scope === "repo:big.cpp")).toBe(true);
 
     // 6. P2 guards: verifyOverrideToken JSON null payload, invalid session_id, and NaN alpha in stats gate
     const nullPayload = Buffer.from("null", "utf8").toString("base64url");

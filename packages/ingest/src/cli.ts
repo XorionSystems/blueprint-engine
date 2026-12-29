@@ -81,6 +81,11 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   for (const ex of repo.excluded) {
     if (ex.reason === "UNSAFE_PATH") {
       blocks.push(mkBlock("UNSAFE_REPO_PATH", `repo:${ex.path}`, `Rejected unsafe repository tree path "${ex.path}".`, "Remove path traversal or absolute path entries from the git tree before re-running `bp-ingest`."));
+    } else if (/\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs)$/i.test(ex.path)) {
+      blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", `repo:${ex.path}`, `Excluded source file "${ex.path}" (${ex.reason}) skipped seam scan.`, `Split, normalize, or remove "${ex.path}" (${ex.reason}) so it can be scanned completely.`));
+      if (/\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx)$/i.test(ex.path)) {
+        blocks.push(mkBlock("CLOSURE_INCOMPLETE_UNVERIFIED", `repo:${ex.path}`, `Excluded C/C++ source "${ex.path}" (${ex.reason}) leaves closure unverified.`, `Split, normalize, or remove "${ex.path}" (${ex.reason}) so C/C++ closure can be hashed.`));
+      }
     }
   }
 
@@ -154,7 +159,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   );
 
   const codes = [...new Set(blocks.map((b) => b.code))].sort();
-  const HIGH_SEVERITY_BLOCKS = new Set(["UNSAFE_REPO_PATH", "MIGRATION_DUPLICATE_PREFIX", "MIGRATION_SYMLINK_REJECTED", "SQLITE_FK_ORPHANS_FOUND", "UNSAFE_SQLITE_WAL_FILESYSTEM"]);
+  const HIGH_SEVERITY_BLOCKS = new Set(["UNSAFE_REPO_PATH", "SEAM_COVERAGE_INCOMPLETE", "MIGRATION_DUPLICATE_PREFIX", "MIGRATION_SYMLINK_REJECTED", "SQLITE_FK_ORPHANS_FOUND", "UNSAFE_SQLITE_WAL_FILESYSTEM"]);
 
   // W3E-08: Bind real PgOverlayStore cursor when --overlay-url is supplied; never fabricate "bp-ingest".
   let cursor: OverlayCursor = { overlay_epoch_uuid: "UNBOUND_LOCAL_SNAPSHOT", logical_seq: 0 };
