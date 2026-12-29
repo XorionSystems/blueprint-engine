@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { NonOmittableRisk, RiskTier } from "../../overlay/src/types.ts";
 import { NON_OMITTABLE_RISKS } from "../../overlay/src/types.ts";
+import { cmpCodeUnit } from "../../shared/src/canonical.ts";
 
 export interface DecisionOption {
   option_id: string;
@@ -44,7 +45,7 @@ function deterministicShuffle<T extends { option_id: string }>(items: ReadonlyAr
       item,
       rank: createHash("sha256").update(`${seed}|${item.option_id}`).digest("hex"),
     }))
-    .sort((a, b) => a.rank.localeCompare(b.rank))
+    .sort((a, b) => cmpCodeUnit(a.rank, b.rank))
     .map((x) => x.item);
 }
 

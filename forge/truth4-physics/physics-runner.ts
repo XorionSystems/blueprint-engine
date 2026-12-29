@@ -180,7 +180,7 @@ export function evaluateHardwareBudget(inp: Tier2Input): Tier2Result {
     return {
       status: "BUDGET_PENDING_RUNNER",
       action: d.action as Tier2Result["action"],
-      timeout_hours: d.timeout_hours,
+      timeout_hours: "timeout_hours" in d ? d.timeout_hours : undefined,
       reason: `no isolated ${inp.targetArch} runner (runnerArch=${inp.runnerArch ?? "none"}, isolation=${inp.isolation ?? "none"})`,
     };
   }

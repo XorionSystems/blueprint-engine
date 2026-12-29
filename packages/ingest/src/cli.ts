@@ -4,8 +4,9 @@
  */
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { canonicalJson, sha256Hex } from "../../../forge/truth1-static/closure-hash.ts";
+import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { serializePrefixSafeEnvelope, type CanonicalEnvelope } from "../../query-plane/src/envelope.ts";
+import { clipUtf8 } from "../../query-plane/src/mcp.ts";
 import { ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock } from "./codebase-intake.ts";
 import {
   SQLITE_VERSION_FLOOR,
@@ -102,8 +103,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
 
   const codebase = ingestCodebase(repoRoot, repo);
   blocks.push(...codebase.blocks);
-  const cmp = (a: IngestBlock, b: IngestBlock) => ((a.code + a.scope) < (b.code + b.scope) ? -1 : (a.code + a.scope) > (b.code + b.scope) ? 1 : 0);
-  blocks.sort(cmp);
+  blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
 
   const bundle_sha256 = sha256Hex(
     canonicalJson({
@@ -128,7 +128,7 @@ function buildEnvelope(sha: string, repo: IngestedRepo, nDb: number, nMig: numbe
     _prefix: {
       overlay_cursor: { overlay_epoch_uuid: "bp-ingest", logical_seq: 0 },
       contract_sha256: `sha256:${sha}`,
-      ir_schema_version: "bp-ingest-bundle/1",
+      ir_schema_version: "1.0.0",
       freshness_state: codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED") ? "CLOSURE_INCOMPLETE_UNVERIFIED" : blocks.length ? "SUSPECTED" : "FRESH",
       taint_flags: [],
       non_omittable_risks: dupMig ? ["schema_drop"] : [],
@@ -137,8 +137,8 @@ function buildEnvelope(sha: string, repo: IngestedRepo, nDb: number, nMig: numbe
       retrieval_precedence: "CONFIRMED_FIRST",
       advisory_headers: [`X-Blueprint-Ingest: blocks=${blocks.length}`],
     },
-    summary: Buffer.from(summary).subarray(0, 900).toString("utf8"),
-    handles: { bundle: `bp://ingest/${sha.slice(0, 16)}` },
+    summary: clipUtf8(summary, 900).text,
+    handles: { bundle: `bp://handle/ingest/${sha.slice(0, 16)}` },
   };
 }
 

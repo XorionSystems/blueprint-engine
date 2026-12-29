@@ -99,28 +99,30 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: { wo
   const createdDbs: string[] = [];
   let createdRole = false;
   try {
-    // Lock down default/shared cluster DBs from PUBLIC so new tenant roles can reach ONLY their own DBs.
+    // Lock down default/shared cluster DBs (including template1!) from PUBLIC so tenant roles reach ONLY their own DBs.
     const sharedDbs = (await admin`
       SELECT datname FROM pg_database
-      WHERE datistemplate = false AND datname NOT LIKE 'bp_t_%'
+      WHERE datname <> 'template0' AND datname NOT LIKE 'bp_t_%'
     `) as Array<{ datname: string }>;
     for (const row of sharedDbs) {
       if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(row.datname)) {
-        await admin.unsafe(`REVOKE CONNECT ON DATABASE ${row.datname} FROM PUBLIC`);
+        await admin.unsafe(`REVOKE ALL ON DATABASE ${row.datname} FROM PUBLIC`);
       }
     }
 
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
     if (roleRows.length === 0) {
       await admin.unsafe(
-        `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${scramVerifier}'`,
+        `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 8 PASSWORD '${scramVerifier}'`,
       );
       createdRole = true;
     } else {
       await admin.unsafe(
-        `ALTER ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${scramVerifier}'`,
+        `ALTER ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 8 PASSWORD '${scramVerifier}'`,
       );
     }
+    await admin.unsafe(`ALTER ROLE ${role} SET statement_timeout = '15s'`);
+    await admin.unsafe(`ALTER ROLE ${role} SET temp_file_limit = '512MB'`);
     for (const db of [overlayDb, factDb]) {
       const rows = await admin`SELECT 1 FROM pg_database WHERE datname = ${db}`;
       if (rows.length === 0) {
@@ -200,5 +202,25 @@ export async function teardownTenant(adminUrl: string, slug: string, opts: { wor
   const markerPath = join(tenantRoot, MARKER);
   if (tenantRoot.startsWith(root + sep) && existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === slug) {
     rmSync(tenantRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * S23-02 ACL invariant audit: returns any non-template0 database that still has NULL datacl
+ * (default PUBLIC CONNECT) or an explicit PUBLIC (grantee = 0) grant. Must return [] after provision/restore.
+ */
+export async function auditNoPublicDatabaseGrants(adminUrl: string): Promise<string[]> {
+  const admin = new SQL(adminUrl);
+  try {
+    const rows = (await admin`
+      SELECT datname
+      FROM pg_database
+      WHERE datname <> 'template0'
+        AND (datacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(datacl) WHERE grantee = 0))
+      ORDER BY datname ASC
+    `) as Array<{ datname: string }>;
+    return rows.map((r) => r.datname);
+  } finally {
+    await admin.close();
   }
 }

@@ -26,7 +26,9 @@ interface ParsedSemver {
   prerelease: string | null;
 }
 
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+// Strict SemVer 2.0.0 §2 & §9 (no leading zeros in major/minor/patch or numeric prerelease identifiers).
+const SEMVER_RE =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
 function parseSemverStrict(raw: string): ParsedSemver {
   const m = SEMVER_RE.exec(raw.trim());
@@ -126,18 +128,54 @@ export interface ProvisionalHoldInput {
   independentOriginDomains: ReadonlyArray<string>;
 }
 
-function registrableDomain(raw: string): string | null {
-  const cleaned = raw.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
-  if (!cleaned || !cleaned.includes(".")) return null;
-  const parts = cleaned.split(".").filter(Boolean);
-  if (parts.length < 2) return null;
-  // Collapse subdomains (a.example.com, b.example.com -> example.com) to block Sybil bypass.
-  const secondLast = parts[parts.length - 2]!;
-  const last = parts[parts.length - 1]!;
-  const multiPartTlds = new Set(["co.uk", "org.uk", "gov.uk", "com.au", "net.au", "co.jp"]);
-  const tail2 = `${secondLast}.${last}`;
-  if (parts.length >= 3 && multiPartTlds.has(tail2)) {
-    return `${parts[parts.length - 3]!}.${tail2}`;
+// ICANN multi-level public suffixes (subdomain Sybils collapse to org root: a.evil.co.uk == b.evil.co.uk).
+// Shared free-hosting domains (github.io, vercel.app, pages.dev, blogspot.com, etc.) are intentionally NOT
+// split per subdomain for Sybil-quorum counting, because 1 attacker can mint N free accounts to forge >=2 origins!
+const PSL_ICANN_MULTI_LEVEL: ReadonlySet<string> = new Set([
+  "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp",
+  "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+  "com.br", "net.br", "org.br", "gov.br", "edu.br",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "co.in", "net.in", "org.in", "gov.in", "ac.in", "res.in",
+  "co.za", "org.za", "gov.za", "ac.za", "net.za",
+  "com.mx", "org.mx", "gob.mx", "edu.mx",
+  "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr",
+  "com.tw", "org.tw", "gov.tw", "edu.tw", "net.tw",
+  "com.sg", "org.sg", "gov.sg", "edu.sg", "net.sg",
+  "com.hk", "org.hk", "gov.hk", "edu.hk", "net.hk",
+  "co.il", "org.il", "gov.il", "ac.il",
+  "com.tr", "org.tr", "gov.tr", "edu.tr",
+  "com.ar", "org.ar", "gov.ar", "com.co", "com.pe", "com.my", "com.ph", "com.vn", "com.ua", "com.pl", "com.es", "com.fr",
+]);
+const PSL_WILDCARD_TLDS: ReadonlySet<string> = new Set(["ck", "bd", "bn", "er", "fk", "gu", "jm", "kh", "kw", "mm", "np", "pg", "ye"]);
+const PSL_EXCEPTIONS: ReadonlySet<string> = new Set(["www.ck", "city.kawasaki.jp"]);
+
+/**
+ * ICANN registrable domain (eTLD+1) normalized for Sybil resistance:
+ * - Strips optional :port and trailing dots, NFC-normalizes, rejects invalid labels
+ * - Collapses subdomains AND free-hosting tenants (a.github.io & b.github.io -> github.io) so one
+ *   attacker cannot mint 2 free subdomains to forge a 2-origin PAUSE_CONSUMERS quorum.
+ */
+export function registrableDomain(raw: string): string | null {
+  const noPort = raw.trim().toLowerCase().normalize("NFC").replace(/:\d+$/, "");
+  const cleaned = noPort.replace(/\.+$/, "");
+  if (!cleaned || cleaned.startsWith(".") || !cleaned.includes(".") || cleaned.includes("..")) return null;
+  const parts = cleaned.split(".");
+  if (parts.length < 2 || parts.some((p) => !p || !/^[a-z0-9-]+$/.test(p))) return null;
+
+  const tld = parts[parts.length - 1]!;
+  const tail2 = `${parts[parts.length - 2]!}.${tld}`;
+  if (PSL_EXCEPTIONS.has(tail2)) return tail2;
+  const tail3 = parts.length >= 3 ? `${parts[parts.length - 3]!}.${tail2}` : null;
+  if (tail3 && PSL_EXCEPTIONS.has(tail3)) return tail3;
+
+  if (PSL_ICANN_MULTI_LEVEL.has(tail2)) {
+    return parts.length >= 3 ? `${parts[parts.length - 3]!}.${tail2}` : null;
+  }
+  if (PSL_WILDCARD_TLDS.has(tld)) {
+    return parts.length >= 3 ? `${parts[parts.length - 3]!}.${tail2}` : null;
   }
   return tail2;
 }
@@ -200,18 +238,19 @@ export class FetchTicketLimiter {
   }): "ALLOW" | "DEDUPED" | "RATE_LIMITED_CLAIM" | "RATE_LIMITED_TENANT" {
     if (params.isEmergencyOperatorOrS1) return "ALLOW";
 
-    // JSON-encoded tuple avoids '|' delimiter collisions and isolates dedupe per tenant.
+    // JSON-encoded tuple avoids '|' delimiter collisions and isolates dedupe + claim budgets per tenant!
     const dedupeKey = JSON.stringify([params.tenantId, params.claimId, params.abi, params.reproducerHash]);
     if (this.seenKeys.has(dedupeKey)) return "DEDUPED";
 
-    const claimCount = this.claimCounts.get(params.claimId) ?? 0;
+    const tenantClaimKey = JSON.stringify([params.tenantId, params.claimId]);
+    const claimCount = this.claimCounts.get(tenantClaimKey) ?? 0;
     if (claimCount >= this.maxPerClaim) return "RATE_LIMITED_CLAIM";
 
     const tenantCount = this.tenantCounts.get(params.tenantId) ?? 0;
     if (tenantCount >= this.maxPerTenant) return "RATE_LIMITED_TENANT";
 
     this.seenKeys.add(dedupeKey);
-    this.claimCounts.set(params.claimId, claimCount + 1);
+    this.claimCounts.set(tenantClaimKey, claimCount + 1);
     this.tenantCounts.set(params.tenantId, tenantCount + 1);
     return "ALLOW";
   }

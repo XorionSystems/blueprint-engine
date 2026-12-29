@@ -1,5 +1,6 @@
 import type { OverlayCursor, OverlayNode, PrecisionTier, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
+import { cmpCodeUnit } from "../../shared/src/canonical.ts";
 import { rankEligibleCandidates, type RetrievalCandidate } from "./envelope.ts";
 
 /** Read-only view of the Overlay Plane (OverlayStore satisfies this structurally). */
@@ -222,7 +223,7 @@ export class HybridRetriever {
       s.add(b);
       undirected.set(a, s);
     };
-    const sorted = [...this.edges.values()].sort((x, y) => `${x.from}|${x.to}|${x.precision}`.localeCompare(`${y.from}|${y.to}|${y.precision}`));
+    const sorted = [...this.edges.values()].sort((x, y) => cmpCodeUnit(`${x.from}|${x.to}|${x.precision}`, `${y.from}|${y.to}|${y.precision}`));
     for (const e of sorted) {
       if (!isSemanticEdge(e.precision)) {
         lexicalInbound.set(e.to, (lexicalInbound.get(e.to) ?? 0) + 1);

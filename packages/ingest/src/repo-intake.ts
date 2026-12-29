@@ -4,7 +4,7 @@
  * Stores paths + blob digests only (no file contents leave this module except through getRepoFileContent).
  */
 import { spawnSync } from "node:child_process";
-import { canonicalJson, sha256Hex } from "../../../forge/truth1-static/closure-hash.ts";
+import { canonicalJson, cmpCodeUnit, hasBidiOrControl, sha256Hex } from "../../shared/src/canonical.ts";
 
 export const DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
 
@@ -30,7 +30,7 @@ export interface RepoFileEntry {
 }
 export interface ExcludedFile {
   path: string;
-  reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE";
+  reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE" | "SYMLINK" | "LFS_POINTER" | "BIDI_PATH" | "CASE_COLLISION";
   size: number;
 }
 export interface LockfileEntry {
@@ -53,16 +53,37 @@ export interface IngestedRepo {
 }
 
 const SECRET_PATH = /(^|\/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|id_rsa|id_ed25519|[^/]+\.(pem|key|p12|pfx))$/;
+const LFS_POINTER_PREFIX = Buffer.from("version https://git-lfs.github.com/spec/v1\n");
 
+/** Hardened git plumbing invocation: neutralizes repo-controlled hooks, fsmonitor, replace refs, and external diff/textconv. */
 function git(repoRoot: string, args: string[], input?: Buffer): Buffer {
-  const r = spawnSync("git", args, { cwd: repoRoot, input, maxBuffer: 512 * 1024 * 1024, timeout: 60_000 });
+  const safeArgs = [
+    "--no-replace-objects",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.pager=cat",
+    "-c", "protocol.ext.allow=never",
+    "-c", "diff.external=",
+    ...args,
+  ];
+  const r = spawnSync("git", safeArgs, {
+    cwd: repoRoot,
+    input,
+    maxBuffer: 512 * 1024 * 1024,
+    timeout: 60_000,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      LC_ALL: "C",
+    },
+  });
   if (r.error || r.status !== 0) {
     throw new Error(`git ${args[0]} failed in ${repoRoot}: ${(r.stderr?.toString() ?? String(r.error)).trim().slice(0, 300)}`);
   }
   return r.stdout;
 }
-
-const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 function readBlobs(repoRoot: string, shas: string[]): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
@@ -120,12 +141,22 @@ export function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): I
     const [mode, type, blob, sizeStr] = line.slice(0, tab).split(/\s+/);
     rows.push({ path: line.slice(tab + 1), blob: blob!, size: type === "blob" ? Number(sizeStr) : 0, mode: mode! });
   }
-  rows.sort((a, b) => cmp(a.path, b.path));
+  rows.sort((a, b) => cmpCodeUnit(a.path, b.path));
+
+  // Detect case-insensitive path collisions (APFS vs Linux ext4 cross-host determinism hazard).
+  const foldCounts = new Map<string, number>();
+  for (const r of rows) {
+    const folded = r.path.normalize("NFC").toLowerCase();
+    foldCounts.set(folded, (foldCounts.get(folded) ?? 0) + 1);
+  }
 
   const excluded: ExcludedFile[] = [];
   const candidates: Row[] = [];
   for (const r of rows) {
     if (r.mode === "160000") excluded.push({ path: r.path, reason: "SUBMODULE", size: 0 });
+    else if (r.mode === "120000") excluded.push({ path: r.path, reason: "SYMLINK", size: r.size });
+    else if (hasBidiOrControl(r.path)) excluded.push({ path: r.path, reason: "BIDI_PATH", size: r.size });
+    else if ((foldCounts.get(r.path.normalize("NFC").toLowerCase()) ?? 0) > 1) excluded.push({ path: r.path, reason: "CASE_COLLISION", size: r.size });
     else if (SECRET_PATH.test(r.path)) excluded.push({ path: r.path, reason: "SECRET_PATH", size: r.size });
     else if (r.size > maxFileBytes) excluded.push({ path: r.path, reason: "OVERSIZED", size: r.size });
     else candidates.push(r);
@@ -141,12 +172,16 @@ export function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): I
       excluded.push({ path: c.path, reason: "BINARY", size: c.size });
       continue;
     }
+    if (body.length <= 1024 && body.subarray(0, LFS_POINTER_PREFIX.length).equals(LFS_POINTER_PREFIX)) {
+      excluded.push({ path: c.path, reason: "LFS_POINTER", size: c.size });
+      continue;
+    }
     files.push({ path: c.path, blob_sha: c.blob, size: c.size });
     cache.set(c.path, body);
     const kind = LOCKFILE_KINDS[c.path.split("/").pop()!];
     if (kind) lockfiles.push({ path: c.path, kind, sha256: sha256Hex(body), size: c.size });
   }
-  excluded.sort((a, b) => cmp(a.path, b.path));
+  excluded.sort((a, b) => cmpCodeUnit(a.path, b.path));
   const lockfile_manifest_sha256 = sha256Hex(canonicalJson(lockfiles));
   const repo_sha256 = sha256Hex(
     canonicalJson({ v: "bp-ingest-repo/1", repo_id, commit_sha, tree_sha, max_file_bytes: maxFileBytes, files, excluded, lockfiles }),

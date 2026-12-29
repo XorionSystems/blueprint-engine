@@ -80,10 +80,13 @@ describe("closure hash", () => {
     });
   }
 
-  test("stable on irrelevant argv (-o/-c/-W) and unrelated repo files", () => {
+  test("stable on irrelevant argv (-o/-c/-W/-g) and unrelated repo files; changes on -O* and -Wl,*", () => {
     const i = base();
-    const same = computeClosureHash({ ...i, argv: [...i.argv, "-Wall", "-O2"] });
+    const same = computeClosureHash({ ...i, argv: [...i.argv, "-Wall", "-Wextra", "-g"] });
     expect(same.closure_hash).toBe(ref.closure_hash);
+    // -O* defines __OPTIMIZE__ / activates _FORTIFY_SOURCE and -Wl,* affects symbol visibility (W3E-02)
+    expect(computeClosureHash({ ...i, argv: [...i.argv, "-O2"] }).closure_hash).not.toBe(ref.closure_hash);
+    expect(computeClosureHash({ ...i, argv: [...i.argv, "-Wl,-Bsymbolic"] }).closure_hash).not.toBe(ref.closure_hash);
     // unrelated file is not part of transitiveFiles -> hash unchanged, tier REPO_MOVED_CLOSURE_CLEAN
     const tier = classifyStaleness(
       { closure_hash: ref.closure_hash, git_commit_sha: "c1" },

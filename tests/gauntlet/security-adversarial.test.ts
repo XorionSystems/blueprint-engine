@@ -121,10 +121,10 @@ describe("Phase 5 Gauntlet — Security & Adversarial Corpus", () => {
       expect(raw.slice(0, 350)).toContain("CLOSURE_INCOMPLETE_UNVERIFIED");
       expect(raw.slice(0, 350)).toContain("money");
       expect(raw.slice(0, 350)).toContain("auth");
-      // Spoof attempt is audited as DENIED and ZERO overrides are granted!
-      const granted = (auditLog as Array<{ granted?: boolean }>).filter((e) => e.granted === true);
+      // Spoof attempt is audited as REJECTED and ZERO overrides are granted!
+      const granted = (auditLog as Array<{ kind?: string }>).filter((e) => e.kind === "GRANTED");
       expect(granted.length).toBe(0);
-      expect(auditLog.length).toBeGreaterThanOrEqual(1);
+      expect((auditLog as Array<{ kind?: string }>).some((e) => e.kind === "REJECTED")).toBe(true);
     } finally {
       srv.stop(true);
     }

@@ -66,28 +66,74 @@ export function detectNegationBoundary(verbatimQuote: string, contextWindow: str
   return NEGATION_PATTERNS.some((re) => re.test(outside));
 }
 
+function parseIpv4Quad(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => (/^(0|[1-9]\d{0,2})$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return null;
+  return nums as [number, number, number, number];
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const q = parseIpv4Quad(ip);
+  if (!q) return false;
+  const [a, b] = q;
+  return (
+    a === 0 || // 0.0.0.0/8 ("this" network)
+    a === 10 || // 10.0.0.0/8 RFC 1918
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT RFC 6598
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local / cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC 1918
+    (a === 192 && b === 168) || // 192.168.0.0/16 RFC 1918
+    (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmark
+    a >= 224 // multicast + reserved
+  );
+}
+
+function isPrivateOrReservedIpv6(host: string): boolean {
+  if (!host.includes(":")) return false;
+  const h = host.toLowerCase();
+  if (h === "::" || h === "::1") return true;
+  // Unique Local Addresses fc00::/7 (fc.. or fd.. with colon — never collides with fdic.gov / fc2.com!)
+  if (/^f[cd][0-9a-f]{2}:/.test(h)) return true;
+  // Link-local fe80::/10 (fe80..febf)
+  if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
+  // IPv4-mapped IPv6 (::ffff:127.0.0.1 or normalized ::ffff:7f00:1)
+  if (h.startsWith("::ffff:")) {
+    const tail = h.slice("::ffff:".length);
+    if (tail.includes(".")) return isPrivateOrReservedIpv4(tail);
+    const hexParts = tail.split(":");
+    if (hexParts.length === 2) {
+      const hi = Number.parseInt(hexParts[0]!, 16);
+      const lo = Number.parseInt(hexParts[1]!, 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isPrivateOrReservedIpv4(ipv4);
+      }
+    }
+    return true; // fail closed on unparseable v4-mapped IPv6
+  }
+  return false;
+}
+
 function isSafePublicHttpsUrl(u: string): boolean {
   try {
     const parsed = new URL(u);
     if (parsed.protocol !== "https:") return false;
     // Reject embedded credentials (`https://user:pass@...`)
     if (parsed.username || parsed.password) return false;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    // Reject loopback, private IPv4/IPv6, link-local / cloud metadata IPs
-    if (
-      host === "localhost" ||
-      host === "::1" ||
-      host.startsWith("127.") ||
-      host.startsWith("10.") ||
-      host.startsWith("169.254.") ||
-      host.startsWith("192.168.") ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      host.startsWith("fe80:")
-    ) {
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const host = rawHost.replace(/\.+$/, ""); // strip trailing root dot (e.g. localhost.)
+    if (!host) return false;
+    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
       return false;
     }
+    if (isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) {
+      return false;
+    }
+    // Reject bare single-label hostnames without dots (except IPv6 handled above)
+    if (!host.includes(":") && !host.includes(".")) return false;
     return true;
   } catch {
     return false;

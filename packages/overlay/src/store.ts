@@ -97,8 +97,12 @@ export class OverlayStore {
     logicalNodeId: string,
     lease: Omit<VerificationLease, "lease_id" | "logical_node_id" | "created_seq">,
   ): VerificationLease {
-    if (!this.nodes.has(logicalNodeId)) {
+    const existing = this.nodes.get(logicalNodeId);
+    if (!existing) {
       throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
+    }
+    if (existing.dep_closure_sha !== lease.dep_closure_sha) {
+      throw new Error(`LEASE_CLOSURE_MISMATCH: node=${existing.dep_closure_sha} lease=${lease.dep_closure_sha}`);
     }
     this.logicalSeq += 1;
     const record: VerificationLease = {
@@ -119,10 +123,25 @@ export class OverlayStore {
    * Any transitive dependency in RETRACTED_* or TAINTED_PENDING_REVERIFY marks the new node tainted before commit.
    */
   ingestNode(input: IngestNodeInput, actorId: string): OverlayNode {
+    const prev = this.nodes.get(input.logical_node_id);
+    if (prev && prev.state === "RETRACTED_NO_REPLACEMENT") {
+      throw new Error(`CANNOT_RESURRECT_RETRACTED_NODE: ${input.logical_node_id}`);
+    }
+    const contentChanged =
+      prev !== undefined &&
+      (prev.canonical_sha256 !== input.canonical_sha256 || prev.dep_closure_sha !== input.dep_closure_sha);
+
     let initialState: TrustState = input.closure_complete ? "FRESH" : "CLOSURE_INCOMPLETE_UNVERIFIED";
 
     if (input.closure_complete && this.hasTaintedOrRetractedAncestor(input.deps.map((d) => d.to_node_id))) {
       initialState = "TAINTED_PENDING_REVERIFY";
+    }
+    // W3-C V-04 / W3-E W3E-14 parity with PgOverlayStore: never launder expired leases or disputes/holds to FRESH!
+    if (prev && initialState === "FRESH") {
+      const prevEff = this.getEffectiveState(input.logical_node_id);
+      if (prevEff === "LEASE_EXPIRED_UNVERIFIED" || prevEff === "DISPUTED" || prevEff === "PROVISIONAL_HOLD") {
+        initialState = prevEff;
+      }
     }
 
     this.logicalSeq += 1;
@@ -168,6 +187,27 @@ export class OverlayStore {
       this.reverseDeps.set(dep.to_node_id, rev);
     }
     this.forwardDeps.set(node.logical_node_id, depsSet);
+
+    // Parity with PgOverlayStore: if an existing node's content/closure changed, reverse-taint dependents.
+    if (contentChanged) {
+      const q: string[] = [node.logical_node_id];
+      const seen = new Set<string>([node.logical_node_id]);
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        const callers = this.reverseDeps.get(cur);
+        if (!callers) continue;
+        for (const callerId of callers) {
+          if (seen.has(callerId)) continue;
+          seen.add(callerId);
+          const caller = this.nodes.get(callerId);
+          if (caller && caller.state !== "RETRACTED_NO_REPLACEMENT") {
+            caller.state = "TAINTED_PENDING_REVERIFY";
+            caller.overlay_seq = this.logicalSeq;
+          }
+          q.push(callerId);
+        }
+      }
+    }
 
     this.events.push({
       event_seq: this.logicalSeq,

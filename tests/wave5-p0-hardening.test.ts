@@ -1,0 +1,464 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SQL } from "bun";
+import { computeClosureHash } from "../forge/truth1-static/closure-hash.ts";
+import { isAllowedClangBinary, stripPch } from "../forge/truth1-static/scip-clang-adapter.ts";
+import { ingestSanitizerLog } from "../forge/truth2-traces/adapters.ts";
+import { normalizeSqlShape, scrubLiteral } from "../forge/truth2-traces/sanitizer.ts";
+import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
+import { renderDecisionCardHtml, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
+import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
+import { FetchTicketLimiter, evaluateProvisionalHoldTrigger, registrableDomain, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
+import { S2QuarantineBroker } from "../packages/grounding/src/s2-exa-broker.ts";
+import { runBpIngest } from "../packages/ingest/src/cli.ts";
+import { checkSqliteVersionFloor, ingestPostgresSchema } from "../packages/ingest/src/db-intake.ts";
+import { ingestGitRepo } from "../packages/ingest/src/repo-intake.ts";
+import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
+import { OverlayStore } from "../packages/overlay/src/store.ts";
+import { rankEligibleCandidates } from "../packages/query-plane/src/envelope.ts";
+import { HybridRetriever } from "../packages/query-plane/src/retriever.ts";
+import { handleQueryPlaneRequest } from "../packages/query-plane/src/server.ts";
+import { canonicalJson, cmpCodeUnit, hasBidiOrControl, stripControlAndBidi } from "../packages/shared/src/canonical.ts";
+import { auditNoPublicDatabaseGrants, provisionTenant, teardownTenant } from "../packages/tenancy/src/db-per-tenant.ts";
+
+const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
+const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_fact_index";
+const ADMIN_URL = process.env.BP_TEST_ADMIN_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/postgres";
+
+const tmps: string[] = [];
+const mkTmp = () => {
+  const d = mkdtempSync(join(tmpdir(), "bp-w5-p0-"));
+  tmps.push(d);
+  return d;
+};
+afterAll(() => tmps.forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs", () => {
+  test("RFC 8785 JCS canonicalJson omits undefined, normalizes -0, rejects NaN/Infinity, sorts by UTF-16 code unit", () => {
+    expect(canonicalJson({ b: 1, a: -0, undef: undefined })).toBe('{"a":0,"b":1}');
+    expect(canonicalJson([1, undefined, -0])).toBe("[1,null,0]");
+    expect(() => canonicalJson({ x: Number.NaN })).toThrow(/NON_FINITE_JCS_NUMBER/);
+    expect(() => canonicalJson({ x: Number.POSITIVE_INFINITY })).toThrow(/NON_FINITE_JCS_NUMBER/);
+    expect(cmpCodeUnit("Z", "a")).toBeLessThan(0);
+    // rankEligibleCandidates tie-breaks deterministically by id
+    const ranked = rankEligibleCandidates([
+      { id: "z-node", is_confirmed: true, state: "FRESH", score: 0.5 },
+      { id: "a-node", is_confirmed: true, state: "FRESH", score: 0.5 },
+    ]);
+    expect(ranked.map((r) => r.id)).toEqual(["a-node", "z-node"]);
+  });
+
+  test("S2 SSRF guard allows legitimate fc*/fd* public domains and blocks IPv4-mapped IPv6, CGNAT, 0.0.0.0, localhost.", () => {
+    const broker = new S2QuarantineBroker();
+    const base = {
+      verbatim_quote: "quote",
+      context_window: "some quote context",
+      dom_anchor: "#a",
+      snapshot: "<html>ok</html>",
+      redirect_chain: [] as string[],
+      fetched_at: "2026-12-29T00:00:00Z",
+    };
+    // Regression: fdic.gov and fc2.com were previously falsely blocked by host.startsWith("fd"/"fc")!
+    expect(() => broker.ingest({ ...base, canonical_url: "https://fdic.gov/advisory" })).not.toThrow();
+    expect(() => broker.ingest({ ...base, canonical_url: "https://fc2.com/docs" })).not.toThrow();
+    // SSRF bypass vectors MUST be rejected:
+    for (const bad of [
+      "https://[::ffff:127.0.0.1]/secret",
+      "https://[::ffff:169.254.169.254]/latest/meta-data",
+      "https://[::ffff:10.0.0.1]/admin",
+      "https://[::]/x",
+      "https://[fc00::1]/x",
+      "https://[fd12:3456::1]/x",
+      "https://[fe80::1]/x",
+      "https://0.0.0.0/x",
+      "https://100.64.0.1/x",
+      "https://localhost./x",
+      "https://sub.localhost/x",
+      "https://metadata.internal/x",
+      "https://intranet/x",
+    ]) {
+      expect(() => broker.ingest({ ...base, canonical_url: bad }), bad).toThrow(/S2_BAD_CANONICAL_URL/);
+    }
+  });
+
+  test("PSL registrableDomain handles private hosting suffixes, multi-part TLDs, wildcards & exceptions; SemVer rejects leading zeros", () => {
+    // Subdomain Sybil on same org still collapses to 1 origin
+    expect(registrableDomain("a.evil.co.nz")).toBe("evil.co.nz");
+    expect(registrableDomain("b.evil.co.nz")).toBe("evil.co.nz");
+    expect(
+      evaluateProvisionalHoldTrigger({
+        tier: "S2_WEB_DISCOVERY",
+        authenticatedHuman: false,
+        independentOriginDomains: ["a.evil.co.nz", "b.evil.co.nz"],
+      }),
+    ).toBe("WARN_ONLY");
+    // Free-hosting Sybil defense (W3-C catch!): attacker1.github.io & attacker2.github.io collapse to github.io
+    // so ONE attacker cannot create 2 free Pages/Vercel accounts to forge a PAUSE_CONSUMERS DoS quorum!
+    expect(registrableDomain("alice.github.io")).toBe("github.io");
+    expect(registrableDomain("bob.github.io")).toBe("github.io");
+    expect(registrableDomain("app.vercel.app")).toBe("vercel.app");
+    expect(registrableDomain("evil.com:443")).toBe("evil.com");
+    expect(
+      evaluateProvisionalHoldTrigger({
+        tier: "S2_WEB_DISCOVERY",
+        authenticatedHuman: false,
+        independentOriginDomains: ["attacker1.github.io", "attacker2.github.io"],
+      }),
+    ).toBe("WARN_ONLY");
+    expect(
+      evaluateProvisionalHoldTrigger({
+        tier: "S2_WEB_DISCOVERY",
+        authenticatedHuman: false,
+        independentOriginDomains: ["evil.com", "evil.com:443"],
+      }),
+    ).toBe("WARN_ONLY");
+    // Wildcard (*.ck) and exception (!www.ck)
+    expect(registrableDomain("a.b.ck")).toBe("a.b.ck");
+    expect(registrableDomain("b.ck")).toBeNull();
+    expect(registrableDomain("www.ck")).toBe("www.ck");
+    // Cross-tenant FetchTicketLimiter isolation (W3-C V-13)
+    const lim = new FetchTicketLimiter(1, 5);
+    expect(lim.request({ tenantId: "tenantA", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1" })).toBe("ALLOW");
+    expect(lim.request({ tenantId: "tenantB", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1" })).toBe("ALLOW");
+    // Strict SemVer 2.0.0 rejects leading zeros
+    expect(() => resolveMaxOfMinFixes("01.0.0", ["1.0.1"])).toThrow(/INVALID_SEMVER/);
+    expect(() => resolveMaxOfMinFixes("1.0.0", ["1.02.0"])).toThrow(/INVALID_SEMVER/);
+    expect(() => resolveMaxOfMinFixes("1.0.0", ["1.0.1-01"])).toThrow(/INVALID_SEMVER/);
+    expect(resolveMaxOfMinFixes("1.0.0", ["1.0.1-0", "1.0.1-alpha.1"])?.targetVersion).toBe("1.0.1-alpha.1");
+    // Withdrawn SQLite pre-release suffix rejected (W3-C V-12)
+    expect(checkSqliteVersionFloor("3.52.0-rc1").ok).toBe(false);
+  });
+
+  test("W3-C V-01/V-08 & W3-E W3E-02/14: compiler allowlist, quoted/$$ secret scrubbing, -O/-Wl closure, and lease-erasure-to-FRESH block", () => {
+    // Reject untrusted /tmp clang binary and -fplugin / --config / -Xclang -load
+    expect(isAllowedClangBinary("/tmp/attacker/clang++")).toBe(false);
+    expect(isAllowedClangBinary("clang++")).toBe(true);
+    expect(isAllowedClangBinary("/usr/bin/clang++")).toBe(true);
+    const pch = stripPch(
+      [{ directory: "/repo", file: "a.cpp", arguments: ["clang++", "-fplugin=/tmp/evil.so", "-Xclang", "-load", "/tmp/evil.so", "--config=/tmp/evil.cfg", "-c", "a.cpp"] }],
+      { projectRoot: "/repo" },
+    );
+    expect(pch.report.problems.some((p) => p.includes("UNSAFE_COMPILER_FLAG"))).toBe(true);
+    expect(pch.entries[0]!.arguments!.join(" ")).not.toContain("/tmp/evil.so");
+    expect(pch.entries[0]!.arguments!.join(" ")).not.toContain("/tmp/evil.cfg");
+
+    // Quoted & JSON & PG $$ secrets scrubbed; sanitizer logs scrubbed BEFORE slicing
+    const q1 = scrubLiteral('{"secret": "myTopSecretValue123"} password="pwValue456" Bearer%20abc123456');
+    expect(q1.value).not.toContain("myTopSecretValue123");
+    expect(q1.value).not.toContain("pwValue456");
+    expect(q1.value).not.toContain("abc123456");
+    const sqlDollar = normalizeSqlShape("SELECT * FROM users WHERE note = $tag$alice@corp.example$tag$");
+    expect(sqlDollar.shape).not.toContain("alice@corp.example");
+    const san = ingestSanitizerLog("svc", "AddressSanitizer: heap-buffer-overflow " + "x".repeat(40) + " sk_" + "live_" + "1234567890abcdef");
+    expect(san.edges[0]!.target_shape).not.toContain("1234567890");
+
+    // closure-hash retains -O* and -Wl,* flags
+    const baseCl = computeClosureHash({
+      argv: ["-std=c++23", "-O2", "-Wl,-Bsymbolic"],
+      transitiveFiles: { "a.cpp": "int f(){return 1;}" },
+      compilerDigest: "c", sysrootDigest: "s", targetTriple: "t", indexerVersion: "i",
+      linkerDigest: "l", scopedDepClosureDigest: "d", scopedCodegenDigest: "g", scopedEnvHash: "e",
+    });
+    const o0Cl = computeClosureHash({
+      argv: ["-std=c++23", "-O0", "-Wl,-flat_namespace"],
+      transitiveFiles: { "a.cpp": "int f(){return 1;}" },
+      compilerDigest: "c", sysrootDigest: "s", targetTriple: "t", indexerVersion: "i",
+      linkerDigest: "l", scopedDepClosureDigest: "d", scopedCodegenDigest: "g", scopedEnvHash: "e",
+    });
+    expect(baseCl.closure_hash).not.toBe(o0Cl.closure_hash);
+
+    // Lease-Erasure-to-FRESH blocked in OverlayStore (W3-C V-04 / W3-E W3E-14)
+    let t = 1_000;
+    const os = new OverlayStore(() => t);
+    const nBase = {
+      logical_node_id: "exp-node",
+      repo_id: "r",
+      git_commit_sha: "c1",
+      dep_closure_sha: "cl-1",
+      ir_schema_version: "1.0.0",
+      canonical_sha256: `sha256:${"a".repeat(64)}`,
+      is_confirmed: true,
+      source_time: "2026-12-29T00:00:00Z",
+      deps: [],
+      closure_complete: true,
+    };
+    os.ingestNode(nBase, "a");
+    os.attachLease("exp-node", {
+      level: "STATIC_VERIFIED",
+      isolation: "TARGET_VM_ISOLATED",
+      toolchain_sha: "t",
+      env_hw_profile_sha: "h",
+      dep_closure_sha: "cl-1",
+      expires_at_ms: 1_500,
+    });
+    t = 2_000; // lease is now EXPIRED!
+    expect(os.getEffectiveState("exp-node")).toBe("LEASE_EXPIRED_UNVERIFIED");
+    // Re-ingest with new unverified dep_closure_sha MUST NOT launder back to FRESH!
+    const reing = os.ingestNode({ ...nBase, dep_closure_sha: "cl-2" }, "a");
+    expect(reing.state).toBe("LEASE_EXPIRED_UNVERIFIED");
+  });
+
+  test("Query Plane blocks non-loopback Origin / Origin: null (CSRF) and rejects invalid UTF-8 with 400", async () => {
+    const store = new OverlayStore();
+    const retriever = new HybridRetriever(store);
+    const deps = { retriever };
+
+    for (const origin of ["https://evil.example", "http://127.0.0.1.evil.test", "null", "file:///"]) {
+      const res = await handleQueryPlaneRequest(
+        deps,
+        new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin } }),
+      );
+      expect(res.status).toBe(403);
+      expect(await res.text()).toContain("FORBIDDEN_ORIGIN");
+    }
+    // Loopback Origin is allowed
+    const okRes = await handleQueryPlaneRequest(
+      deps,
+      new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin: "http://localhost:3000" } }),
+    );
+    expect(okRes.status).toBe(200);
+
+    // Invalid UTF-8 bytes fail closed with 400 INVALID_UTF8 instead of silent U+FFFD replacement
+    const badUtf8 = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
+    const utf8Res = await handleQueryPlaneRequest(
+      deps,
+      new Request("http://127.0.0.1/v1/search", {
+        method: "POST",
+        headers: { host: "127.0.0.1:8080", "content-type": "application/json" },
+        body: badUtf8,
+      }),
+    );
+    expect(utf8Res.status).toBe(400);
+    expect(await utf8Res.text()).toContain("INVALID_UTF8");
+  });
+
+  test("Decision Card renderer strips Unicode Bidi (CVE-2021-42574) and ANSI terminal escape sequences", () => {
+    const trojan = "safe\u202Egnirts\x1B[31mRED\x1B[0m\u2066hidden\u2069";
+    expect(hasBidiOrControl(trojan)).toBe(true);
+    expect(stripControlAndBidi(trojan)).toBe("safegnirtsREDhidden");
+
+    const card = buildDecisionCard({
+      decision_id: `dec-${trojan}`,
+      reviewer_id: "carter",
+      ir_schema_version: "1.0.0",
+      canonical_contract_bytes: "{}",
+      risk: "R3",
+      touched_fields: ["auth"],
+      rendered_layer1_risks: ["auth"],
+      critic_model_family: "claude",
+      independent_family: true,
+      options: [
+        { option_id: "sq", title: `SQ ${trojan}`, one_line_impact: trojan, kill_criterion: "k", worst_downside: trojan, steelman_against: trojan, is_status_quo: true },
+        { option_id: "opt", title: "Apply", one_line_impact: "ok", kill_criterion: "k", worst_downside: "w", steelman_against: "s" },
+      ],
+    });
+    const md = renderDecisionCardMarkdown(card);
+    const html = renderDecisionCardHtml(card);
+    expect(hasBidiOrControl(md)).toBe(false);
+    expect(hasBidiOrControl(html)).toBe(false);
+    expect(md).not.toContain("\x1B");
+    expect(html).not.toContain("\u202E");
+  });
+
+  test("repo-intake neutralizes hostile .git/config fsmonitor and excludes symlinks, LFS pointers, and bidi paths", () => {
+    const dir = mkTmp();
+    const pwnFile = join(dir, "pwned.marker");
+    const sh = (...a: string[]) => {
+      const r = spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+      expect(r.status).toBe(0);
+    };
+    sh("init", "-q");
+    writeFileSync(join(dir, "good.ts"), "export const ok = true;\n");
+    writeFileSync(join(dir, "weights.bin"), "version https://git-lfs.github.com/spec/v1\noid sha256:" + "a".repeat(64) + "\nsize 9999\n");
+    symlinkSync("/etc/hosts", join(dir, "escape-link"));
+    sh("add", "good.ts", "weights.bin", "escape-link");
+    sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "hostile");
+    // Now plant hostile git config AFTER commit so only ingestGitRepo could trigger it:
+    sh("config", "core.fsmonitor", `touch ${pwnFile}`);
+    expect(existsSync(pwnFile)).toBe(false);
+
+    const repo = ingestGitRepo(dir);
+    expect(existsSync(pwnFile)).toBe(false);
+    expect(repo.files.map((f) => f.path)).toEqual(["good.ts"]);
+    const reasons = Object.fromEntries(repo.excluded.map((e) => [e.path, e.reason]));
+    expect(reasons["escape-link"]).toBe("SYMLINK");
+    expect(reasons["weights.bin"]).toBe("LFS_POINTER");
+  });
+
+  test("OverlayStore matches PgOverlayStore parity on retract resurrection, re-ingest taint, and lease closure mismatch", () => {
+    const s = new OverlayStore();
+    const base = {
+      logical_node_id: "root",
+      repo_id: "r",
+      git_commit_sha: "c1",
+      dep_closure_sha: "cl1",
+      ir_schema_version: "1.0.0",
+      canonical_sha256: `sha256:${"a".repeat(64)}`,
+      is_confirmed: true,
+      source_time: "2026-12-29T00:00:00Z",
+      deps: [],
+      closure_complete: true,
+    };
+    s.ingestNode(base, "a");
+    s.ingestNode({ ...base, logical_node_id: "child", deps: [{ to_node_id: "root", precision: "COMPILER_EXACT" }] }, "a");
+    expect(() =>
+      s.attachLease("root", {
+        level: "STATIC_VERIFIED",
+        isolation: "TARGET_VM_ISOLATED",
+        toolchain_sha: "t",
+        env_hw_profile_sha: "h",
+        dep_closure_sha: "WRONG",
+        expires_at_ms: Date.now() + 60_000,
+      }),
+    ).toThrow(/LEASE_CLOSURE_MISMATCH/);
+
+    // Modifying root content must reverse-taint child
+    s.ingestNode({ ...base, canonical_sha256: `sha256:${"b".repeat(64)}` }, "a");
+    expect(s.getEffectiveState("child")).toBe("TAINTED_PENDING_REVERIFY");
+
+    // Retracting without replacement must forbid silent resurrection
+    s.retractError("root", "a", null);
+    expect(() => s.ingestNode(base, "a")).toThrow(/CANNOT_RESURRECT_RETRACTED_NODE/);
+  });
+
+  test("bp-ingest envelope conforms strictly to schemas/envelope.schema.json (semver ir_schema_version + bp://handle/ prefix)", async () => {
+    const dir = mkTmp();
+    const sh = (...a: string[]) => expect(spawnSync("git", a, { cwd: dir }).status).toBe(0);
+    sh("init", "-q");
+    writeFileSync(join(dir, "index.ts"), "export const x = 1;\n");
+    sh("add", "index.ts");
+    sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init");
+
+    const bundle = await runBpIngest({ repoRoot: dir });
+    const env = JSON.parse(bundle.envelope);
+    expect(env._prefix.ir_schema_version).toMatch(/^\d+\.\d+\.\d+$/);
+    for (const v of Object.values(env.handles)) {
+      expect(String(v)).toMatch(/^bp:\/\/handle\//);
+    }
+  });
+
+  test("PG16: db-intake uses pg_catalog only (zero information_schema) and exposes convalidated/indisvalid/tgenabled", async () => {
+    const schema = await ingestPostgresSchema(OVERLAY_URL);
+    for (const q of schema.queries_executed) {
+      expect(q).not.toMatch(/\b(?:FROM|JOIN)\s+information_schema\./i);
+    }
+    expect(schema.columns.length).toBeGreaterThan(20);
+    expect((schema.constraints[0] as Record<string, unknown>).is_validated).toBeDefined();
+    expect((schema.indexes[0] as Record<string, unknown>).is_valid).toBeDefined();
+  });
+
+  test("PG16: semanticBlastRadius handles 20-layer diamond graph (2^20 paths) in O(V+E) < 500ms", async () => {
+    const factIdx = new PgFactIndex(FACT_URL);
+    try {
+      const nodes: Array<{
+        logical_node_id: string;
+        file_path: string;
+        symbol_name: string;
+        dep_closure_sha: string;
+        ir_schema_version: string;
+        canonical_sha256: string;
+        summary_text: string;
+        handles: Record<string, string>;
+      }> = [];
+      const edges: Array<{ from_node_id: string; to_node_id: string; edge_kind: string; precision_tier: "COMPILER_EXACT" }> = [];
+      const mkNode = (id: string) => ({
+        logical_node_id: id,
+        file_path: `${id}.ts`,
+        symbol_name: id,
+        dep_closure_sha: "cl",
+        ir_schema_version: "1.0.0",
+        canonical_sha256: `sha256:${"a".repeat(64)}`,
+        summary_text: id,
+        handles: {},
+      });
+      nodes.push(mkNode("d0"));
+      let prev = ["d0"];
+      for (let layer = 1; layer <= 20; layer++) {
+        const a = `d${layer}_a`;
+        const b = `d${layer}_b`;
+        nodes.push(mkNode(a), mkNode(b));
+        for (const p of prev) {
+          edges.push(
+            { from_node_id: a, to_node_id: p, edge_kind: "DEPENDS_ON", precision_tier: "COMPILER_EXACT" },
+            { from_node_id: b, to_node_id: p, edge_kind: "DEPENDS_ON", precision_tier: "COMPILER_EXACT" },
+          );
+        }
+        prev = [a, b];
+      }
+      await factIdx.rebuildFromSnapshots([
+        { snapshot_id: "diamond20", repo_id: "r", git_commit_sha: "c", tree_sha: "t", nodes, edges },
+      ]);
+      const t0 = performance.now();
+      const blast = await factIdx.semanticBlastRadius("d0", 25);
+      const elapsed = performance.now() - t0;
+      expect(blast.length).toBe(40);
+      expect(elapsed).toBeLessThan(500);
+    } finally {
+      await factIdx.close();
+    }
+  });
+
+  test("PG16: tenant provisioning enforces CONNECTION LIMIT 8, statement_timeout, temp_file_limit, and zero PUBLIC DB grants", async () => {
+    const root = mkTmp();
+    try {
+      const t = await provisionTenant(ADMIN_URL, "w5_quota", { workspaceRoot: root });
+      const adm = new SQL(ADMIN_URL);
+      try {
+        const [r] = (await adm`SELECT rolconnlimit, rolconfig FROM pg_roles WHERE rolname = ${t.role}`) as Array<{
+          rolconnlimit: number;
+          rolconfig: string[] | null;
+        }>;
+        expect(r!.rolconnlimit).toBe(8);
+        expect(r!.rolconfig ?? []).toContain("statement_timeout=15s");
+        expect(r!.rolconfig ?? []).toContain("temp_file_limit=512MB");
+      } finally {
+        await adm.close();
+      }
+      const leaks = await auditNoPublicDatabaseGrants(ADMIN_URL);
+      expect(leaks).toEqual([]);
+    } finally {
+      await teardownTenant(ADMIN_URL, "w5_quota", { workspaceRoot: root }).catch(() => {});
+    }
+  }, 30_000);
+
+  test("PG16: PgOverlayStore lease expiry uses clock_timestamp() (live wall-clock check works cleanly)", async () => {
+    const store = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
+    const admin = new SQL(OVERLAY_URL);
+    try {
+      await admin`TRUNCATE TABLE decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events CASCADE`;
+      await admin`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid() WHERE id = 1`;
+      await store.ingestNode(
+        {
+          logical_node_id: "clock-test-node",
+          repo_id: "r",
+          git_commit_sha: "c1",
+          dep_closure_sha: "cl-clock",
+          ir_schema_version: "1.0.0",
+          canonical_sha256: `sha256:${"e".repeat(64)}`,
+          is_confirmed: true,
+          source_time: "2026-12-29T00:00:00Z",
+          deps: [],
+          closure_complete: true,
+        },
+        "test",
+      );
+      const exp = new Date(Date.now() + 150).toISOString();
+      await store.attachLease("clock-test-node", {
+        level: "STATIC_VERIFIED",
+        isolation: "TARGET_VM_ISOLATED",
+        toolchain_sha: "t",
+        env_hw_profile_sha: "h",
+        dep_closure_sha: "cl-clock",
+        expires_at_iso: exp,
+      });
+      await Bun.sleep(220);
+      expect(await store.getEffectiveState("clock-test-node")).toBe("LEASE_EXPIRED_UNVERIFIED");
+    } finally {
+      await admin.close();
+      await store.close();
+    }
+  });
+});

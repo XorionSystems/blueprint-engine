@@ -1,5 +1,6 @@
 import type { NonOmittableRisk, OverlayCursor, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
+import { cmpCodeUnit } from "../../shared/src/canonical.ts";
 
 export interface CanonicalEnvelope {
   _prefix: {
@@ -75,15 +76,15 @@ export function serializePrefixSafeEnvelope(env: CanonicalEnvelope): string {
       contract_sha256: env._prefix.contract_sha256,
       ir_schema_version: env._prefix.ir_schema_version,
       freshness_state: env._prefix.freshness_state,
-      taint_flags: [...env._prefix.taint_flags].sort(),
-      non_omittable_risks: [...env._prefix.non_omittable_risks].sort(),
-      drift_flags: [...env._prefix.drift_flags].sort(),
+      taint_flags: [...env._prefix.taint_flags].sort(cmpCodeUnit),
+      non_omittable_risks: [...env._prefix.non_omittable_risks].sort(cmpCodeUnit),
+      drift_flags: [...env._prefix.drift_flags].sort(cmpCodeUnit),
       omitted_sections_count: env._prefix.omitted_sections_count,
       retrieval_precedence: "CONFIRMED_FIRST" as const,
-      advisory_headers: [...env._prefix.advisory_headers].sort(),
+      advisory_headers: [...env._prefix.advisory_headers].sort(cmpCodeUnit),
     },
     summary: env.summary,
-    handles: Object.fromEntries(Object.entries(env.handles).sort(([a], [b]) => a.localeCompare(b))),
+    handles: Object.fromEntries(Object.entries(env.handles).sort(([a], [b]) => cmpCodeUnit(a, b))),
   };
   return JSON.stringify(ordered);
 }
@@ -105,6 +106,7 @@ export function rankEligibleCandidates(candidates: ReadonlyArray<RetrievalCandid
     .slice()
     .sort((a, b) => {
       if (a.is_confirmed !== b.is_confirmed) return a.is_confirmed ? -1 : 1;
-      return b.score - a.score;
+      if (b.score !== a.score) return b.score - a.score;
+      return cmpCodeUnit(a.id, b.id);
     });
 }
