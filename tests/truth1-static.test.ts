@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { evaluateNonPassReceipt } from "../packages/overlay/src/store.ts";
+import { evaluateNonPassReceipt } from "../packages/shared/src/receipt-policy.ts";
 import {
   CLOSURE_HASH_FIELDS,
   classifyStaleness,
@@ -200,12 +200,12 @@ describe("PCH-disabled compile_commands preset", () => {
 });
 
 describe("scip-clang adapter fail-closed", () => {
-  test("absent binary => SCIP_CLANG_NOT_INSTALLED, never COMPILER_EXACT", () => {
+  test("absent binary => SCIP_CLANG_NOT_INSTALLED, never COMPILER_EXACT", async () => {
     const empty = mkdtempSync(join(tmp, "path-"));
     const det = detectScipClang(empty);
     expect(det.status).toBe("SCIP_CLANG_NOT_INSTALLED");
     expect(det.precision_tier).toBe("LEXICAL_CANDIDATE");
-    const run = runScipClang(tmp, join(tmp, "compile_commands.json"), empty);
+    const run = await runScipClang(tmp, join(tmp, "compile_commands.json"), empty);
     expect(run.status).toBe("SCIP_CLANG_NOT_INSTALLED");
     expect(run.precision_tier).toBe("LEXICAL_CANDIDATE");
   });
@@ -245,8 +245,8 @@ describe("real clang++ ABI extractor", () => {
     ].join("\n"),
   );
 
-  test("extracts headers, records, functions and cache-line warnings from live clang", () => {
-    const r = extractWithClang({ file: src, cwd: tmp, std: "c++23" });
+  test("extracts headers, records, functions and cache-line warnings from live clang", async () => {
+    const r = await extractWithClang({ file: src, cwd: tmp, std: "c++23" });
     expect(r.diagnostics).toBe("");
     expect(r.ok).toBe(true);
     expect(r.precision_tier).toBe("COMPILER_EXACT");
@@ -270,10 +270,10 @@ describe("real clang++ ABI extractor", () => {
     expect(CACHE_LINE_TARGETS).toEqual({ M4: 128, GB10: 64 });
   });
 
-  test("broken TU is not reported as COMPILER_EXACT", () => {
+  test("broken TU is not reported as COMPILER_EXACT", async () => {
     const bad = join(tmp, "bad.cpp");
     writeFileSync(bad, "struct S { int a;\n");
-    const r = extractWithClang({ file: bad, cwd: tmp });
+    const r = await extractWithClang({ file: bad, cwd: tmp });
     expect(r.ok).toBe(false);
     expect(r.precision_tier).toBe("LEXICAL_CANDIDATE");
   });
@@ -332,7 +332,7 @@ describe("seam extractor", () => {
     expect(r.seams.some((s) => s.kind === "ENV_VAR" && s.name === "LITERAL")).toBe(true);
   });
 
-  test("critic regressions: lexer handles C++ digit separators, raw strings, JS template literals, multiline dlopen, extern C macros, Bun.env, .cu/.py", () => {
+  test("critic regressions: lexer handles C++ digit separators, raw strings, JS template literals, multiline dlopen, extern C macros, Bun.env, .cu/.py", async () => {
     const digitSep = computeClosureHash({
       argv: ["-std=c++23"],
       transitiveFiles: { "a.cpp": "int n = 1'000; void* h = dlopen(\"x.so\", 0);\n" },
@@ -463,13 +463,13 @@ describe("seam extractor", () => {
     }
 
     // extractWithClang blocks disallowed binaries & unsafe host path #include
-    const badBin = extractWithClang({ file: "a.cpp", clang: "/bin/sh" });
+    const badBin = await extractWithClang({ file: "a.cpp", clang: "/bin/sh" });
     expect(badBin.ok).toBe(false);
     expect(badBin.isolation_tier).toBe("HOST_CONFINED");
     expect(badBin.diagnostics).toContain("DISALLOWED_COMPILER_BINARY");
   });
 
-  test("critic regression: live clang++ preserves macro-defined structs and takes max() across multiple alignas", () => {
+  test("critic regression: live clang++ preserves macro-defined structs and takes max() across multiple alignas", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bp-clang-crit-"));
     try {
       const f = join(dir, "macro_align.cpp");
@@ -477,7 +477,7 @@ describe("seam extractor", () => {
         f,
         '#include <cstdint>\n#define DEF_S(N) struct alignas(64) N { uint64_t x; };\nDEF_S(FromMacro)\nstruct alignas(128) alignas(64) Multi { uint64_t a; };\n',
       );
-      const res = extractWithClang({ file: f, cwd: dir, projectRoot: dir });
+      const res = await extractWithClang({ file: f, cwd: dir, projectRoot: dir });
       expect(res.ok).toBe(true);
       expect(res.isolation_tier).toBe("HOST_CONFINED");
       const fromMacro = res.records.find((r) => r.name === "FromMacro");
@@ -490,7 +490,7 @@ describe("seam extractor", () => {
       // Unsafe #include "/etc/passwd" fails closed before invoking clang!
       const badFile = join(dir, "escape.cpp");
       writeFileSync(badFile, '#include "/etc/passwd"\n');
-      const blocked = extractWithClang({ file: badFile, cwd: dir, projectRoot: dir });
+      const blocked = await extractWithClang({ file: badFile, cwd: dir, projectRoot: dir });
       expect(blocked.ok).toBe(false);
       expect(blocked.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
     } finally {

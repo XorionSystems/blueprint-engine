@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SQL } from "bun";
@@ -11,16 +11,15 @@ import { normalizeSqlShape, scrubLiteral } from "../forge/truth2-traces/sanitize
 import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
 import { renderDecisionCardHtml, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
-import { FetchTicketLimiter, evaluateProvisionalHoldTrigger, registrableDomain, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
-import { ProvisionalHold } from "../packages/grounding/src/provisional-holds.ts";
-import { S2QuarantineBroker } from "../packages/grounding/src/s2-exa-broker.ts";
+import { PgFetchTicketLimiter, evaluateProvisionalHoldTrigger, registrableDomain, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
+import { PgProvisionalHoldStore, assertAuthorizedHuman, DEFAULT_ALLOWED_HUMAN_ACTORS } from "../packages/grounding/src/provisional-holds.ts";
+import { buildEvidenceEnvelope } from "../packages/grounding/src/s2-exa-broker.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { checkSqliteVersionFloor, ingestPostgresSchema } from "../packages/ingest/src/db-intake.ts";
 import { ingestGitRepo } from "../packages/ingest/src/repo-intake.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
-import { OverlayStore } from "../packages/overlay/src/store.ts";
 import { rankEligibleCandidates } from "../packages/query-plane/src/envelope.ts";
-import { HybridRetriever } from "../packages/query-plane/src/retriever.ts";
+import { PgQueryRetriever } from "../packages/query-plane/src/retriever.ts";
 import { handleQueryPlaneRequest } from "../packages/query-plane/src/server.ts";
 import { canonicalJson, cmpCodeUnit, hasBidiOrControl, stripControlAndBidi } from "../packages/shared/src/canonical.ts";
 import { auditNoPublicDatabaseGrants, provisionTenant, teardownTenant } from "../packages/tenancy/src/db-per-tenant.ts";
@@ -53,7 +52,6 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
   });
 
   test("S2 SSRF guard allows legitimate fc*/fd* public domains and blocks IPv4-mapped IPv6, CGNAT, 0.0.0.0, localhost.", () => {
-    const broker = new S2QuarantineBroker();
     const base = {
       verbatim_quote: "quote",
       context_window: "some quote context",
@@ -62,10 +60,8 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
       redirect_chain: [] as string[],
       fetched_at: "2026-12-29T00:00:00Z",
     };
-    // Regression: fdic.gov and fc2.com were previously falsely blocked by host.startsWith("fd"/"fc")!
-    expect(() => broker.ingest({ ...base, canonical_url: "https://fdic.gov/advisory" })).not.toThrow();
-    expect(() => broker.ingest({ ...base, canonical_url: "https://fc2.com/docs" })).not.toThrow();
-    // SSRF bypass vectors MUST be rejected:
+    expect(() => buildEvidenceEnvelope({ ...base, canonical_url: "https://fdic.gov/advisory" })).not.toThrow();
+    expect(() => buildEvidenceEnvelope({ ...base, canonical_url: "https://fc2.com/docs" })).not.toThrow();
     for (const bad of [
       "https://[::ffff:127.0.0.1]/secret",
       "https://[::ffff:169.254.169.254]/latest/meta-data",
@@ -81,11 +77,11 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
       "https://metadata.internal/x",
       "https://intranet/x",
     ]) {
-      expect(() => broker.ingest({ ...base, canonical_url: bad }), bad).toThrow(/S2_BAD_CANONICAL_URL/);
+      expect(() => buildEvidenceEnvelope({ ...base, canonical_url: bad }), bad).toThrow(/S2_BAD_CANONICAL_URL/);
     }
   });
 
-  test("PSL registrableDomain handles private hosting suffixes, multi-part TLDs, wildcards & exceptions; SemVer rejects leading zeros", () => {
+  test("PSL registrableDomain handles private hosting suffixes, multi-part TLDs, wildcards & exceptions; SemVer rejects leading zeros", async () => {
     // Subdomain Sybil on same org still collapses to 1 origin
     expect(registrableDomain("a.evil.co.nz")).toBe("evil.co.nz");
     expect(registrableDomain("b.evil.co.nz")).toBe("evil.co.nz");
@@ -96,8 +92,6 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
         independentOriginDomains: ["a.evil.co.nz", "b.evil.co.nz"],
       }),
     ).toBe("WARN_ONLY");
-    // Free-hosting Sybil defense (W3-C catch!): attacker1.github.io & attacker2.github.io collapse to github.io
-    // so ONE attacker cannot create 2 free Pages/Vercel accounts to forge a PAUSE_CONSUMERS DoS quorum!
     expect(registrableDomain("alice.github.io")).toBe("github.io");
     expect(registrableDomain("bob.github.io")).toBe("github.io");
     expect(registrableDomain("app.vercel.app")).toBe("vercel.app");
@@ -116,14 +110,18 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
         independentOriginDomains: ["evil.com", "evil.com:443"],
       }),
     ).toBe("WARN_ONLY");
-    // Wildcard (*.ck) and exception (!www.ck)
     expect(registrableDomain("a.b.ck")).toBe("a.b.ck");
     expect(registrableDomain("b.ck")).toBeNull();
     expect(registrableDomain("www.ck")).toBe("www.ck");
-    // Cross-tenant FetchTicketLimiter isolation (W3-C V-13)
-    const lim = new FetchTicketLimiter(1, 5);
-    expect(lim.request({ tenantId: "tenantA", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1" })).toBe("ALLOW");
-    expect(lim.request({ tenantId: "tenantB", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1" })).toBe("ALLOW");
+    // Cross-tenant PgFetchTicketLimiter isolation (W3-C V-13, SUB-08)
+    const lim = new PgFetchTicketLimiter(OVERLAY_URL, 1, 5);
+    const win = `w5-${crypto.randomUUID().slice(0, 8)}`;
+    try {
+      expect(await lim.request({ tenantId: "tenantA", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
+      expect(await lim.request({ tenantId: "tenantB", claimId: "CVE-1", abi: "arm64", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
+    } finally {
+      await lim.close();
+    }
     // Strict SemVer 2.0.0 rejects leading zeros
     expect(() => resolveMaxOfMinFixes("01.0.0", ["1.0.1"])).toThrow(/INVALID_SEMVER/);
     expect(() => resolveMaxOfMinFixes("1.0.0", ["1.02.0"])).toThrow(/INVALID_SEMVER/);
@@ -133,7 +131,7 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     expect(checkSqliteVersionFloor("3.52.0-rc1").ok).toBe(false);
   });
 
-  test("W3-C V-01/V-08 & W3-E W3E-02/14: compiler allowlist, quoted/$$ secret scrubbing, -O/-Wl closure, and lease-erasure-to-FRESH block", () => {
+  test("W3-C V-01/V-08 & W3-E W3E-02/14: compiler allowlist, quoted/$$ secret scrubbing, -O/-Wl closure, and PG lease-erasure block", async () => {
     // Reject untrusted /tmp clang binary and -fplugin / --config / -Xclang -load
     expect(isAllowedClangBinary("/tmp/attacker/clang++")).toBe(false);
     expect(isAllowedClangBinary("clang++")).toBe(true);
@@ -171,79 +169,83 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     });
     expect(baseCl.closure_hash).not.toBe(o0Cl.closure_hash);
 
-    // Lease-Erasure-to-FRESH blocked in OverlayStore (W3-C V-04 / W3-E W3E-14)
-    let t = 1_000;
-    const os = new OverlayStore(() => t);
-    const nBase = {
-      logical_node_id: "exp-node",
-      repo_id: "r",
-      git_commit_sha: "c1",
-      dep_closure_sha: "cl-1",
-      ir_schema_version: "1.0.0",
-      canonical_sha256: `sha256:${"a".repeat(64)}`,
-      is_confirmed: true,
-      source_time: "2026-12-29T00:00:00Z",
-      deps: [],
-      closure_complete: true,
-    };
-    os.ingestNode(nBase, "a");
-    os.attachLease("exp-node", {
-      level: "STATIC_VERIFIED",
-      isolation: "TARGET_VM_ISOLATED",
-      toolchain_sha: "t",
-      env_hw_profile_sha: "h",
-      dep_closure_sha: "cl-1",
-      expires_at_ms: 1_500,
-    });
-    t = 2_000; // lease is now EXPIRED!
-    expect(os.getEffectiveState("exp-node")).toBe("LEASE_EXPIRED_UNVERIFIED");
-    // Re-ingest with new unverified dep_closure_sha MUST NOT launder back to FRESH!
-    const reing = os.ingestNode({ ...nBase, dep_closure_sha: "cl-2" }, "a");
-    expect(reing.state).toBe("LEASE_EXPIRED_UNVERIFIED");
-    // Attaching a fresh UNEXPIRED lease matching cl-2 MUST cleanly recover the node back to FRESH (not bricked!)
-    os.attachLease("exp-node", {
-      level: "STATIC_VERIFIED",
-      isolation: "TARGET_VM_ISOLATED",
-      toolchain_sha: "t",
-      env_hw_profile_sha: "h",
-      dep_closure_sha: "cl-2",
-      expires_at_ms: 5_000,
-    });
-    expect(os.getEffectiveState("exp-node")).toBe("FRESH");
+    // Lease-Erasure-to-FRESH blocked in live PgOverlayStore (W3-C V-04 / W3-E W3E-14)
+    const os = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
+    const nid = `exp-node-${crypto.randomUUID().slice(0, 8)}`;
+    try {
+      const nBase = {
+        logical_node_id: nid,
+        repo_id: "r",
+        git_commit_sha: "c1",
+        dep_closure_sha: "cl-1",
+        ir_schema_version: "1.0.0",
+        canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "a").slice(0, 64)}`,
+        is_confirmed: true,
+        source_time: "2026-12-29T00:00:00Z",
+        deps: [],
+        closure_complete: true,
+      };
+      await os.ingestNode(nBase, "a");
+      await os.attachLease(nid, {
+        level: "STATIC_VERIFIED",
+        isolation: "TARGET_VM_ISOLATED",
+        toolchain_sha: "t",
+        env_hw_profile_sha: "h",
+        dep_closure_sha: "cl-1",
+        expires_at_iso: new Date(Date.now() - 5_000).toISOString(),
+      });
+      expect(await os.getEffectiveState(nid)).toBe("LEASE_EXPIRED_UNVERIFIED");
+      const reing = await os.ingestNode({ ...nBase, dep_closure_sha: "cl-2" }, "a");
+      expect(reing.state).toBe("LEASE_EXPIRED_UNVERIFIED");
+      await os.attachLease(nid, {
+        level: "STATIC_VERIFIED",
+        isolation: "TARGET_VM_ISOLATED",
+        toolchain_sha: "t",
+        env_hw_profile_sha: "h",
+        dep_closure_sha: "cl-2",
+        expires_at_iso: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(await os.getEffectiveState(nid)).toBe("FRESH");
+    } finally {
+      await os.close();
+    }
   });
 
   test("Query Plane blocks non-loopback Origin / Origin: null (CSRF) and rejects invalid UTF-8 with 400", async () => {
-    const store = new OverlayStore();
-    const retriever = new HybridRetriever(store);
+    const store = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
+    const factIdx = new PgFactIndex(FACT_URL);
+    const retriever = new PgQueryRetriever(store, factIdx);
     const deps = { retriever };
-
-    for (const origin of ["https://evil.example", "http://127.0.0.1.evil.test", "null", "file:///"]) {
-      const res = await handleQueryPlaneRequest(
+    try {
+      for (const origin of ["https://evil.example", "http://127.0.0.1.evil.test", "null", "file:///"]) {
+        const res = await handleQueryPlaneRequest(
+          deps,
+          new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin } }),
+        );
+        expect(res.status).toBe(403);
+        expect(await res.text()).toContain("FORBIDDEN_ORIGIN");
+      }
+      const okRes = await handleQueryPlaneRequest(
         deps,
-        new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin } }),
+        new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin: "http://localhost:3000" } }),
       );
-      expect(res.status).toBe(403);
-      expect(await res.text()).toContain("FORBIDDEN_ORIGIN");
-    }
-    // Loopback Origin is allowed
-    const okRes = await handleQueryPlaneRequest(
-      deps,
-      new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin: "http://localhost:3000" } }),
-    );
-    expect(okRes.status).toBe(200);
+      expect(okRes.status).toBe(200);
 
-    // Invalid UTF-8 bytes fail closed with 400 INVALID_UTF8 instead of silent U+FFFD replacement
-    const badUtf8 = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
-    const utf8Res = await handleQueryPlaneRequest(
-      deps,
-      new Request("http://127.0.0.1/v1/search", {
-        method: "POST",
-        headers: { host: "127.0.0.1:8080", "content-type": "application/json" },
-        body: badUtf8,
-      }),
-    );
-    expect(utf8Res.status).toBe(400);
-    expect(await utf8Res.text()).toContain("INVALID_UTF8");
+      const badUtf8 = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
+      const utf8Res = await handleQueryPlaneRequest(
+        deps,
+        new Request("http://127.0.0.1/v1/search", {
+          method: "POST",
+          headers: { host: "127.0.0.1:8080", "content-type": "application/json" },
+          body: badUtf8,
+        }),
+      );
+      expect(utf8Res.status).toBe(400);
+      expect(await utf8Res.text()).toContain("INVALID_UTF8");
+    } finally {
+      await store.close();
+      await factIdx.close();
+    }
   });
 
   test("Decision Card renderer strips Unicode Bidi (CVE-2021-42574) and ANSI terminal escape sequences", () => {
@@ -274,7 +276,7 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     expect(html).not.toContain("\u202E");
   });
 
-  test("repo-intake neutralizes hostile .git/config fsmonitor and excludes symlinks, LFS pointers, and bidi paths", () => {
+  test("repo-intake neutralizes hostile .git/config fsmonitor and excludes symlinks, LFS pointers, and bidi paths", async () => {
     const dir = mkTmp();
     const pwnFile = join(dir, "pwned.marker");
     const sh = (...a: string[]) => {
@@ -287,11 +289,10 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     symlinkSync("/etc/hosts", join(dir, "escape-link"));
     sh("add", "good.ts", "weights.bin", "escape-link");
     sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "hostile");
-    // Now plant hostile git config AFTER commit so only ingestGitRepo could trigger it:
     sh("config", "core.fsmonitor", `touch ${pwnFile}`);
     expect(existsSync(pwnFile)).toBe(false);
 
-    const repo = ingestGitRepo(dir);
+    const repo = await ingestGitRepo(dir);
     expect(existsSync(pwnFile)).toBe(false);
     expect(repo.files.map((f) => f.path)).toEqual(["good.ts"]);
     const reasons = Object.fromEntries(repo.excluded.map((e) => [e.path, e.reason]));
@@ -299,40 +300,44 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     expect(reasons["weights.bin"]).toBe("LFS_POINTER");
   });
 
-  test("OverlayStore matches PgOverlayStore parity on retract resurrection, re-ingest taint, and lease closure mismatch", () => {
-    const s = new OverlayStore();
-    const base = {
-      logical_node_id: "root",
-      repo_id: "r",
-      git_commit_sha: "c1",
-      dep_closure_sha: "cl1",
-      ir_schema_version: "1.0.0",
-      canonical_sha256: `sha256:${"a".repeat(64)}`,
-      is_confirmed: true,
-      source_time: "2026-12-29T00:00:00Z",
-      deps: [],
-      closure_complete: true,
-    };
-    s.ingestNode(base, "a");
-    s.ingestNode({ ...base, logical_node_id: "child", deps: [{ to_node_id: "root", precision: "COMPILER_EXACT" }] }, "a");
-    expect(() =>
-      s.attachLease("root", {
-        level: "STATIC_VERIFIED",
-        isolation: "TARGET_VM_ISOLATED",
-        toolchain_sha: "t",
-        env_hw_profile_sha: "h",
-        dep_closure_sha: "WRONG",
-        expires_at_ms: Date.now() + 60_000,
-      }),
-    ).toThrow(/LEASE_CLOSURE_MISMATCH/);
+  test("PgOverlayStore enforces retract resurrection, re-ingest taint, and lease closure mismatch", async () => {
+    const s = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
+    const rootId = `w5-root-${crypto.randomUUID().slice(0, 8)}`;
+    const childId = `w5-child-${crypto.randomUUID().slice(0, 8)}`;
+    try {
+      const base = {
+        logical_node_id: rootId,
+        repo_id: "r",
+        git_commit_sha: "c1",
+        dep_closure_sha: "cl1",
+        ir_schema_version: "1.0.0",
+        canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "1").slice(0, 64)}`,
+        is_confirmed: true,
+        source_time: "2026-12-29T00:00:00Z",
+        deps: [],
+        closure_complete: true,
+      };
+      await s.ingestNode(base, "a");
+      await s.ingestNode({ ...base, logical_node_id: childId, canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "2").slice(0, 64)}`, deps: [{ to_node_id: rootId, precision: "COMPILER_EXACT" }] }, "a");
+      await expect(
+        s.attachLease(rootId, {
+          level: "STATIC_VERIFIED",
+          isolation: "TARGET_VM_ISOLATED",
+          toolchain_sha: "t",
+          env_hw_profile_sha: "h",
+          dep_closure_sha: "WRONG",
+          expires_at_iso: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      ).rejects.toThrow(/LEASE_CLOSURE_MISMATCH/);
 
-    // Modifying root content must reverse-taint child
-    s.ingestNode({ ...base, canonical_sha256: `sha256:${"b".repeat(64)}` }, "a");
-    expect(s.getEffectiveState("child")).toBe("TAINTED_PENDING_REVERIFY");
+      await s.ingestNode({ ...base, canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "3").slice(0, 64)}` }, "a");
+      expect(await s.getEffectiveState(childId)).toBe("TAINTED_PENDING_REVERIFY");
 
-    // Retracting without replacement must forbid silent resurrection
-    s.retractError("root", "a", null);
-    expect(() => s.ingestNode(base, "a")).toThrow(/CANNOT_RESURRECT_RETRACTED_NODE/);
+      await s.retractError(rootId, "a", null);
+      await expect(s.ingestNode(base, "a")).rejects.toThrow(/CANNOT_RESURRECT_RETRACTED_NODE/);
+    } finally {
+      await s.close();
+    }
   });
 
   test("bp-ingest envelope conforms strictly to schemas/envelope.schema.json (semver ir_schema_version + bp://handle/ prefix)", async () => {
@@ -522,6 +527,9 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
         approved_contract_sha256: childSha,
         risk: "R2",
         non_omittable_risks: ["abi_break"],
+        render_sha256: "render-w5-content",
+        shown_order: ["sq", "opt1"],
+        author_model_family: "gemini",
       });
       await store.ingestNode(
         {
@@ -584,25 +592,30 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     writeFileSync(join(rspRoot, "evil.rsp"), "-fplugin=./evil.so -fpass-plugin=./p.so -Btools -std=c++23\n");
     writeFileSync(join(rspOutside, "secret.rsp"), "-DSECRET=1\n");
     symlinkSync(join(rspOutside, "secret.rsp"), join(rspRoot, "escape.rsp"));
+    const unreadableRsp = join(rspRoot, "unreadable.rsp");
+    writeFileSync(unreadableRsp, "-DFOO=1\n");
+    chmodSync(unreadableRsp, 0o000);
     const rspRes = stripPch(
       [
         {
           directory: rspRoot,
           file: "a.cpp",
-          arguments: ["clang++", "@evil.rsp", "@escape.rsp", "@missing.rsp", "-c", "a.cpp"],
+          arguments: ["clang++", "@evil.rsp", "@escape.rsp", "@missing.rsp", "@unreadable.rsp", "-c", "a.cpp"],
         },
       ],
       { projectRoot: rspRoot },
     );
+    chmodSync(unreadableRsp, 0o644);
     const rspOut = rspRes.entries[0]!.arguments!.join(" ");
     expect(rspOut).not.toContain("evil.so");
     expect(rspOut).not.toContain("p.so");
     expect(rspOut).not.toContain("-Btools");
     expect(rspOut).not.toContain("SECRET");
+    expect(rspOut).not.toContain("FOO");
     expect(rspOut).not.toContain("@");
     expect(rspRes.report.problems.some((p) => p.includes("UNSAFE_COMPILER_FLAG"))).toBe(true);
     expect(rspRes.report.problems.some((p) => p.includes("UNSAFE_RESPONSE_FILE_SYMLINK_ESCAPE"))).toBe(true);
-    expect(rspRes.report.problems.some((p) => p.includes("UNSAFE_RESPONSE_FILE_UNREADABLE"))).toBe(true);
+    expect(rspRes.report.problems.filter((p) => p.includes("UNSAFE_RESPONSE_FILE_UNREADABLE")).length).toBeGreaterThanOrEqual(2);
 
     // 2. Escaped quotes inside quoted secrets scrubbed completely without leaking tail + URL password with '@'
     const esc = scrubLiteral('api_key: "x\\"y z" and "password" : "p\\"q r" and postgres://u:p@ss@db.local/app');
@@ -612,16 +625,12 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     expect(esc.value).not.toContain("ss@db.local");
 
     // 3. ProvisionalHold strict allowlist rejects arbitrary/Cyrillic automation names while accepting registered "Ai-Lin"
-    const hDefault = new ProvisionalHold("h-allow", 1000, 100, () => 1050);
     for (const bad of ["chatgpt", "dependabot", "jenkins", "grok", "renovate", "automation", "\u0430gent"]) {
-      expect(() => hDefault.dismiss(bad, "bypass")).toThrow(/HUMAN_ACTOR_REQUIRED/);
+      expect(() => assertAuthorizedHuman(bad, DEFAULT_ALLOWED_HUMAN_ACTORS)).toThrow(/HUMAN_ACTOR_REQUIRED/);
     }
-    const hCustom = new ProvisionalHold("h-ailin", 1000, 100, () => 1050, new Set(["Ai-Lin"]));
-    hCustom.dismiss("Ai-Lin", "human review");
-    expect(hCustom.state).toBe("DISMISSED");
+    expect(assertAuthorizedHuman("Ai-Lin", new Set(["Ai-Lin"]))).toBe("Ai-Lin");
 
     // 4. SSRF blocks NAT64, 6to4, IPv4-compat, 192.0.0.1, localtest.me; registrableDomain rejects IP literals
-    const broker = new S2QuarantineBroker();
     const base = { verbatim_quote: "q", context_window: "q", dom_anchor: "#a", snapshot: "ok", redirect_chain: [] as string[], fetched_at: "2026-12-29T00:00:00Z" };
     for (const bad of [
       "https://[64:ff9b::a9fe:a9fe]/x",
@@ -630,7 +639,7 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
       "https://192.0.0.1/x",
       "https://sub.localtest.me/x",
     ]) {
-      expect(() => broker.ingest({ ...base, canonical_url: bad }), bad).toThrow(/S2_BAD_CANONICAL_URL/);
+      expect(() => buildEvidenceEnvelope({ ...base, canonical_url: bad }), bad).toThrow(/S2_BAD_CANONICAL_URL/);
     }
     expect(registrableDomain("1.2.3.4")).toBeNull();
     expect(registrableDomain("1.2.9.4")).toBeNull();

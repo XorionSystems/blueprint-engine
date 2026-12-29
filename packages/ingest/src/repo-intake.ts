@@ -1,10 +1,9 @@
 /**
  * Track 1 — git repo intake. Immutable (repo_id, commit_sha, tree_sha) + deterministic file/lockfile manifest.
- * Zero execution: only `git` plumbing is spawned; lockfiles are digested, never parsed or run.
- * Stores paths + blob digests only (no file contents leave this module except through getRepoFileContent).
+ * Zero execution: only hardened `git` plumbing is spawned via `spawnIsolatedGroup` (W3E-09).
  */
-import { spawnSync } from "node:child_process";
 import { canonicalJson, cmpCodeUnit, hasBidiOrControl, sha256Hex } from "../../shared/src/canonical.ts";
+import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 
 export const DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
 
@@ -19,10 +18,8 @@ export const LOCKFILE_KINDS: Readonly<Record<string, string>> = {
 };
 
 export interface IngestRepoOptions {
-  /** Files larger than this are excluded (default 1 MiB). */
   maxFileBytes?: number;
 }
-
 export interface RepoFileEntry {
   path: string;
   blob_sha: string;
@@ -30,7 +27,7 @@ export interface RepoFileEntry {
 }
 export interface ExcludedFile {
   path: string;
-  reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE" | "SYMLINK" | "LFS_POINTER" | "BIDI_PATH" | "CASE_COLLISION";
+  reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE" | "SYMLINK" | "LFS_POINTER" | "BIDI_PATH" | "CASE_COLLISION" | "UNSAFE_PATH";
   size: number;
 }
 export interface LockfileEntry {
@@ -48,92 +45,78 @@ export interface IngestedRepo {
   excluded: ExcludedFile[];
   lockfiles: LockfileEntry[];
   lockfile_manifest_sha256: string;
-  /** Deterministic: same commit + same options => identical digest. */
   repo_sha256: string;
 }
 
-const SECRET_PATH = /(^|\/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|id_rsa|id_ed25519|[^/]+\.(pem|key|p12|pfx))$/;
+const SECRET_PATH = /(^|\/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|\.npmrc|\.netrc|id_rsa|id_ed25519|id_ecdsa|[^/]+\.(pem|key|p12|pfx|jks|p8))$/i;
 const LFS_POINTER_PREFIX = Buffer.from("version https://git-lfs.github.com/spec/v1\n");
+const isUnsafeTreePath = (p: string): boolean => !p || p.startsWith("/") || p.includes("\\") || p.includes("\0") || p.split("/").some((s) => s === "" || s === "." || s === "..");
 
-/** Hardened git plumbing invocation: neutralizes repo-controlled hooks, fsmonitor, replace refs, and external diff/textconv. */
-function git(repoRoot: string, args: string[], input?: Buffer): Buffer {
+async function git(repoRoot: string, args: string[], input?: Buffer): Promise<Buffer> {
   const safeArgs = [
-    "--no-replace-objects",
-    "-c", "core.fsmonitor=false",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.pager=cat",
-    "-c", "protocol.ext.allow=never",
-    "-c", "diff.external=",
-    ...args,
+    "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+    "-c", "core.pager=cat", "-c", "protocol.ext.allow=never", "-c", "diff.external=", ...args,
   ];
-  const r = spawnSync("git", safeArgs, {
-    cwd: repoRoot,
-    input,
-    maxBuffer: 512 * 1024 * 1024,
-    timeout: 60_000,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_TERMINAL_PROMPT: "0",
-      LC_ALL: "C",
-    },
+  const r = await spawnIsolatedGroup("git", safeArgs, {
+    cwd: repoRoot, input, timeoutMs: 60_000, maxOutputBytes: 512 * 1024 * 1024,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C" },
   });
-  if (r.error || r.status !== 0) {
-    throw new Error(`git ${args[0]} failed in ${repoRoot}: ${(r.stderr?.toString() ?? String(r.error)).trim().slice(0, 300)}`);
+  if (r.errorCode || r.timedOut || r.exitCode !== 0 || r.stdoutTruncated) {
+    const why = r.stdoutTruncated ? "output truncated (exceeded cap)" : (r.stderr || r.errorCode || "timeout").trim().slice(0, 300);
+    throw new Error(`git ${args[0]} failed in ${repoRoot}: ${why}`);
   }
-  return r.stdout;
+  return r.stdoutBuf;
 }
 
-function readBlobs(repoRoot: string, shas: string[]): Map<string, Buffer> {
+const CAT_FILE_BATCH_SIZE = 256;
+
+async function readBlobs(repoRoot: string, shas: string[]): Promise<Map<string, Buffer>> {
   const out = new Map<string, Buffer>();
   const unique = [...new Set(shas)];
-  if (unique.length === 0) return out;
-  const buf = git(repoRoot, ["cat-file", "--batch"], Buffer.from(unique.join("\n") + "\n"));
-  let pos = 0;
-  while (pos < buf.length) {
-    const nl = buf.indexOf(0x0a, pos);
-    if (nl < 0) break;
-    const [sha, type, sizeStr] = buf.subarray(pos, nl).toString("utf8").split(" ");
-    if (type === "missing") {
-      pos = nl + 1;
-      continue;
+  for (let start = 0; start < unique.length; start += CAT_FILE_BATCH_SIZE) {
+    const chunk = unique.slice(start, start + CAT_FILE_BATCH_SIZE);
+    const buf = await git(repoRoot, ["cat-file", "--batch"], Buffer.from(chunk.join("\n") + "\n"));
+    let pos = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      if (nl < 0) throw new Error("GIT_CAT_FILE_TRUNCATED: missing batch header newline");
+      const [sha, type, sizeStr] = buf.subarray(pos, nl).toString("utf8").split(" ");
+      if (type === "missing") {
+        pos = nl + 1;
+        continue;
+      }
+      const size = Number(sizeStr);
+      if (!Number.isSafeInteger(size) || size < 0 || nl + 1 + size > buf.length) {
+        throw new Error(`GIT_CAT_FILE_TRUNCATED: blob ${sha ?? "?"} incomplete`);
+      }
+      out.set(sha!, buf.subarray(nl + 1, nl + 1 + size));
+      pos = nl + 1 + size + 1;
     }
-    const size = Number(sizeStr);
-    out.set(sha!, buf.subarray(nl + 1, nl + 1 + size));
-    pos = nl + 1 + size + 1;
   }
   return out;
 }
 
 const contentCache = new WeakMap<IngestedRepo, Map<string, Buffer>>();
 
-/** Content of an included file at the ingested commit (never from the dirty worktree). */
-export function getRepoFileContent(repoRoot: string, repo: IngestedRepo, path: string): string | undefined {
-  let m = contentCache.get(repo);
-  if (!m) {
-    m = new Map();
-    contentCache.set(repo, m);
-  }
-  const hit = m.get(path);
-  if (hit) return hit.toString("utf8");
-  const f = repo.files.find((x) => x.path === path);
-  if (!f) return undefined;
-  const b = readBlobs(repoRoot, [f.blob_sha]).get(f.blob_sha);
-  if (!b) return undefined;
-  m.set(path, b);
-  return b.toString("utf8");
+/** Content of an included file at the ingested commit (pre-populated from immutable git cat-file blobs). */
+export function getRepoFileContent(_repoRoot: string, repo: IngestedRepo, path: string): string | undefined {
+  return contentCache.get(repo)?.get(path)?.toString("utf8");
 }
 
-export function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): IngestedRepo {
+export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): Promise<IngestedRepo> {
   const maxFileBytes = opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
-  const commit_sha = git(repoRoot, ["rev-parse", "HEAD"]).toString().trim();
-  const tree_sha = git(repoRoot, ["rev-parse", "HEAD^{tree}"]).toString().trim();
-  const roots = git(repoRoot, ["rev-list", "--max-parents=0", "HEAD"]).toString().trim().split("\n").filter(Boolean).sort();
+  const [commitBuf, treeBuf, rootsBuf, listBuf] = await Promise.all([
+    git(repoRoot, ["rev-parse", "HEAD"]),
+    git(repoRoot, ["rev-parse", "HEAD^{tree}"]),
+    git(repoRoot, ["rev-list", "--max-parents=0", "HEAD"]),
+    git(repoRoot, ["ls-tree", "-r", "-l", "-z", "HEAD"]),
+  ]);
+  const commit_sha = commitBuf.toString().trim();
+  const tree_sha = treeBuf.toString().trim();
+  const roots = rootsBuf.toString().trim().split("\n").filter(Boolean).sort();
   const repo_id = `git:${roots[0] ?? commit_sha}`;
 
-  // Committed tree only (tracked, therefore .gitignore-respecting): deterministic per commit.
-  const listing = git(repoRoot, ["ls-tree", "-r", "-l", "-z", "HEAD"]).toString("utf8").split("\0").filter(Boolean);
+  const listing = listBuf.toString("utf8").split("\0").filter(Boolean);
   type Row = { path: string; blob: string; size: number; mode: string };
   const rows: Row[] = [];
   for (const line of listing) {
@@ -143,7 +126,6 @@ export function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): I
   }
   rows.sort((a, b) => cmpCodeUnit(a.path, b.path));
 
-  // Detect case-insensitive path collisions (APFS vs Linux ext4 cross-host determinism hazard).
   const foldCounts = new Map<string, number>();
   for (const r of rows) {
     const folded = r.path.normalize("NFC").toLowerCase();
@@ -155,6 +137,7 @@ export function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): I
   for (const r of rows) {
     if (r.mode === "160000") excluded.push({ path: r.path, reason: "SUBMODULE", size: 0 });
     else if (r.mode === "120000") excluded.push({ path: r.path, reason: "SYMLINK", size: r.size });
+    else if (isUnsafeTreePath(r.path)) excluded.push({ path: r.path, reason: "UNSAFE_PATH", size: r.size });
     else if (hasBidiOrControl(r.path)) excluded.push({ path: r.path, reason: "BIDI_PATH", size: r.size });
     else if ((foldCounts.get(r.path.normalize("NFC").toLowerCase()) ?? 0) > 1) excluded.push({ path: r.path, reason: "CASE_COLLISION", size: r.size });
     else if (SECRET_PATH.test(r.path)) excluded.push({ path: r.path, reason: "SECRET_PATH", size: r.size });
@@ -162,12 +145,13 @@ export function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): I
     else candidates.push(r);
   }
 
-  const blobs = readBlobs(repoRoot, candidates.map((c) => c.blob));
+  const blobs = await readBlobs(repoRoot, candidates.map((c) => c.blob));
   const files: RepoFileEntry[] = [];
   const lockfiles: LockfileEntry[] = [];
   const cache = new Map<string, Buffer>();
   for (const c of candidates) {
-    const body = blobs.get(c.blob) ?? Buffer.alloc(0);
+    const body = blobs.get(c.blob);
+    if (body === undefined) throw new Error(`GIT_BLOB_MISSING: ${c.path} (${c.blob})`);
     if (body.subarray(0, 8000).includes(0)) {
       excluded.push({ path: c.path, reason: "BINARY", size: c.size });
       continue;

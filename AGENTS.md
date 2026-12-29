@@ -10,5 +10,5 @@ Isolated prototype & core service repository for the **4-Truth Blueprint Contrac
 - **Prefix-safe contracts:** All HTTP/JSON and MCP envelopes place `_prefix` (`overlay_cursor`, `freshness_state`, `taint_flags`, `non_omittable_risks`, `omitted_sections_count`) at the head of serialized payloads.
 
 ## Commands
-- Typecheck & tests: `bun test`
-- Phase 0 4-truth spike: `python3 scripts/run_phase0_spike.py`
+- Typecheck & tests: `bun test --randomize`
+- Governance & complexity gate: `/bin/bash bin/gate`

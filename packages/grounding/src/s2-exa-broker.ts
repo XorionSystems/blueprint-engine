@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { SQL } from "bun";
 import type { RiskTier, TrustState } from "../../overlay/src/types.ts";
 import { canSourceTierSetFresh } from "./policy.ts";
 
@@ -33,7 +34,6 @@ export interface S2RawCapture {
   verbatim_quote: string;
   context_window: string;
   dom_anchor: string;
-  /** Raw snapshot bytes/text; hashed here (never trusted from the caller). */
   snapshot: string | Uint8Array;
   redirect_chain: readonly string[];
   fetched_at: string;
@@ -51,11 +51,6 @@ const NEGATION_PATTERNS: ReadonlyArray<RegExp> = [
   /n['’]t\b/i,
 ];
 
-/**
- * Flags a scope/negation flip that sits in the context window but was OMITTED from the quote.
- * Slices the SAME lowercased string to avoid Unicode multi-codepoint expansion index shifts (e.g. 'İ').
- * Whitespace-only or unlocated quotes fail closed (return true).
- */
 export function detectNegationBoundary(verbatimQuote: string, contextWindow: string): boolean {
   if (verbatimQuote.trim().length === 0) return true;
   const ctxLower = contextWindow.toLowerCase();
@@ -79,19 +74,19 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   if (!q) return false;
   const [a, b] = q;
   return (
-    a === 0 || // 0.0.0.0/8 ("this" network)
-    a === 10 || // 10.0.0.0/8 RFC 1918
-    a === 127 || // 127.0.0.0/8 loopback
-    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT RFC 6598
-    (a === 169 && b === 254) || // 169.254.0.0/16 link-local / cloud metadata
-    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC 1918
-    (a === 192 && b === 0 && q[2] === 0) || // 192.0.0.0/24 IETF protocol assignments
-    (a === 192 && b === 0 && q[2] === 2) || // 192.0.2.0/24 TEST-NET-1
-    (a === 192 && b === 168) || // 192.168.0.0/16 RFC 1918
-    (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmark
-    (a === 198 && b === 51 && q[2] === 100) || // 198.51.100.0/24 TEST-NET-2
-    (a === 203 && b === 0 && q[2] === 113) || // 203.0.113.0/24 TEST-NET-3
-    a >= 224 // multicast + reserved
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && q[2] === 0) ||
+    (a === 192 && b === 0 && q[2] === 2) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && q[2] === 100) ||
+    (a === 203 && b === 0 && q[2] === 113) ||
+    a >= 224
   );
 }
 
@@ -99,17 +94,11 @@ function isPrivateOrReservedIpv6(host: string): boolean {
   if (!host.includes(":")) return false;
   const h = host.toLowerCase();
   if (h === "::" || h === "::1") return true;
-  // Unique Local Addresses fc00::/7 (fc.. or fd.. with colon — never collides with fdic.gov / fc2.com!)
   if (/^f[cd][0-9a-f]{2}:/.test(h)) return true;
-  // Link-local fe80::/10 (fe80..febf)
   if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
-  // Multicast ff00::/8
   if (/^ff[0-9a-f]{2}:/.test(h)) return true;
-  // NAT64 well-known & local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
   if (/^64:ff9b:/.test(h)) return true;
-  // 6to4 (2002::/16) and Teredo (2001::/32) transition ranges (embed arbitrary IPv4!)
   if (/^2002:/.test(h) || /^2001:0?:/.test(h) || h.startsWith("2001::")) return true;
-  // Deprecated IPv4-compatible IPv6 (::7f00:1, ::127.0.0.1) & IPv4-mapped IPv6 (::ffff:...)
   if (h.startsWith("::") && h !== "::1") {
     const tail = h.startsWith("::ffff:") ? h.slice("::ffff:".length) : h.slice(2);
     if (tail.includes(".")) return isPrivateOrReservedIpv4(tail);
@@ -118,11 +107,10 @@ function isPrivateOrReservedIpv6(host: string): boolean {
       const hi = Number.parseInt(hexParts[0]!, 16);
       const lo = Number.parseInt(hexParts[1]!, 16);
       if (Number.isFinite(hi) && Number.isFinite(lo)) {
-        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-        return isPrivateOrReservedIpv4(ipv4);
+        return isPrivateOrReservedIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
       }
     }
-    return true; // fail closed on any unparseable ::* transition address
+    return true;
   }
   return false;
 }
@@ -133,10 +121,8 @@ function isSafePublicHttpsUrl(u: string): boolean {
   try {
     const parsed = new URL(u);
     if (parsed.protocol !== "https:") return false;
-    // Reject embedded credentials (`https://user:pass@...`)
     if (parsed.username || parsed.password) return false;
-    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    const host = rawHost.replace(/\.+$/, ""); // strip trailing root dot (e.g. localhost.)
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
     if (!host) return false;
     if (
       host === "localhost" ||
@@ -147,10 +133,7 @@ function isSafePublicHttpsUrl(u: string): boolean {
     ) {
       return false;
     }
-    if (isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) {
-      return false;
-    }
-    // Reject bare single-label hostnames without dots (except IPv6 handled above)
+    if (isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) return false;
     if (!host.includes(":") && !host.includes(".")) return false;
     return true;
   } catch {
@@ -165,22 +148,18 @@ export function buildEvidenceEnvelope(raw: S2RawCapture): S2EvidenceEnvelope {
   if (Number.isNaN(Date.parse(raw.fetched_at))) throw new Error("S2_BAD_FETCHED_AT");
   const snapBytes = typeof raw.snapshot === "string" ? Buffer.byteLength(raw.snapshot, "utf8") : raw.snapshot.byteLength;
   if (snapBytes > MAX_SNAPSHOT_BYTES) throw new Error("S2_SNAPSHOT_TOO_LARGE");
-  const quote = untrusted(raw.verbatim_quote);
-  const ctx = untrusted(raw.context_window);
-  const domAnchor = untrusted(raw.dom_anchor.slice(0, 512));
-  const env: S2EvidenceEnvelope = {
+  return Object.freeze({
     source_tier: "S2_WEB_DISCOVERY",
     untrusted_data: true,
     canonical_url: raw.canonical_url,
-    verbatim_quote: quote,
-    context_window: ctx,
-    dom_anchor: domAnchor,
+    verbatim_quote: untrusted(raw.verbatim_quote),
+    context_window: untrusted(raw.context_window),
+    dom_anchor: untrusted(raw.dom_anchor.slice(0, 512)),
     snapshot_sha256: `sha256:${createHash("sha256").update(raw.snapshot).digest("hex")}`,
     redirect_chain: Object.freeze([...raw.redirect_chain]),
     fetched_at: raw.fetched_at,
     negation_warning: detectNegationBoundary(raw.verbatim_quote, raw.context_window),
-  };
-  return Object.freeze(env);
+  });
 }
 
 export interface S2ImpactContext {
@@ -194,27 +173,72 @@ export interface S2Impact {
   warn_only: true;
 }
 
-/**
- * Prompt-injection firewall: the envelope's prose is ignored entirely. The output risk tier is the
- * input risk tier, trust state can never become FRESH through S2, and no tool calls are emitted.
- */
+/** Prompt-injection firewall: prose is ignored; S2 can never promote to FRESH or emit tool calls. */
 export function evaluateS2Impact(ctx: S2ImpactContext, _evidence: S2EvidenceEnvelope): S2Impact {
-  // S2 may never promote to FRESH: the state passes through untouched.
   if (canSourceTierSetFresh("S2_WEB_DISCOVERY", "FRESH")) throw new Error("S2_POLICY_DRIFT");
   return { risk_tier: ctx.risk_tier, trust_state: ctx.trust_state, tool_calls: [], warn_only: true };
 }
 
-/** Quarantine store: holds envelopes only, exposes read-only copies. */
-export class S2QuarantineBroker {
-  private readonly items: S2EvidenceEnvelope[] = [];
+/**
+ * Postgres-backed S2 Quarantine Store (`s1_claims.untrusted_quote_env`, SUB-09).
+ * Replaces the deleted unbounded in-memory array wrapper and activates `s1_claims` DB CHECK
+ * (`tier <> 'S2_WEB_DISCOVERY' OR state <> 'FRESH'`).
+ */
+export class PgS2QuarantineStore {
+  private readonly sql: SQL;
+  private readonly ownsSql: boolean;
 
-  ingest(raw: S2RawCapture): S2EvidenceEnvelope {
-    const env = buildEvidenceEnvelope(raw);
-    this.items.push(env);
+  constructor(sqlOrUrl: SQL | string) {
+    this.sql = typeof sqlOrUrl === "string" ? new SQL(sqlOrUrl) : sqlOrUrl;
+    this.ownsSql = typeof sqlOrUrl === "string";
+  }
+
+  async close(): Promise<void> {
+    if (this.ownsSql) await this.sql.close();
+  }
+
+  async persistS2Capture(params: {
+    claim_id: string;
+    subject_id: string;
+    pinned_ref_sha: string;
+    target_platform_abi: string;
+    claim_scope: string;
+    source_ttl_secs?: number;
+    state?: Exclude<TrustState, "FRESH">;
+    capture: S2RawCapture;
+  }): Promise<S2EvidenceEnvelope> {
+    const env = buildEvidenceEnvelope(params.capture);
+    const state = params.state ?? "SUSPECTED";
+    if (!canSourceTierSetFresh("S2_WEB_DISCOVERY", state)) throw new Error("S2_CANNOT_SET_FRESH");
+    const rows = (await this.sql`
+      INSERT INTO s1_claims (
+        claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope,
+        tier, typed_payload_json, untrusted_quote_env, verified_at, source_ttl_secs, watcher_heartbeat, state
+      )
+      VALUES (
+        ${params.claim_id}, ${params.subject_id}, ${params.pinned_ref_sha}, ${params.target_platform_abi},
+        ${params.claim_scope}, 'S2_WEB_DISCOVERY'::source_tier, '{}'::jsonb, ${JSON.stringify(env)}::jsonb,
+        ${env.fetched_at}::timestamptz, ${params.source_ttl_secs ?? 3600}, clock_timestamp(), ${state}::trust_state
+      )
+      ON CONFLICT (claim_id) DO UPDATE SET
+        untrusted_quote_env = EXCLUDED.untrusted_quote_env,
+        verified_at = EXCLUDED.verified_at,
+        watcher_heartbeat = clock_timestamp(),
+        state = EXCLUDED.state,
+        base_revision_id = s1_claims.base_revision_id + 1
+      WHERE s1_claims.tier = 'S2_WEB_DISCOVERY'::source_tier
+      RETURNING claim_id
+    `) as Array<{ claim_id: string }>;
+    if (rows.length === 0) throw new Error(`S2_CANNOT_OVERWRITE_S1_CLAIM: ${params.claim_id}`);
     return env;
   }
 
-  list(): readonly S2EvidenceEnvelope[] {
-    return [...this.items];
+  async getClaimEnvelope(claimId: string): Promise<S2EvidenceEnvelope | undefined> {
+    const rows = (await this.sql`
+      SELECT untrusted_quote_env FROM s1_claims WHERE claim_id = ${claimId} AND tier = 'S2_WEB_DISCOVERY'
+    `) as Array<{ untrusted_quote_env: S2EvidenceEnvelope | string | null }>;
+    if (rows.length === 0 || !rows[0]!.untrusted_quote_env) return undefined;
+    const raw = rows[0]!.untrusted_quote_env;
+    return typeof raw === "string" ? (JSON.parse(raw) as S2EvidenceEnvelope) : raw;
   }
 }

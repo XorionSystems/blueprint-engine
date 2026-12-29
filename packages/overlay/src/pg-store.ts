@@ -1,10 +1,11 @@
 import { SQL } from "bun";
-import { cmpCodeUnit } from "../../shared/src/canonical.ts";
+import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import type {
   CrossPlaneCasRequest,
   IngestNodeInput,
   IsolationTier,
   LeaseLevel,
+  NodeVerdict,
   NonOmittableRisk,
   OverlayCursor,
   OverlayNode,
@@ -14,16 +15,24 @@ import type {
 } from "./types.ts";
 import { FAIL_CLOSED_STATES } from "./types.ts";
 
+export interface RuntimeDriftInput {
+  kind: string;
+  severity: "HIGH" | "MEDIUM";
+}
 export interface PgOverlayStoreOptions {
   connectionUrl: string;
 }
 
-interface EpochRow {
+interface EpochFenceRow {
   overlay_epoch_uuid: string;
   logical_seq: string | number;
+  pg_timeline_id: string | number | null;
+  db_oid: string | number | null;
+  live_timeline_id: string | number;
+  live_db_oid: string | number;
 }
 
-interface NodeRow {
+interface VerdictNodeRow {
   logical_node_id: string;
   repo_id: string;
   git_commit_sha: string;
@@ -34,30 +43,22 @@ interface NodeRow {
   source_time: Date | string;
   valid_from: Date | string;
   valid_to: Date | string | null;
-  state: TrustState;
+  effective_state: TrustState;
+  verdict: NodeVerdict;
   replaced_by_node_id: string | null;
   overlay_seq: string | number;
+  non_omittable_risks: NonOmittableRisk[] | null;
+  drift_flags: string[] | null;
+  taint_flags: string[] | null;
+  negative_dep_probes_json: string[] | string | null;
+  output_hash_retracted: boolean;
 }
 
-interface LeaseRow {
-  lease_id: string;
-  logical_node_id: string;
-  level: LeaseLevel;
-  isolation: IsolationTier;
-  toolchain_sha: string;
-  env_hw_profile_sha: string;
-  dep_closure_sha: string;
-  expires_at: Date | string;
-  is_expired: boolean;
-  created_seq: string | number;
-}
+const toIso = (v: Date | string | null) => (v === null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString());
+const parseArr = (v: string[] | string | null | undefined): string[] =>
+  !v ? [] : Array.isArray(v) ? v.map(String) : (() => { try { const p = JSON.parse(v); return Array.isArray(p) ? p.map(String) : []; } catch { return []; } })();
 
-function toIso(val: Date | string | null): string | null {
-  if (val === null) return null;
-  return val instanceof Date ? val.toISOString() : new Date(val).toISOString();
-}
-
-function mapNodeRow(r: NodeRow, effectiveState?: TrustState): OverlayNode {
+function mapVerdictRow(r: VerdictNodeRow): OverlayNode {
   return {
     logical_node_id: r.logical_node_id,
     repo_id: r.repo_id,
@@ -69,577 +70,577 @@ function mapNodeRow(r: NodeRow, effectiveState?: TrustState): OverlayNode {
     source_time: toIso(r.source_time)!,
     valid_from: toIso(r.valid_from)!,
     valid_to: toIso(r.valid_to),
-    state: effectiveState ?? r.state,
+    state: r.effective_state,
+    verdict: r.verdict,
     replaced_by_node_id: r.replaced_by_node_id,
     overlay_seq: Number(r.overlay_seq),
+    non_omittable_risks: r.non_omittable_risks ?? [],
+    drift_flags: r.drift_flags ?? [],
+    taint_flags: r.taint_flags ?? [],
+    negative_dep_probes: parseArr(r.negative_dep_probes_json),
   };
 }
 
+const isFenceBad = (ep: EpochFenceRow) =>
+  ep.pg_timeline_id === null ||
+  ep.db_oid === null ||
+  String(ep.pg_timeline_id) !== String(ep.live_timeline_id) ||
+  String(ep.db_oid) !== String(ep.live_db_oid);
+
 /**
- * ACID Postgres 16 Overlay Plane repository.
- * Enforces:
- * - Serializable / FOR UPDATE singleton epoch cursor (overlay_epoch_uuid, logical_seq)
- * - FOR SHARE / FOR UPDATE dependency-row locking (serializing concurrent ingest vs retract)
- * - Cross-plane CAS checking both expected_dep_shas and full (overlay_epoch_uuid, logical_seq)
- * - Reverse-transitive RETRACTS_ERROR taint sweeps in one transaction
- * - Taint inheritance on ingest across transitive ancestors
- * - Inline authoritative Postgres server UTC clock lease expiry (now() >= expires_at)
- * - PITR epoch UUID rotation
+ * ACID Postgres 16 Overlay Plane repository (single authoritative trust store — SUB-03/16/17/21).
+ * Uses `v_node_verdict` (S25-06), single-CTE `FOR SHARE` ancestor checks (W3E-15), S25-03 output-hash
+ * retraction, restore-timeline/db_oid fencing (S23-03), Truth 2 drift wire, approval binding (S21-04/W3E-13),
+ * and cross-branch semantic OCC (W3E-12).
  */
 export class PgOverlayStore {
-  private readonly sql: SQL;
+  readonly sql: SQL;
 
   constructor(opts: PgOverlayStoreOptions) {
     this.sql = new SQL(opts.connectionUrl);
   }
-
   async close(): Promise<void> {
     await this.sql.close();
   }
 
+  private async bumpEpochTx(tx: SQL): Promise<{ epUuid: string; seq: number }> {
+    const r = (await tx`
+      UPDATE overlay_epoch SET logical_seq = logical_seq + 1, updated_at = clock_timestamp()
+      WHERE id = 1 RETURNING overlay_epoch_uuid::text AS ep, logical_seq
+    `) as Array<{ ep: string; logical_seq: string | number }>;
+    return { epUuid: r[0]!.ep, seq: Number(r[0]!.logical_seq) };
+  }
+
+  private async readEpochFenceTx(tx: SQL, forUpdate = false): Promise<EpochFenceRow> {
+    const q = `SELECT overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq, pg_timeline_id, db_oid::text AS db_oid,
+      (SELECT timeline_id FROM pg_control_checkpoint()) AS live_timeline_id,
+      (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS live_db_oid
+      FROM overlay_epoch WHERE id = 1${forUpdate ? " FOR UPDATE" : ""}`;
+    const rows = (await tx.unsafe(q)) as EpochFenceRow[];
+    if (rows.length === 0) throw new Error("OVERLAY_EPOCH_NOT_INITIALIZED");
+    return rows[0]!;
+  }
+
   async getCursor(): Promise<OverlayCursor> {
-    const rows = (await this.sql`
-      SELECT overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq
-      FROM overlay_epoch WHERE id = 1
-    `) as EpochRow[];
-    if (rows.length === 0) {
-      throw new Error("OVERLAY_EPOCH_NOT_INITIALIZED");
-    }
+    const rows = (await this.sql`SELECT overlay_epoch_uuid::text AS ep, logical_seq FROM overlay_epoch WHERE id = 1`) as Array<{ ep: string; logical_seq: string | number }>;
+    if (rows.length === 0) throw new Error("OVERLAY_EPOCH_NOT_INITIALIZED");
+    return { overlay_epoch_uuid: rows[0]!.ep, logical_seq: Number(rows[0]!.logical_seq) };
+  }
+
+  async checkRestoreFence(): Promise<{ ok: boolean; stored_timeline: number | null; live_timeline: number; stored_db_oid: string | null; live_db_oid: string }> {
+    const ep = await this.readEpochFenceTx(this.sql);
     return {
-      overlay_epoch_uuid: rows[0]!.overlay_epoch_uuid,
-      logical_seq: Number(rows[0]!.logical_seq),
+      ok: !isFenceBad(ep),
+      stored_timeline: ep.pg_timeline_id === null ? null : Number(ep.pg_timeline_id),
+      live_timeline: Number(ep.live_timeline_id),
+      stored_db_oid: ep.db_oid === null ? null : String(ep.db_oid),
+      live_db_oid: String(ep.live_db_oid),
     };
   }
 
-  /** Rotate overlay_epoch_uuid on PITR restore or failover fork so stale cursors fail closed. */
+  /** W3E-07: Fail-closed verification that PG16 storage page data_checksums are enabled. */
+  async checkDataChecksums(): Promise<{ ok: boolean; data_checksums: string }> {
+    const rows = (await this.sql`SHOW data_checksums`) as Array<{ data_checksums?: string }>;
+    const val = String(rows[0]?.data_checksums ?? "unknown").trim().toLowerCase();
+    return { ok: val === "on", data_checksums: val };
+  }
+
+  /** W3E-07: Verify RFC 8785 canonicalJson SHA-256 survives a live PG16 jsonb round-trip identically. */
+  async verifyCanonicalJsonbRoundTrip(sample: Record<string, unknown>): Promise<{ ok: boolean; before_sha: string; after_sha: string }> {
+    const before = canonicalJson(sample);
+    const before_sha = sha256Hex(before);
+    const rows = (await this.sql`SELECT ${before}::jsonb AS val`) as Array<{ val: unknown }>;
+    const parsed = typeof rows[0]?.val === "string" ? JSON.parse(rows[0].val) : rows[0]?.val;
+    const after_sha = sha256Hex(canonicalJson(parsed));
+    return { ok: before_sha === after_sha, before_sha, after_sha };
+  }
+
+  /** S11-01: Execute EXPLAIN (FORMAT JSON, BUFFERS) in a rolled-back READ ONLY txn; report Seq Scans + root buffers. */
+  async explainPlan(
+    sqlText: string,
+    params: unknown[] = [],
+  ): Promise<{ plan: unknown; seq_scan_tables: string[]; shared_hit_blocks: number; shared_read_blocks: number }> {
+    if (sqlText.includes(";")) throw new Error("EXPLAIN_SINGLE_STATEMENT_ONLY");
+    const rb = Symbol("explain_rollback");
+    let rawPlan: unknown = null;
+    try {
+      await this.sql.begin(async (tx) => {
+        await tx.unsafe("SET TRANSACTION READ ONLY");
+        const rows = (await tx.unsafe(`EXPLAIN (FORMAT JSON, BUFFERS) ${sqlText}`, params)) as Array<Record<string, unknown>>;
+        rawPlan = rows[0]?.["QUERY PLAN"] ?? null;
+        throw rb;
+      });
+    } catch (err) {
+      if (err !== rb) throw err;
+    }
+    const parsed = typeof rawPlan === "string" ? JSON.parse(rawPlan) : rawPlan;
+    const root = Array.isArray(parsed) ? (parsed[0] as Record<string, unknown> | undefined) : (parsed as Record<string, unknown> | undefined);
+    const seqSet = new Set<string>();
+    const walk = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      const n = node as Record<string, unknown>;
+      if (n["Node Type"] === "Seq Scan" && typeof n["Relation Name"] === "string") seqSet.add(n["Relation Name"]);
+      if (Array.isArray(n.Plans)) for (const c of n.Plans) walk(c);
+    };
+    const rootPlan = (root?.Plan as Record<string, unknown> | undefined) ?? undefined;
+    const planning = (root?.Planning as Record<string, unknown> | undefined) ?? undefined;
+    walk(rootPlan);
+    return {
+      plan: parsed,
+      seq_scan_tables: [...seqSet].sort(cmpCodeUnit),
+      shared_hit_blocks: Number(rootPlan?.["Shared Hit Blocks"] ?? 0) + Number(planning?.["Shared Hit Blocks"] ?? 0),
+      shared_read_blocks: Number(rootPlan?.["Shared Read Blocks"] ?? 0) + Number(planning?.["Shared Read Blocks"] ?? 0),
+    };
+  }
+
   async rotateEpoch(actorId = "system"): Promise<OverlayCursor> {
-    return await this.sql.begin(async (tx) => {
+    return this.sql.begin(async (tx) => {
       const rows = (await tx`
         UPDATE overlay_epoch
-        SET overlay_epoch_uuid = gen_random_uuid(),
-            logical_seq = logical_seq + 1,
-            updated_at = now()
-        WHERE id = 1
-        RETURNING overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq
-      `) as EpochRow[];
-      const ep = rows[0]!;
-      const seq = Number(ep.logical_seq);
-      await tx`
-        INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
-        VALUES (${seq}, ${ep.overlay_epoch_uuid}::uuid, 'EPOCH_ROTATED', '__epoch__', ${actorId}, '{}'::jsonb)
-      `;
-      return { overlay_epoch_uuid: ep.overlay_epoch_uuid, logical_seq: seq };
+        SET overlay_epoch_uuid = gen_random_uuid(), logical_seq = logical_seq + 1,
+            pg_timeline_id = (SELECT timeline_id FROM pg_control_checkpoint()),
+            db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()),
+            updated_at = clock_timestamp()
+        WHERE id = 1 RETURNING overlay_epoch_uuid::text AS ep, logical_seq
+      `) as Array<{ ep: string; logical_seq: string | number }>;
+      const seq = Number(rows[0]!.logical_seq);
+      const epUuid = rows[0]!.ep;
+      await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
+               VALUES (${seq}, ${epUuid}::uuid, 'EPOCH_ROTATED', '__epoch__', ${actorId}, '{}'::jsonb)`;
+      return { overlay_epoch_uuid: epUuid, logical_seq: seq };
     });
   }
 
-  /** Compute effective trust state using authoritative Postgres UTC clock inside a single REPEATABLE READ snapshot. */
   async getEffectiveState(logicalNodeId: string): Promise<TrustState> {
-    return await this.sql.begin(async (tx) => {
-      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      return this.getEffectiveStateTx(tx, logicalNodeId);
-    });
+    const rows = (await this.sql`SELECT effective_state FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as Array<{ effective_state: TrustState }>;
+    return rows.length === 0 ? "STALE" : rows[0]!.effective_state;
   }
 
   private async getEffectiveStateTx(tx: SQL, logicalNodeId: string): Promise<TrustState> {
-    const nodeRows = (await tx`
-      SELECT state, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId}
-    `) as Array<{ state: TrustState; dep_closure_sha: string }>;
-    if (nodeRows.length === 0) return "STALE";
+    const rows = (await tx`SELECT effective_state FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as Array<{ effective_state: TrustState }>;
+    return rows.length === 0 ? "STALE" : rows[0]!.effective_state;
+  }
 
-    const node = nodeRows[0]!;
-    if (FAIL_CLOSED_STATES.has(node.state)) return node.state;
-
-    const totalLeases = (await tx`
-      SELECT count(*)::int AS cnt FROM verification_leases WHERE logical_node_id = ${logicalNodeId}
-    `) as Array<{ cnt: number }>;
-    if ((totalLeases[0]?.cnt ?? 0) === 0) return node.state;
-
-    const matching = (await tx`
-      SELECT (clock_timestamp() >= expires_at) AS is_expired
-      FROM verification_leases
-      WHERE logical_node_id = ${logicalNodeId} AND dep_closure_sha = ${node.dep_closure_sha}
-      ORDER BY expires_at DESC
-      LIMIT 1
-    `) as Array<{ is_expired: boolean }>;
-
-    if (matching.length === 0 || matching[0]!.is_expired) {
-      return "LEASE_EXPIRED_UNVERIFIED";
-    }
-    return node.state;
+  async getNodeVerdict(logicalNodeId: string): Promise<{ effective_state: TrustState; verdict: NodeVerdict; output_hash_retracted: boolean } | undefined> {
+    const rows = (await this.sql`SELECT effective_state, verdict, output_hash_retracted FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as Array<{
+      effective_state: TrustState; verdict: NodeVerdict; output_hash_retracted: boolean;
+    }>;
+    return rows[0];
   }
 
   async getNode(logicalNodeId: string): Promise<OverlayNode | undefined> {
-    return await this.sql.begin(async (tx) => {
-      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      const rows = (await tx`
-        SELECT * FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId}
-      `) as NodeRow[];
-      if (rows.length === 0) return undefined;
-      const eff = await this.getEffectiveStateTx(tx, logicalNodeId);
-      return mapNodeRow(rows[0]!, eff);
-    });
+    const rows = (await this.sql`SELECT * FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as VerdictNodeRow[];
+    return rows.length === 0 ? undefined : mapVerdictRow(rows[0]!);
+  }
+
+  async getNodesBatch(logicalNodeIds: ReadonlyArray<string>): Promise<Map<string, OverlayNode>> {
+    const out = new Map<string, OverlayNode>();
+    if (logicalNodeIds.length === 0) return out;
+    const rows = (await this.sql`SELECT * FROM v_node_verdict WHERE logical_node_id = ANY(${[...logicalNodeIds]}::text[])`) as VerdictNodeRow[];
+    for (const r of rows) out.set(r.logical_node_id, mapVerdictRow(r));
+    return out;
   }
 
   async attachLease(
     logicalNodeId: string,
-    lease: {
-      level: LeaseLevel;
-      isolation: IsolationTier;
-      toolchain_sha: string;
-      env_hw_profile_sha: string;
-      dep_closure_sha: string;
-      expires_at_iso: string;
-    },
+    lease: { level: LeaseLevel; isolation: IsolationTier; toolchain_sha: string; env_hw_profile_sha: string; dep_closure_sha: string; expires_at_iso: string },
   ): Promise<VerificationLease> {
-    return await this.sql.begin(async (tx) => {
-      const epRows = (await tx`
-        UPDATE overlay_epoch
-        SET logical_seq = logical_seq + 1, updated_at = now()
-        WHERE id = 1
-        RETURNING overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq
-      `) as EpochRow[];
-      const seq = Number(epRows[0]!.logical_seq);
-      const exists = (await tx`
-        SELECT logical_node_id, dep_closure_sha, state FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE
-      `) as Array<{ logical_node_id: string; dep_closure_sha: string; state: TrustState }>;
+    return this.sql.begin(async (tx) => {
+      const { seq } = await this.bumpEpochTx(tx);
+      const exists = (await tx`SELECT dep_closure_sha, state FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{
+        dep_closure_sha: string; state: TrustState;
+      }>;
       if (exists.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
       if (exists[0]!.dep_closure_sha !== lease.dep_closure_sha) {
-        throw new Error(
-          `LEASE_CLOSURE_MISMATCH: node=${exists[0]!.dep_closure_sha} lease=${lease.dep_closure_sha}`,
-        );
+        throw new Error(`LEASE_CLOSURE_MISMATCH: node=${exists[0]!.dep_closure_sha} lease=${lease.dep_closure_sha}`);
       }
-
       const rows = (await tx`
-        INSERT INTO verification_leases (
-          logical_node_id, level, isolation, toolchain_sha, env_hw_profile_sha, dep_closure_sha, expires_at, created_seq
-        )
-        VALUES (
-          ${logicalNodeId}, ${lease.level}::lease_level, ${lease.isolation}::isolation_tier,
-          ${lease.toolchain_sha}, ${lease.env_hw_profile_sha}, ${lease.dep_closure_sha},
-          ${lease.expires_at_iso}::timestamptz, ${seq}
-        )
+        INSERT INTO verification_leases (logical_node_id, level, isolation, toolchain_sha, env_hw_profile_sha, dep_closure_sha, expires_at, created_seq)
+        VALUES (${logicalNodeId}, ${lease.level}::lease_level, ${lease.isolation}::isolation_tier, ${lease.toolchain_sha},
+                ${lease.env_hw_profile_sha}, ${lease.dep_closure_sha}, ${lease.expires_at_iso}::timestamptz, ${seq})
         RETURNING lease_id::text, logical_node_id, level, isolation, toolchain_sha, env_hw_profile_sha, dep_closure_sha,
                   expires_at, (clock_timestamp() >= expires_at) AS is_expired, created_seq
-      `) as LeaseRow[];
+      `) as Array<{
+        lease_id: string; logical_node_id: string; level: LeaseLevel; isolation: IsolationTier; toolchain_sha: string;
+        env_hw_profile_sha: string; dep_closure_sha: string; expires_at: Date | string; is_expired: boolean; created_seq: string | number;
+      }>;
       const r = rows[0]!;
-      // Attaching a fresh, unexpired lease matching the node's current dep_closure_sha restores LEASE_EXPIRED_UNVERIFIED -> FRESH
-      // (never overrides DISPUTED, PROVISIONAL_HOLD, TAINTED_PENDING_REVERIFY, or RETRACTED_NO_REPLACEMENT).
       if (exists[0]!.state === "LEASE_EXPIRED_UNVERIFIED" && !r.is_expired) {
-        await tx`
-          UPDATE bp_overlay_nodes
-          SET state = 'FRESH'::trust_state, overlay_seq = ${seq}
-          WHERE logical_node_id = ${logicalNodeId} AND state = 'LEASE_EXPIRED_UNVERIFIED'::trust_state
-        `;
+        await tx`UPDATE bp_overlay_nodes SET state = 'FRESH'::trust_state, overlay_seq = ${seq}
+                 WHERE logical_node_id = ${logicalNodeId} AND state = 'LEASE_EXPIRED_UNVERIFIED'::trust_state`;
       }
       return {
-        lease_id: r.lease_id,
-        logical_node_id: r.logical_node_id,
-        level: r.level,
-        isolation: r.isolation,
-        toolchain_sha: r.toolchain_sha,
-        env_hw_profile_sha: r.env_hw_profile_sha,
-        dep_closure_sha: r.dep_closure_sha,
-        expires_at_ms: new Date(r.expires_at).getTime(),
-        created_seq: Number(r.created_seq),
+        lease_id: r.lease_id, logical_node_id: r.logical_node_id, level: r.level, isolation: r.isolation,
+        toolchain_sha: r.toolchain_sha, env_hw_profile_sha: r.env_hw_profile_sha, dep_closure_sha: r.dep_closure_sha,
+        expires_at_ms: new Date(r.expires_at).getTime(), created_seq: Number(r.created_seq),
       };
     });
   }
 
-  /**
-   * Synchronous ACID ingest with FOR SHARE lock on transitive ancestors (ingest-vs-retract fence),
-   * automatic taint inheritance on ingest, re-ingest edge/lease cleanup, and fail-closed incomplete closure.
-   */
-  async ingestNode(input: IngestNodeInput, actorId: string): Promise<OverlayNode> {
-    return await this.sql.begin(async (tx) => this.ingestNodeTx(tx, input, actorId));
-  }
-
+  /** Single-CTE recursive `FOR SHARE` ancestor eligibility check (W3E-15, SUB-16). */
   private async hasIneligibleAncestorTx(tx: SQL, directDeps: ReadonlyArray<string>): Promise<boolean> {
     if (directDeps.length === 0) return false;
-
-    const visited = new Set<string>();
-    const queue: string[] = [...directDeps];
-    while (queue.length > 0) {
-      const id = queue.shift()!;
-      if (visited.has(id)) continue;
-      visited.add(id);
-
-      // Lock referenced ancestor row FOR SHARE to serialize against concurrent RETRACTS_ERROR!
-      const rows = (await tx`
-        SELECT logical_node_id, state, dep_closure_sha
-        FROM bp_overlay_nodes
-        WHERE logical_node_id = ${id}
-        FOR SHARE
-      `) as Array<{ logical_node_id: string; state: TrustState; dep_closure_sha: string }>;
-
-      if (rows.length === 0) {
-        return true; // Missing ancestor fails closed -> TAINTED_PENDING_REVERIFY
-      }
-      const eff = await this.getEffectiveStateTx(tx, id);
-      if (FAIL_CLOSED_STATES.has(eff)) {
-        return true;
-      }
-
-      const nextEdges = (await tx`
-        SELECT to_node_id FROM bp_overlay_edges
-        WHERE from_node_id = ${id} AND kind = 'DEPENDS_ON'
-      `) as Array<{ to_node_id: string }>;
-      for (const e of nextEdges) {
-        if (!visited.has(e.to_node_id)) queue.push(e.to_node_id);
-      }
-    }
-    return false;
+    const rows = (await tx`
+      WITH RECURSIVE deps(node_id) AS (
+        SELECT unnest(${[...directDeps]}::text[])
+        UNION
+        SELECT e.to_node_id FROM bp_overlay_edges e JOIN deps d ON e.from_node_id = d.node_id WHERE e.kind = 'DEPENDS_ON'
+      ),
+      locked AS MATERIALIZED (
+        SELECT n.logical_node_id FROM bp_overlay_nodes n WHERE n.logical_node_id IN (SELECT node_id FROM deps)
+        ORDER BY n.logical_node_id FOR SHARE
+      )
+      SELECT EXISTS (
+        SELECT 1 FROM deps d LEFT JOIN v_node_verdict v ON v.logical_node_id = d.node_id
+        WHERE d.node_id NOT IN (SELECT logical_node_id FROM locked)
+           OR v.effective_state IN (
+             'DISPUTED','PROVISIONAL_HOLD','STALE','TAINTED_PENDING_REVERIFY',
+             'CLOSURE_INCOMPLETE_UNVERIFIED','LEASE_EXPIRED_UNVERIFIED','RETRACTED_NO_REPLACEMENT'
+           )
+      ) AS has_bad
+    `) as Array<{ has_bad: boolean }>;
+    return rows[0]?.has_bad === true;
   }
 
-  private async ingestNodeTx(tx: SQL, input: IngestNodeInput, actorId: string): Promise<OverlayNode> {
-    // Lock singleton epoch row FOR UPDATE first so every overlay mutation gets a strict total order.
-    const epRows = (await tx`
-      UPDATE overlay_epoch
-      SET logical_seq = logical_seq + 1, updated_at = now()
-      WHERE id = 1
-      RETURNING overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq
-    `) as EpochRow[];
-    const epUuid = epRows[0]!.overlay_epoch_uuid;
-    const seq = Number(epRows[0]!.logical_seq);
+  private async isOutputHashRetractedTx(tx: SQL, canonicalSha256: string): Promise<boolean> {
+    const rows = (await tx`
+      SELECT (
+        EXISTS (SELECT 1 FROM bp_overlay_nodes WHERE retracted_output_sha256 = ${canonicalSha256})
+        OR EXISTS (SELECT 1 FROM bp_ledger WHERE kind = 'AUDIT' AND state = 'TAINTED' AND subject_id = ${`retracted_output:${canonicalSha256}`})
+      ) AS retracted
+    `) as Array<{ retracted: boolean }>;
+    return rows[0]?.retracted === true;
+  }
 
-    let initialState: TrustState = input.closure_complete ? "FRESH" : "CLOSURE_INCOMPLETE_UNVERIFIED";
-    if (input.closure_complete) {
-      const ancestorBad = await this.hasIneligibleAncestorTx(
-        tx,
-        input.deps.map((d) => d.to_node_id),
-      );
-      if (ancestorBad) {
-        initialState = "TAINTED_PENDING_REVERIFY";
-      }
-    }
-
-    const taintFlags = initialState === "TAINTED_PENDING_REVERIFY" ? ["ANCESTOR_INELIGIBLE"] : [];
-
-    // Check existing node: prevent silent resurrection of a RETRACTED_NO_REPLACEMENT node,
-    // and track whether content/closure changed so reverse dependents are re-tainted.
-    const prevRows = (await tx`
-      SELECT state, canonical_sha256, dep_closure_sha
-      FROM bp_overlay_nodes
-      WHERE logical_node_id = ${input.logical_node_id}
-      FOR UPDATE
-    `) as Array<{ state: TrustState; canonical_sha256: string; dep_closure_sha: string }>;
-
-    if (prevRows.length > 0 && prevRows[0]!.state === "RETRACTED_NO_REPLACEMENT") {
-      throw new Error(`CANNOT_RESURRECT_RETRACTED_NODE: ${input.logical_node_id}`);
-    }
-    // W3-C V-04 / W3-E W3E-14: Never allow re-ingest to silently launder LEASE_EXPIRED_UNVERIFIED,
-    // DISPUTED, or PROVISIONAL_HOLD back to FRESH by wiping expired leases or overwriting active disputes/holds.
-    if (prevRows.length > 0 && initialState === "FRESH") {
-      const prevEff = await this.getEffectiveStateTx(tx, input.logical_node_id);
-      if (prevEff === "LEASE_EXPIRED_UNVERIFIED" || prevEff === "DISPUTED" || prevEff === "PROVISIONAL_HOLD") {
-        initialState = prevEff;
-      }
-    }
-    const contentChanged =
-      prevRows.length > 0 &&
-      (prevRows[0]!.canonical_sha256 !== input.canonical_sha256 ||
-        prevRows[0]!.dep_closure_sha !== input.dep_closure_sha);
-
-    // Upsert node head synchronously inside the same transaction.
-    const nodeRows = (await tx`
-      INSERT INTO bp_overlay_nodes (
-        logical_node_id, repo_id, git_commit_sha, dep_closure_sha, ir_schema_version,
-        canonical_sha256, is_confirmed, source_time, valid_from, valid_to, state,
-        replaced_by_node_id, overlay_seq, taint_flags
-      )
-      VALUES (
-        ${input.logical_node_id}, ${input.repo_id}, ${input.git_commit_sha}, ${input.dep_closure_sha},
-        ${input.ir_schema_version}, ${input.canonical_sha256}, ${input.is_confirmed},
-        ${input.source_time}::timestamptz, now(), NULL, ${initialState}::trust_state,
-        NULL, ${seq}, ${taintFlags}
-      )
-      ON CONFLICT (logical_node_id) DO UPDATE SET
-        repo_id = EXCLUDED.repo_id,
-        git_commit_sha = EXCLUDED.git_commit_sha,
-        dep_closure_sha = EXCLUDED.dep_closure_sha,
-        ir_schema_version = EXCLUDED.ir_schema_version,
-        canonical_sha256 = EXCLUDED.canonical_sha256,
-        is_confirmed = EXCLUDED.is_confirmed,
-        source_time = EXCLUDED.source_time,
-        valid_from = now(),
-        valid_to = NULL,
-        state = EXCLUDED.state,
-        replaced_by_node_id = NULL,
-        overlay_seq = EXCLUDED.overlay_seq,
-        taint_flags = EXCLUDED.taint_flags
-      RETURNING *
-    `) as NodeRow[];
-
-    // Clean stale DEPENDS_ON edges and obsolete leases on re-ingest.
-    await tx`DELETE FROM bp_overlay_edges WHERE from_node_id = ${input.logical_node_id} AND kind = 'DEPENDS_ON'`;
-    await tx`
-      DELETE FROM verification_leases
-      WHERE logical_node_id = ${input.logical_node_id} AND dep_closure_sha <> ${input.dep_closure_sha}
-    `;
-
-    for (const dep of input.deps) {
-      // Only create FK-backed edge when dep row exists (missing dep already tainted node above).
-      const depExists = (await tx`
-        SELECT 1 FROM bp_overlay_nodes WHERE logical_node_id = ${dep.to_node_id}
-      `) as Array<{ "?column?": number }>;
-      if (depExists.length > 0) {
-        await tx`
-          INSERT INTO bp_overlay_edges (from_node_id, to_node_id, kind, precision_tier, created_seq)
-          VALUES (${input.logical_node_id}, ${dep.to_node_id}, 'DEPENDS_ON'::edge_kind, ${dep.precision}, ${seq})
-          ON CONFLICT DO NOTHING
-        `;
-      }
-    }
-
-    // If an existing node's content or closure changed, mark reverse dependents TAINTED_PENDING_REVERIFY
-    // using UNION (visited-set deduplication — avoids exponential diamond-graph blowup) AND invalidate
-    // any PENDING approval_pauses referencing the modified node or tainted dependents (W3-E W3E-04).
-    if (contentChanged) {
-      const taintedMod = (await tx`
+  private async taintDependentsAndInvalidatePausesTx(
+    tx: SQL,
+    rootIds: ReadonlyArray<string>,
+    seq: number,
+    extraContractSha?: string,
+  ): Promise<string[]> {
+    let taintedIds: string[] = [];
+    if (rootIds.length > 0) {
+      const taintedRows = (await tx`
         WITH RECURSIVE rev_deps(node_id) AS (
-          SELECT e.from_node_id
-          FROM bp_overlay_edges e
-          WHERE e.to_node_id = ${input.logical_node_id} AND e.kind = 'DEPENDS_ON'
+          SELECT e.from_node_id FROM bp_overlay_edges e WHERE e.to_node_id = ANY(${[...rootIds]}::text[]) AND e.kind = 'DEPENDS_ON'
           UNION
-          SELECT e.from_node_id
-          FROM bp_overlay_edges e
-          JOIN rev_deps r ON e.to_node_id = r.node_id
-          WHERE e.kind = 'DEPENDS_ON'
+          SELECT e.from_node_id FROM bp_overlay_edges e JOIN rev_deps r ON e.to_node_id = r.node_id WHERE e.kind = 'DEPENDS_ON'
         )
         UPDATE bp_overlay_nodes n
-        SET state = 'TAINTED_PENDING_REVERIFY'::trust_state,
-            overlay_seq = ${seq},
-            taint_flags = CASE
-              WHEN 'ANCESTOR_MODIFIED' = ANY(n.taint_flags) THEN n.taint_flags
-              ELSE array_append(n.taint_flags, 'ANCESTOR_MODIFIED')
-            END
-        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps)
-          AND n.state <> 'RETRACTED_NO_REPLACEMENT'
+        SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${seq},
+            taint_flags = CASE WHEN 'ANCESTOR_RETRACTED' = ANY(n.taint_flags) THEN n.taint_flags ELSE array_append(n.taint_flags, 'ANCESTOR_RETRACTED') END
+        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps) AND n.state <> 'RETRACTED_NO_REPLACEMENT'
         RETURNING n.logical_node_id
       `) as Array<{ logical_node_id: string }>;
-      const affectedShas = [prevRows[0]!.canonical_sha256];
-      const affectedIds = [input.logical_node_id, ...taintedMod.map((r) => r.logical_node_id)];
+      taintedIds = taintedRows.map((r) => r.logical_node_id).sort(cmpCodeUnit);
+    }
+    const allIds = [...rootIds, ...taintedIds];
+    if (allIds.length > 0 || extraContractSha) {
       await tx`
-        UPDATE approval_pauses
-        SET status = 'INVALIDATED_BY_TAINT', resolved_at = now()
-        WHERE status = 'PENDING'
-          AND (
-            approved_contract_sha256 = ANY(${affectedShas})
-            OR approved_contract_sha256 IN (
-              SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${affectedIds})
-            )
+        UPDATE approval_pauses SET status = 'INVALIDATED_BY_TAINT', resolved_at = clock_timestamp()
+        WHERE status = 'PENDING' AND (
+          (${extraContractSha ?? null}::text IS NOT NULL AND approved_contract_sha256 = ${extraContractSha ?? null})
+          OR approved_contract_sha256 IN (
+            SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${allIds}::text[])
           )
+        )
       `;
     }
-
-    await tx`
-      INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
-      VALUES (
-        ${seq}, ${epUuid}::uuid, 'NODE_INGESTED', ${input.logical_node_id}, ${actorId},
-        ${JSON.stringify({ state: initialState, dep_count: input.deps.length })}::jsonb
-      )
-    `;
-
-    return mapNodeRow(nodeRows[0]!, initialState);
+    return taintedIds;
   }
 
-  /**
-   * Atomic cross-plane CAS transaction verifying:
-   * 1. Full Overlay cursor (overlay_epoch_uuid, logical_seq) under FOR UPDATE lock
-   * 2. Every incoming dep is explicitly declared in expected_dep_shas
-   * 3. Every dep exists, matches git_commit_sha, and has an eligible effective state under FOR SHARE lock
-   */
-  async commitWithCrossPlaneCas(
-    req: CrossPlaneCasRequest,
-  ): Promise<{ ok: true; node: OverlayNode; cursor: OverlayCursor } | { ok: false; code: string; detail: string }> {
-    return await this.sql.begin(async (tx) => {
-      const epRows = (await tx`
-        SELECT overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq
-        FROM overlay_epoch WHERE id = 1 FOR UPDATE
-      `) as EpochRow[];
-      const curEpoch = epRows[0]!.overlay_epoch_uuid;
-      const curSeq = Number(epRows[0]!.logical_seq);
-
-      if (req.expected_cursor.overlay_epoch_uuid !== curEpoch) {
-        return { ok: false as const, code: "STALE_EPOCH", detail: "overlay_epoch_uuid mismatch" };
-      }
-      if (req.expected_cursor.logical_seq !== curSeq) {
-        return {
-          ok: false as const,
-          code: "CAS_CONFLICT",
-          detail: `expected seq ${req.expected_cursor.logical_seq}, actual ${curSeq}`,
-        };
-      }
-
-      for (const dep of req.node.deps) {
-        if (!Object.hasOwn(req.expected_dep_shas, dep.to_node_id)) {
-          return {
-            ok: false as const,
-            code: "MISSING_EXPECTED_DEP_SHA",
-            detail: `dependency ${dep.to_node_id} omitted from expected_dep_shas`,
-          };
-        }
-      }
-
-      const depEntries = Object.entries(req.expected_dep_shas).sort(([a], [b]) => cmpCodeUnit(a, b));
-      for (const [depId, expectedSha] of depEntries) {
-        const depRows = (await tx`
-          SELECT logical_node_id, git_commit_sha FROM bp_overlay_nodes
-          WHERE logical_node_id = ${depId} FOR SHARE
-        `) as Array<{ logical_node_id: string; git_commit_sha: string }>;
-        if (depRows.length === 0) {
-          return { ok: false as const, code: "DEP_MISSING", detail: `dependency ${depId} not found` };
-        }
-        if (depRows[0]!.git_commit_sha !== expectedSha) {
-          return {
-            ok: false as const,
-            code: "DEP_SHA_MISMATCH",
-            detail: `${depId} expected ${expectedSha}, got ${depRows[0]!.git_commit_sha}`,
-          };
-        }
-        const eff = await this.getEffectiveStateTx(tx, depId);
-        if (FAIL_CLOSED_STATES.has(eff)) {
-          return {
-            ok: false as const,
-            code: "DEP_INELIGIBLE",
-            detail: `${depId} is in fail-closed state ${eff}`,
-          };
-        }
-      }
-
-      const node = await this.ingestNodeTx(tx, req.node, req.actor_id);
-      const nextCursor: OverlayCursor = { overlay_epoch_uuid: curEpoch, logical_seq: node.overlay_seq };
-      return { ok: true as const, node, cursor: nextCursor };
+  /** S25-03: Retract an output hash in bp_ledger, mark matching nodes RETRACTED_NO_REPLACEMENT, taint dependents & invalidate pauses. */
+  async retractOutputHash(canonicalSha256: string, actorId: string, reason: string): Promise<string[]> {
+    return this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(732003)`;
+      const { epUuid, seq } = await this.bumpEpochTx(tx);
+      const last = (await tx`SELECT entry_hash FROM bp_ledger ORDER BY seq DESC LIMIT 1`) as Array<{ entry_hash: string }>;
+      const prevHash = last[0]?.entry_hash ?? "GENESIS";
+      const payload = { canonical_sha256: canonicalSha256, reason };
+      const subjectId = `retracted_output:${canonicalSha256}`;
+      const entryHash = sha256Hex(canonicalJson({
+        prev_hash: prevHash, kind: "AUDIT", subject_id: subjectId, state: "TAINTED", proof_class: null,
+        abstain_reason: null, host_fp: null, probe_sha: null, overlay_epoch_uuid: epUuid, overlay_seq: seq, actor_id: actorId, payload_json: payload,
+      }));
+      await tx`INSERT INTO bp_ledger (prev_hash, entry_hash, kind, subject_id, state, overlay_epoch_uuid, overlay_seq, actor_id, payload_json)
+               VALUES (${prevHash}, ${entryHash}, 'AUDIT'::bp_ledger_kind, ${subjectId}, 'TAINTED', ${epUuid}::uuid, ${seq}, ${actorId}, ${canonicalJson(payload)}::jsonb)`;
+      const affected = (await tx`
+        UPDATE bp_overlay_nodes
+        SET state = 'RETRACTED_NO_REPLACEMENT'::trust_state, retracted_output_sha256 = canonical_sha256,
+            replaced_by_node_id = NULL, valid_to = clock_timestamp(), overlay_seq = ${seq},
+            taint_flags = CASE WHEN 'OUTPUT_HASH_RETRACTED' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'OUTPUT_HASH_RETRACTED') END
+        WHERE canonical_sha256 = ${canonicalSha256} RETURNING logical_node_id
+      `) as Array<{ logical_node_id: string }>;
+      const affectedIds = affected.map((r) => r.logical_node_id).sort(cmpCodeUnit);
+      await this.taintDependentsAndInvalidatePausesTx(tx, affectedIds, seq, canonicalSha256);
+      return affectedIds;
     });
   }
 
-  /**
-   * Synchronous reverse-transitive RETRACTS_ERROR in a single ACID Postgres transaction.
-   * Also invalidates any PENDING approval_pauses referencing retracted/tainted contracts.
-   */
-  async retractError(
-    logicalNodeId: string,
-    actorId: string,
-    replacementNodeId: string | null = null,
-  ): Promise<string[]> {
-    return await this.sql.begin(async (tx) => {
-      const epRows = (await tx`
-        UPDATE overlay_epoch
-        SET logical_seq = logical_seq + 1, updated_at = now()
-        WHERE id = 1
-        RETURNING overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq
-      `) as EpochRow[];
-      const epUuid = epRows[0]!.overlay_epoch_uuid;
-      const seq = Number(epRows[0]!.logical_seq);
+  async ingestNode(input: IngestNodeInput, actorId: string): Promise<OverlayNode> {
+    return this.sql.begin(async (tx) => this.ingestNodeTx(tx, input, actorId));
+  }
 
-      const targetRows = (await tx`
-        SELECT logical_node_id FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE
+  private async ingestNodeTx(tx: SQL, input: IngestNodeInput, actorId: string): Promise<OverlayNode> {
+    const { epUuid, seq } = await this.bumpEpochTx(tx);
+    const prevRows = (await tx`SELECT state, canonical_sha256, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${input.logical_node_id} FOR UPDATE`) as Array<{
+      state: TrustState; canonical_sha256: string; dep_closure_sha: string;
+    }>;
+    if (prevRows.length > 0 && prevRows[0]!.state === "RETRACTED_NO_REPLACEMENT") {
+      throw new Error(`CANNOT_RESURRECT_RETRACTED_NODE: ${input.logical_node_id}`);
+    }
+
+    const taintSet = new Set<string>(input.taint_flags ?? []);
+    let initialState: TrustState = input.closure_complete ? "FRESH" : "CLOSURE_INCOMPLETE_UNVERIFIED";
+    if (await this.isOutputHashRetractedTx(tx, input.canonical_sha256)) {
+      initialState = "RETRACTED_NO_REPLACEMENT";
+      taintSet.add("OUTPUT_HASH_RETRACTED");
+    } else if (input.closure_complete && (await this.hasIneligibleAncestorTx(tx, input.deps.map((d) => d.to_node_id)))) {
+      initialState = "TAINTED_PENDING_REVERIFY";
+      taintSet.add("ANCESTOR_INELIGIBLE");
+    }
+
+    if (prevRows.length > 0 && initialState === "FRESH") {
+      const prevEff = await this.getEffectiveStateTx(tx, input.logical_node_id);
+      if (prevEff === "LEASE_EXPIRED_UNVERIFIED" || prevEff === "DISPUTED" || prevEff === "PROVISIONAL_HOLD") initialState = prevEff;
+    }
+
+    const contentChanged =
+      prevRows.length > 0 &&
+      (prevRows[0]!.canonical_sha256 !== input.canonical_sha256 || prevRows[0]!.dep_closure_sha !== input.dep_closure_sha);
+
+    const taintFlags = [...taintSet].sort(cmpCodeUnit);
+    const risks = [...new Set(input.non_omittable_risks ?? [])].sort(cmpCodeUnit);
+    const driftFlags = [...new Set(input.drift_flags ?? [])].sort(cmpCodeUnit);
+    const negProbesJson = JSON.stringify([...(input.negative_dep_probes ?? [])].sort(cmpCodeUnit));
+
+    await tx`
+      INSERT INTO bp_overlay_nodes (
+        logical_node_id, repo_id, git_commit_sha, dep_closure_sha, ir_schema_version, canonical_sha256,
+        is_confirmed, source_time, valid_from, valid_to, state, replaced_by_node_id, overlay_seq,
+        non_omittable_risks, drift_flags, taint_flags, negative_dep_probes_json
+      )
+      VALUES (
+        ${input.logical_node_id}, ${input.repo_id}, ${input.git_commit_sha}, ${input.dep_closure_sha},
+        ${input.ir_schema_version}, ${input.canonical_sha256}, ${input.is_confirmed}, ${input.source_time}::timestamptz,
+        clock_timestamp(), NULL, ${initialState}::trust_state, NULL, ${seq}, ${risks}, ${driftFlags}, ${taintFlags}, ${negProbesJson}::jsonb
+      )
+      ON CONFLICT (logical_node_id) DO UPDATE SET
+        repo_id = EXCLUDED.repo_id, git_commit_sha = EXCLUDED.git_commit_sha, dep_closure_sha = EXCLUDED.dep_closure_sha,
+        ir_schema_version = EXCLUDED.ir_schema_version, canonical_sha256 = EXCLUDED.canonical_sha256,
+        is_confirmed = EXCLUDED.is_confirmed, source_time = EXCLUDED.source_time, valid_from = clock_timestamp(),
+        valid_to = NULL, state = EXCLUDED.state, replaced_by_node_id = NULL, overlay_seq = EXCLUDED.overlay_seq,
+        retracted_output_sha256 = CASE WHEN EXCLUDED.state = 'RETRACTED_NO_REPLACEMENT'::trust_state THEN EXCLUDED.canonical_sha256 ELSE NULL END,
+        non_omittable_risks = EXCLUDED.non_omittable_risks, drift_flags = EXCLUDED.drift_flags,
+        taint_flags = EXCLUDED.taint_flags, negative_dep_probes_json = EXCLUDED.negative_dep_probes_json
+    `;
+
+    await tx`DELETE FROM bp_overlay_edges WHERE from_node_id = ${input.logical_node_id} AND kind = 'DEPENDS_ON'`;
+    await tx`DELETE FROM verification_leases WHERE logical_node_id = ${input.logical_node_id} AND dep_closure_sha <> ${input.dep_closure_sha}`;
+
+    if (input.deps.length > 0) {
+      const present = new Set(
+        ((await tx`SELECT logical_node_id FROM bp_overlay_nodes WHERE logical_node_id = ANY(${input.deps.map((d) => d.to_node_id)}::text[])`) as Array<{ logical_node_id: string }>).map(
+          (r) => r.logical_node_id,
+        ),
+      );
+      for (const dep of input.deps) {
+        if (present.has(dep.to_node_id)) {
+          await tx`INSERT INTO bp_overlay_edges (from_node_id, to_node_id, kind, precision_tier, created_seq)
+                   VALUES (${input.logical_node_id}, ${dep.to_node_id}, 'DEPENDS_ON'::edge_kind, ${dep.precision}, ${seq}) ON CONFLICT DO NOTHING`;
+        }
+      }
+    }
+
+    if (contentChanged) {
+      const taintedMod = (await tx`
+        WITH RECURSIVE rev_deps(node_id) AS (
+          SELECT e.from_node_id FROM bp_overlay_edges e WHERE e.to_node_id = ${input.logical_node_id} AND e.kind = 'DEPENDS_ON'
+          UNION
+          SELECT e.from_node_id FROM bp_overlay_edges e JOIN rev_deps r ON e.to_node_id = r.node_id WHERE e.kind = 'DEPENDS_ON'
+        )
+        UPDATE bp_overlay_nodes n
+        SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${seq},
+            taint_flags = CASE WHEN 'ANCESTOR_MODIFIED' = ANY(n.taint_flags) THEN n.taint_flags ELSE array_append(n.taint_flags, 'ANCESTOR_MODIFIED') END
+        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps) AND n.state <> 'RETRACTED_NO_REPLACEMENT'
+        RETURNING n.logical_node_id
       `) as Array<{ logical_node_id: string }>;
-      if (targetRows.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
+      const affectedIds = [input.logical_node_id, ...taintedMod.map((r) => r.logical_node_id)];
+      await tx`
+        UPDATE approval_pauses SET status = 'INVALIDATED_BY_TAINT', resolved_at = clock_timestamp()
+        WHERE status = 'PENDING' AND (approved_contract_sha256 = ${prevRows[0]!.canonical_sha256}
+          OR approved_contract_sha256 IN (SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${affectedIds})))
+      `;
+    }
 
+    await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
+             VALUES (${seq}, ${epUuid}::uuid, 'NODE_INGESTED', ${input.logical_node_id}, ${actorId}, ${JSON.stringify({ state: initialState, dep_count: input.deps.length })}::jsonb)`;
+    const viewRows = (await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${input.logical_node_id}`) as VerdictNodeRow[];
+    return mapVerdictRow(viewRows[0]!);
+  }
+
+  /** Truth 2 Drift Wire: HIGH drift transitions FRESH/SUSPECTED/PENDING_SUPERSESSION -> DISPUTED; MEDIUM -> SUSPECTED. */
+  async recordRuntimeDrift(logicalNodeId: string, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string): Promise<OverlayNode> {
+    if (driftEvents.length === 0) {
+      const existing = await this.getNode(logicalNodeId);
+      if (!existing) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
+      return existing;
+    }
+    return this.sql.begin(async (tx) => {
+      const { epUuid, seq } = await this.bumpEpochTx(tx);
+      const curRows = (await tx`SELECT state, drift_flags FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{
+        state: TrustState; drift_flags: string[] | null;
+      }>;
+      if (curRows.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
+      const cur = curRows[0]!;
+      const mergedFlags = [...new Set([...(cur.drift_flags ?? []), ...driftEvents.map((e) => e.kind)])].sort(cmpCodeUnit);
+      const hasHigh = driftEvents.some((e) => e.severity === "HIGH");
+      let nextState = cur.state;
+      if (hasHigh && (cur.state === "FRESH" || cur.state === "SUSPECTED" || cur.state === "PENDING_SUPERSESSION")) nextState = "DISPUTED";
+      else if (!hasHigh && cur.state === "FRESH") nextState = "SUSPECTED";
+      await tx`UPDATE bp_overlay_nodes SET state = ${nextState}::trust_state, drift_flags = ${mergedFlags}, overlay_seq = ${seq} WHERE logical_node_id = ${logicalNodeId}`;
+      await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
+               VALUES (${seq}, ${epUuid}::uuid, 'RUNTIME_DRIFT', ${logicalNodeId}, ${actorId}, ${JSON.stringify({ next_state: nextState, events: driftEvents })}::jsonb)`;
+      const viewRows = (await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as VerdictNodeRow[];
+      return mapVerdictRow(viewRows[0]!);
+    });
+  }
+
+  async commitWithCrossPlaneCas(
+    req: CrossPlaneCasRequest,
+  ): Promise<{ ok: true; node: OverlayNode; cursor: OverlayCursor } | { ok: false; code: string; detail: string }> {
+    return this.sql.begin(async (tx) => {
+      const ep = await this.readEpochFenceTx(tx, true);
+      if (isFenceBad(ep)) return { ok: false as const, code: "STALE_EPOCH", detail: "restore timeline/db_oid changed; rotateEpoch() required" };
+      const curSeq = Number(ep.logical_seq);
+      if (req.expected_cursor.overlay_epoch_uuid !== ep.overlay_epoch_uuid) {
+        return { ok: false as const, code: "STALE_EPOCH", detail: "overlay_epoch_uuid mismatch" };
+      }
+      if (req.expected_cursor.logical_seq !== curSeq) {
+        return { ok: false as const, code: "CAS_CONFLICT", detail: `expected seq ${req.expected_cursor.logical_seq}, actual ${curSeq}` };
+      }
+      for (const dep of req.node.deps) {
+        if (!Object.hasOwn(req.expected_dep_shas, dep.to_node_id)) {
+          return { ok: false as const, code: "MISSING_EXPECTED_DEP_SHA", detail: `dependency ${dep.to_node_id} omitted from expected_dep_shas` };
+        }
+      }
+      for (const [depId, expectedSha] of Object.entries(req.expected_dep_shas).sort(([a], [b]) => cmpCodeUnit(a, b))) {
+        const depRows = (await tx`SELECT git_commit_sha FROM bp_overlay_nodes WHERE logical_node_id = ${depId} FOR SHARE`) as Array<{ git_commit_sha: string }>;
+        if (depRows.length === 0) return { ok: false as const, code: "DEP_MISSING", detail: `dependency ${depId} not found` };
+        if (depRows[0]!.git_commit_sha !== expectedSha) return { ok: false as const, code: "DEP_SHA_MISMATCH", detail: `${depId} expected ${expectedSha}, got ${depRows[0]!.git_commit_sha}` };
+        const eff = await this.getEffectiveStateTx(tx, depId);
+        if (FAIL_CLOSED_STATES.has(eff)) return { ok: false as const, code: "DEP_INELIGIBLE", detail: `${depId} is in fail-closed state ${eff}` };
+      }
+      const node = await this.ingestNodeTx(tx, req.node, req.actor_id);
+      return { ok: true as const, node, cursor: { overlay_epoch_uuid: ep.overlay_epoch_uuid, logical_seq: node.overlay_seq } };
+    });
+  }
+
+  async retractError(logicalNodeId: string, actorId: string, replacementNodeId: string | null = null): Promise<string[]> {
+    return this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(732003)`;
+      const { epUuid, seq } = await this.bumpEpochTx(tx);
+      const target = (await tx`SELECT logical_node_id, canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{ logical_node_id: string; canonical_sha256: string }>;
+      if (target.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
       const nextState: TrustState = replacementNodeId !== null ? "STALE" : "RETRACTED_NO_REPLACEMENT";
       await tx`
         UPDATE bp_overlay_nodes
-        SET state = ${nextState}::trust_state,
-            replaced_by_node_id = ${replacementNodeId},
-            valid_to = now(),
-            overlay_seq = ${seq},
-            taint_flags = array_append(taint_flags, 'RETRACTED_ORIGIN')
+        SET state = ${nextState}::trust_state, retracted_output_sha256 = canonical_sha256, replaced_by_node_id = ${replacementNodeId},
+            valid_to = clock_timestamp(), overlay_seq = ${seq},
+            taint_flags = CASE WHEN 'RETRACTED_ORIGIN' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'RETRACTED_ORIGIN') END
         WHERE logical_node_id = ${logicalNodeId}
       `;
-
-      // Recursive CTE using UNION (set-deduplicated per iteration — O(V+E), immune to diamond blowup).
-      const taintedRows = (await tx`
-        WITH RECURSIVE rev_deps(node_id) AS (
-          SELECT e.from_node_id
-          FROM bp_overlay_edges e
-          WHERE e.to_node_id = ${logicalNodeId} AND e.kind = 'DEPENDS_ON'
-          UNION
-          SELECT e.from_node_id
-          FROM bp_overlay_edges e
-          JOIN rev_deps r ON e.to_node_id = r.node_id
-          WHERE e.kind = 'DEPENDS_ON'
-        )
-        UPDATE bp_overlay_nodes n
-        SET state = 'TAINTED_PENDING_REVERIFY'::trust_state,
-            overlay_seq = ${seq},
-            taint_flags = CASE
-              WHEN 'ANCESTOR_RETRACTED' = ANY(n.taint_flags) THEN n.taint_flags
-              ELSE array_append(n.taint_flags, 'ANCESTOR_RETRACTED')
-            END
-        WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps)
-          AND n.state <> 'RETRACTED_NO_REPLACEMENT'
-        RETURNING n.logical_node_id
-      `) as Array<{ logical_node_id: string }>;
-
-      const taintedIds = taintedRows.map((r) => r.logical_node_id).sort();
-
-      // Invalidate any pending approval pauses tied to the retracted or tainted contracts.
-      const affectedIds = [logicalNodeId, ...taintedIds];
-      await tx`
-        UPDATE approval_pauses
-        SET status = 'INVALIDATED_BY_TAINT', resolved_at = now()
-        WHERE status = 'PENDING'
-          AND approved_contract_sha256 IN (
-            SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${affectedIds})
-          )
-      `;
-
-      await tx`
-        INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
-        VALUES (
-          ${seq}, ${epUuid}::uuid, 'RETRACTS_ERROR', ${logicalNodeId}, ${actorId},
-          ${JSON.stringify({ replacement_node_id: replacementNodeId, tainted_dependents: taintedIds })}::jsonb
-        )
-      `;
-
+      const lastLed = (await tx`SELECT entry_hash FROM bp_ledger ORDER BY seq DESC LIMIT 1`) as Array<{ entry_hash: string }>;
+      const prevHash = lastLed[0]?.entry_hash ?? "GENESIS";
+      const subj = `retracted_output:${target[0]!.canonical_sha256}`;
+      const pay = { canonical_sha256: target[0]!.canonical_sha256, logical_node_id: logicalNodeId, replacement_node_id: replacementNodeId };
+      const eHash = sha256Hex(canonicalJson({
+        prev_hash: prevHash, kind: "AUDIT", subject_id: subj, state: "TAINTED", proof_class: null, abstain_reason: null,
+        host_fp: null, probe_sha: null, overlay_epoch_uuid: epUuid, overlay_seq: seq, actor_id: actorId, payload_json: pay,
+      }));
+      await tx`INSERT INTO bp_ledger (prev_hash, entry_hash, kind, subject_id, state, overlay_epoch_uuid, overlay_seq, actor_id, payload_json)
+               VALUES (${prevHash}, ${eHash}, 'AUDIT'::bp_ledger_kind, ${subj}, 'TAINTED', ${epUuid}::uuid, ${seq}, ${actorId}, ${canonicalJson(pay)}::jsonb)`;
+      const taintedIds = await this.taintDependentsAndInvalidatePausesTx(tx, [logicalNodeId], seq, target[0]!.canonical_sha256);
+      await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
+               VALUES (${seq}, ${epUuid}::uuid, 'RETRACTS_ERROR', ${logicalNodeId}, ${actorId},
+                       ${JSON.stringify({ replacement_node_id: replacementNodeId, tainted_dependents: taintedIds })}::jsonb)`;
       return taintedIds;
     });
   }
 
-  /**
-   * Persist a restart-surviving approval pause.
-   * Serializes under the epoch lock and verifies the target contract exists and is NOT fail-closed.
-   */
+  private async assertContractEligibleTx(tx: SQL, contractSha: string): Promise<void> {
+    const locked = (await tx`SELECT logical_node_id FROM bp_overlay_nodes WHERE canonical_sha256 = ${contractSha} FOR SHARE`) as Array<{ logical_node_id: string }>;
+    if (locked.length === 0) throw new Error(`CONTRACT_NOT_FOUND: ${contractSha}`);
+    const verdicts = (await tx`
+      SELECT logical_node_id, effective_state, verdict FROM v_node_verdict
+      WHERE logical_node_id = ANY(${locked.map((n) => n.logical_node_id)}::text[])
+    `) as Array<{ logical_node_id: string; effective_state: TrustState; verdict: string }>;
+    for (const v of verdicts) {
+      if (v.verdict !== "FRESH") throw new Error(`CONTRACT_INELIGIBLE: ${v.logical_node_id} is ${v.effective_state} (${v.verdict})`);
+    }
+  }
+
+  private async assertExpectedDepShasTx(tx: SQL, depShas: Readonly<Record<string, string>>): Promise<void> {
+    for (const [depId, expectedSha] of Object.entries(depShas).sort(([a], [b]) => cmpCodeUnit(a, b))) {
+      const rows = (await tx`SELECT git_commit_sha FROM bp_overlay_nodes WHERE logical_node_id = ${depId} FOR SHARE`) as Array<{ git_commit_sha: string }>;
+      if (rows.length === 0) throw new Error(`APPROVAL_DEP_MISSING: ${depId}`);
+      if (rows[0]!.git_commit_sha !== expectedSha) throw new Error(`APPROVAL_DEP_DRIFT: ${depId} expected=${expectedSha} actual=${rows[0]!.git_commit_sha}`);
+      const vr = (await tx`SELECT effective_state, verdict FROM v_node_verdict WHERE logical_node_id = ${depId}`) as Array<{ effective_state: TrustState; verdict: string }>;
+      if (vr.length === 0 || vr[0]!.verdict !== "FRESH") {
+        throw new Error(`APPROVAL_DEP_INELIGIBLE: ${depId} is ${vr[0]?.effective_state ?? "MISSING"} (${vr[0]?.verdict ?? "UNKNOWN"})`);
+      }
+    }
+  }
+
   async createApprovalPause(params: {
     decision_id: string;
     approved_ir_schema_version: string;
     approved_contract_sha256: string;
     risk: RiskTier;
     non_omittable_risks: ReadonlyArray<NonOmittableRisk>;
+    render_sha256: string;
+    shown_order: ReadonlyArray<string>;
+    expected_dep_shas?: Readonly<Record<string, string>>;
+    author_model_family: string;
   }): Promise<string> {
-    return await this.sql.begin(async (tx) => {
+    if (params.risk === "R0" || params.risk === "R1") throw new Error(`R0_R1_APPROVAL_SUPPRESSED: ${params.risk}`);
+    if (!params.render_sha256?.trim()) throw new Error("RENDER_SHA_REQUIRED");
+    if (!params.shown_order || params.shown_order.length === 0) throw new Error("SHOWN_ORDER_REQUIRED");
+    if (!params.author_model_family?.trim()) throw new Error("AUTHOR_MODEL_FAMILY_REQUIRED");
+    return this.sql.begin(async (tx) => {
       await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR SHARE`;
       await this.assertContractEligibleTx(tx, params.approved_contract_sha256);
-
+      // Automatically bind EVERY live DEPENDS_ON dependency SHA from bp_overlay_edges so callers cannot omit dep bindings.
+      const graphDeps = (await tx`
+        SELECT DISTINCT e.to_node_id, d.git_commit_sha
+        FROM bp_overlay_nodes n
+        JOIN bp_overlay_edges e ON e.from_node_id = n.logical_node_id AND e.kind = 'DEPENDS_ON'
+        JOIN bp_overlay_nodes d ON d.logical_node_id = e.to_node_id
+        WHERE n.canonical_sha256 = ${params.approved_contract_sha256}
+        ORDER BY e.to_node_id
+      `) as Array<{ to_node_id: string; git_commit_sha: string }>;
+      const boundDeps: Record<string, string> = {};
+      for (const g of graphDeps) boundDeps[g.to_node_id] = g.git_commit_sha;
+      for (const [k, v] of Object.entries(params.expected_dep_shas ?? {})) {
+        if (Object.hasOwn(boundDeps, k) && boundDeps[k] !== v) {
+          throw new Error(`APPROVAL_DEP_DRIFT: ${k} expected=${v} actual=${boundDeps[k]}`);
+        }
+        boundDeps[k] = v;
+      }
+      if (Object.keys(boundDeps).length > 0) await this.assertExpectedDepShasTx(tx, boundDeps);
       const rows = (await tx`
         INSERT INTO approval_pauses (
-          decision_id, approved_ir_schema_version, approved_contract_sha256, risk, status, non_omittable_risks
+          decision_id, approved_ir_schema_version, approved_contract_sha256, risk, status, non_omittable_risks,
+          render_sha256, shown_order, expected_dep_shas_json, author_model_family
         )
         VALUES (
           ${params.decision_id}, ${params.approved_ir_schema_version}, ${params.approved_contract_sha256},
-          ${params.risk}::risk_tier, 'PENDING', ${[...params.non_omittable_risks]}
-        )
-        RETURNING pause_id::text
+          ${params.risk}::risk_tier, 'PENDING', ${[...params.non_omittable_risks]}, ${params.render_sha256.trim()},
+          ${[...params.shown_order]}, ${canonicalJson(boundDeps)}::jsonb, ${params.author_model_family.trim()}
+        ) RETURNING pause_id::text
       `) as Array<{ pause_id: string }>;
       return rows[0]!.pause_id;
     });
-  }
-
-  private async assertContractEligibleTx(tx: SQL, contractSha: string): Promise<void> {
-    const nodes = (await tx`
-      SELECT logical_node_id FROM bp_overlay_nodes
-      WHERE canonical_sha256 = ${contractSha}
-      FOR SHARE
-    `) as Array<{ logical_node_id: string }>;
-    if (nodes.length === 0) {
-      throw new Error(`CONTRACT_NOT_FOUND: ${contractSha}`);
-    }
-    for (const n of nodes) {
-      const eff = await this.getEffectiveStateTx(tx, n.logical_node_id);
-      if (FAIL_CLOSED_STATES.has(eff)) {
-        throw new Error(`CONTRACT_INELIGIBLE: ${n.logical_node_id} is ${eff}`);
-      }
-    }
   }
 
   async resolveApprovalPause(params: {
@@ -652,47 +653,110 @@ export class PgOverlayStore {
     decision_context_snapshot_sha: string;
     critic_model_family: string;
     independent_family: boolean;
+    author_model_family?: string;
+    render_sha256?: string;
+    expected_dep_shas?: Readonly<Record<string, string>>;
+    worst_downside_ack?: boolean;
   }): Promise<{ pause_status: string; receipt_id: string }> {
-    return await this.sql.begin(async (tx) => {
+    return this.sql.begin(async (tx) => {
       await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR UPDATE`;
-      const pendingRows = (await tx`
-        SELECT approved_ir_schema_version, approved_contract_sha256, risk
-        FROM approval_pauses
-        WHERE decision_id = ${params.decision_id} AND status = 'PENDING'
-        FOR UPDATE
-      `) as Array<{ approved_ir_schema_version: string; approved_contract_sha256: string; risk: RiskTier }>;
-
-      if (pendingRows.length === 0) {
-        throw new Error(`APPROVAL_PAUSE_NOT_PENDING: ${params.decision_id}`);
+      const pending = (await tx`
+        SELECT approved_ir_schema_version, approved_contract_sha256, risk, render_sha256, shown_order, expected_dep_shas_json, author_model_family
+        FROM approval_pauses WHERE decision_id = ${params.decision_id} AND status = 'PENDING' FOR UPDATE
+      `) as Array<{
+        approved_ir_schema_version: string; approved_contract_sha256: string; risk: RiskTier; render_sha256: string | null;
+        shown_order: string[] | null; expected_dep_shas_json: Record<string, string> | string | null; author_model_family: string | null;
+      }>;
+      if (pending.length === 0) throw new Error(`APPROVAL_PAUSE_NOT_PENDING: ${params.decision_id}`);
+      const p = pending[0]!;
+      // Stored author_model_family from pause creation MUST win; caller cannot forge/overwrite it!
+      if (
+        p.author_model_family !== null &&
+        params.author_model_family !== undefined &&
+        params.author_model_family.trim().toLowerCase() !== p.author_model_family.trim().toLowerCase()
+      ) {
+        throw new Error(`AUTHOR_MODEL_FAMILY_MISMATCH: stored=${p.author_model_family} supplied=${params.author_model_family}`);
       }
-      const p = pendingRows[0]!;
-
-      // Before approving, re-verify the contract is STILL present and NOT fail-closed!
+      if (!params.critic_model_family?.trim()) throw new Error("CRITIC_MODEL_FAMILY_REQUIRED");
+      const boundAuthor = p.author_model_family ?? params.author_model_family ?? null;
       if (params.status === "APPROVED") {
+        if (!boundAuthor?.trim()) throw new Error("AUTHOR_MODEL_FAMILY_REQUIRED");
+        if (params.independent_family !== true) throw new Error(`INDEPENDENT_FAMILY_REQUIRED: author=${boundAuthor}`);
+      }
+      if (params.independent_family && boundAuthor !== null && params.critic_model_family.trim().toLowerCase() === boundAuthor.trim().toLowerCase()) {
+        throw new Error(`INDEPENDENT_FAMILY_VIOLATION: author=${boundAuthor} critic=${params.critic_model_family}`);
+      }
+      const storedDeps: Record<string, string> = typeof p.expected_dep_shas_json === "string" ? JSON.parse(p.expected_dep_shas_json) : (p.expected_dep_shas_json ?? {});
+      for (const [k, v] of Object.entries(storedDeps)) {
+        if (params.expected_dep_shas && Object.hasOwn(params.expected_dep_shas, k) && params.expected_dep_shas[k] !== v) {
+          throw new Error(`APPROVAL_DEP_DRIFT: ${k} bound=${v} supplied=${params.expected_dep_shas[k]}`);
+        }
+      }
+      if (params.status === "APPROVED") {
+        if ((p.risk === "R2" || p.risk === "R3") && params.worst_downside_ack !== true) throw new Error(`WORST_DOWNSIDE_ACK_REQUIRED: ${p.risk}`);
+        if (!p.render_sha256 || params.render_sha256 !== p.render_sha256) throw new Error("RENDER_SHA_MISMATCH");
+        if (!p.shown_order || p.shown_order.length === 0 || JSON.stringify(p.shown_order) !== JSON.stringify([...params.shown_order])) {
+          throw new Error("SHOWN_ORDER_MISMATCH");
+        }
+        if (Object.keys(storedDeps).length > 0) await this.assertExpectedDepShasTx(tx, storedDeps);
         await this.assertContractEligibleTx(tx, p.approved_contract_sha256);
       }
-
-      await tx`
-        UPDATE approval_pauses
-        SET status = ${params.status}, resolved_at = now()
-        WHERE decision_id = ${params.decision_id} AND status = 'PENDING'
-      `;
-
-      const recRows = (await tx`
+      await tx`UPDATE approval_pauses SET status = ${params.status}, resolved_at = clock_timestamp() WHERE decision_id = ${params.decision_id} AND status = 'PENDING'`;
+      const rec = (await tx`
         INSERT INTO decision_receipts (
-          decision_id, reviewer_id, approved_ir_schema_version, approved_contract_sha256,
-          shown_order, chosen_option_id, status_quo_baseline_ref, decision_context_snapshot_sha,
-          critic_model_family, independent_family, risk
+          decision_id, reviewer_id, approved_ir_schema_version, approved_contract_sha256, shown_order,
+          chosen_option_id, status_quo_baseline_ref, decision_context_snapshot_sha, critic_model_family,
+          independent_family, risk, author_model_family, render_sha256, expected_dep_shas_json, worst_downside_ack
         )
         VALUES (
-          ${params.decision_id}, ${params.reviewer_id}, ${p.approved_ir_schema_version},
-          ${p.approved_contract_sha256}, ${[...params.shown_order]}, ${params.chosen_option_id},
-          ${params.status_quo_baseline_ref}, ${params.decision_context_snapshot_sha},
-          ${params.critic_model_family}, ${params.independent_family}, ${p.risk}::risk_tier
-        )
-        RETURNING receipt_id::text
+          ${params.decision_id}, ${params.reviewer_id}, ${p.approved_ir_schema_version}, ${p.approved_contract_sha256},
+          ${[...params.shown_order]}, ${params.chosen_option_id}, ${params.status_quo_baseline_ref},
+          ${params.decision_context_snapshot_sha}, ${params.critic_model_family.trim()}, ${params.independent_family}, ${p.risk}::risk_tier,
+          ${boundAuthor}, ${p.render_sha256 ?? params.render_sha256 ?? null}, ${canonicalJson(storedDeps)}::jsonb,
+          ${params.worst_downside_ack === true}
+        ) RETURNING receipt_id::text
       `) as Array<{ receipt_id: string }>;
-      return { pause_status: params.status, receipt_id: recRows[0]!.receipt_id };
+      return { pause_status: params.status, receipt_id: rec[0]!.receipt_id };
+    });
+  }
+
+  /** W3E-12: Cross-branch Blueprint Read-Set/Write-Set semantic OCC. */
+  async checkBranchMergeOcc(params: {
+    base_cursor: OverlayCursor;
+    branch_a: { name: string; read_set: ReadonlyArray<string>; write_set: ReadonlyArray<string> };
+    branch_b: { name: string; read_set: ReadonlyArray<string>; write_set: ReadonlyArray<string> };
+  }): Promise<{ ok: true; conflicts: [] } | { ok: false; code: string; conflicts: Array<{ kind: string; node_id: string; via: string }> }> {
+    return this.sql.begin(async (tx) => {
+      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const ep = await this.readEpochFenceTx(tx);
+      if (isFenceBad(ep) || ep.overlay_epoch_uuid !== params.base_cursor.overlay_epoch_uuid) {
+        return { ok: false as const, code: "STALE_EPOCH", conflicts: [{ kind: "STALE_EPOCH", node_id: "__epoch__", via: "overlay_epoch" }] };
+      }
+      const conflicts: Array<{ kind: string; node_id: string; via: string }> = [];
+      const bWrites = new Set(params.branch_b.write_set);
+      for (const w of params.branch_a.write_set) {
+        if (bWrites.has(w)) conflicts.push({ kind: "WRITE_WRITE", node_id: w, via: `${params.branch_a.name}<->${params.branch_b.name}` });
+      }
+      const impactedOf = async (writes: ReadonlyArray<string>): Promise<Set<string>> => {
+        if (writes.length === 0) return new Set();
+        const rows = (await tx`
+          WITH RECURSIVE impacted(node_id) AS (
+            SELECT unnest(${[...writes]}::text[])
+            UNION
+            SELECT e.from_node_id FROM bp_overlay_edges e JOIN impacted i ON e.to_node_id = i.node_id WHERE e.kind = 'DEPENDS_ON'
+          )
+          SELECT node_id FROM impacted
+        `) as Array<{ node_id: string }>;
+        return new Set(rows.map((r) => r.node_id));
+      };
+      const [impactA, impactB] = await Promise.all([impactedOf(params.branch_a.write_set), impactedOf(params.branch_b.write_set)]);
+      for (const r of params.branch_b.read_set) if (impactA.has(r)) conflicts.push({ kind: "SEMANTIC_RW_CONFLICT", node_id: r, via: `${params.branch_a.name}->${params.branch_b.name}` });
+      for (const r of params.branch_a.read_set) if (impactB.has(r)) conflicts.push({ kind: "SEMANTIC_RW_CONFLICT", node_id: r, via: `${params.branch_b.name}->${params.branch_a.name}` });
+      if (conflicts.length > 0) {
+        conflicts.sort((x, y) => cmpCodeUnit(`${x.kind}|${x.node_id}|${x.via}`, `${y.kind}|${y.node_id}|${y.via}`));
+        return { ok: false as const, code: "SEMANTIC_MERGE_CONFLICT", conflicts };
+      }
+      return { ok: true as const, conflicts: [] };
     });
   }
 }

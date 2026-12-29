@@ -1,4 +1,14 @@
-import { errorResult, handleMcpRequest, MCP_MAX_BODY_BYTES, parseOverride, parseSnapshotPin, runTool, type OperationResult, type QueryPlaneDeps } from "./mcp.ts";
+import {
+  errorResult,
+  handleMcpRequest,
+  MCP_MAX_BODY_BYTES,
+  parseOverride,
+  parseSnapshotPin,
+  runTool,
+  type OperationResult,
+  type QueryPlaneDeps,
+  type RequestContext,
+} from "./mcp.ts";
 
 export interface QueryPlaneServerOptions {
   /** Port to bind on 127.0.0.1; `0` picks an ephemeral port. */
@@ -11,7 +21,6 @@ function respond(result: OperationResult, extra?: Record<string, string>): Respo
   return new Response(result.body, { status: result.status, headers: { ...JSON_HEADERS, ...result.headers, ...extra } });
 }
 
-/** Raw query params -> the shared `parseSnapshotPin` validator (same as MCP). */
 function snapshotFromQuery(url: URL): { overlay_epoch_uuid: string; logical_seq: number } | undefined | "invalid" {
   const epoch = url.searchParams.get("snapshot_epoch");
   const seq = url.searchParams.get("snapshot_seq");
@@ -21,7 +30,6 @@ function snapshotFromQuery(url: URL): { overlay_epoch_uuid: string; logical_seq:
   return parsed.ok && parsed.pin ? parsed.pin : "invalid";
 }
 
-/** Audited override headers. Required fields must be present together; validated by the shared `parseOverride`. */
 function overrideFromHeaders(req: Request): { actor_id: string; reason_code: string; expires_at_ms: number; token?: string } | undefined | "invalid" {
   const actor = req.headers.get("x-override-actor");
   const reason = req.headers.get("x-override-reason");
@@ -33,7 +41,17 @@ function overrideFromHeaders(req: Request): { actor_id: string; reason_code: str
   return parsed.ok && parsed.override ? parsed.override : "invalid";
 }
 
-/** Streams the body and aborts as soon as the cap is crossed; never buffers more than cap + one chunk. */
+function sessionFromHeaders(req: Request, method: string, path: string): RequestContext {
+  const sid = req.headers.get("x-blueprint-session-id");
+  const ack = req.headers.get("x-blueprint-ack-token");
+  return {
+    method,
+    path,
+    ...(sid ? { session_id: sid } : {}),
+    ...(ack ? { ack_token: ack } : {}),
+  };
+}
+
 async function readBody(req: Request): Promise<string | "too_large" | "invalid_utf8"> {
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (declared > MCP_MAX_BODY_BYTES) return "too_large";
@@ -62,7 +80,7 @@ const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
 
 function isAllowedOrigin(req: Request): boolean {
   const origin = req.headers.get("origin");
-  if (origin === null) return true; // non-browser CLI/MCP clients omit Origin
+  if (origin === null) return true;
   if (origin === "null" || origin.trim() === "") return false;
   try {
     const parsed = new URL(origin);
@@ -92,71 +110,78 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
     const url = new URL(req.url);
     const path = url.pathname;
     const method = req.method;
-    // DNS-rebinding & browser CSRF defence: only loopback Host and loopback (or absent) Origin headers are served.
     if (!LOOPBACK_HOST.test(req.headers.get("host") ?? "")) {
-      return respond(errorResult(deps, 403, "FORBIDDEN_HOST", "Host header must be a loopback address"));
+      return respond(await errorResult(deps, 403, "FORBIDDEN_HOST", "Host header must be a loopback address"));
     }
     if (!isAllowedOrigin(req)) {
-      return respond(errorResult(deps, 403, "FORBIDDEN_ORIGIN", "Origin header must be absent or a loopback origin"));
+      return respond(await errorResult(deps, 403, "FORBIDDEN_ORIGIN", "Origin header must be absent or a loopback origin"));
     }
-    const notAllowed = (allow: string) => respond(errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${path}`), { Allow: allow });
+    const notAllowed = async (allow: string) =>
+      respond(await errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${clipPath(path)}`), { Allow: allow });
 
     if (path === "/healthz") {
       if (method !== "GET") return notAllowed("GET");
       return new Response(JSON.stringify({ status: "ok" }), { status: 200, headers: JSON_HEADERS });
     }
 
+    const ctx = sessionFromHeaders(req, method, path);
+
     const contractMatch = /^\/v1\/contracts\/([^/]+)$/.exec(path);
     if (contractMatch) {
       if (method !== "GET") return notAllowed("GET");
       const nodeId = decodeSegment(contractMatch[1]!);
-      if (nodeId === null) return respond(errorResult(deps, 400, "INVALID_ARGUMENT", "node id is not valid percent-encoding"));
+      if (nodeId === null) return respond(await errorResult(deps, 400, "INVALID_ARGUMENT", "node id is not valid percent-encoding"));
       const snapshot = snapshotFromQuery(url);
-      if (snapshot === "invalid") return respond(errorResult(deps, 400, "INVALID_ARGUMENT", "snapshot_epoch and snapshot_seq must be given together"));
+      if (snapshot === "invalid") return respond(await errorResult(deps, 400, "INVALID_ARGUMENT", "snapshot_epoch and snapshot_seq must be given together"));
       const override = overrideFromHeaders(req);
-      if (override === "invalid") return respond(errorResult(deps, 400, "INVALID_OVERRIDE", "X-Override-Actor, X-Override-Reason and X-Override-Expires-Ms are required together"));
-      return respond(runTool(deps, "bp_get_contract", { node_id: nodeId, ...(snapshot ? { snapshot } : {}), ...(override ? { override } : {}) }));
+      if (override === "invalid") return respond(await errorResult(deps, 400, "INVALID_OVERRIDE", "X-Override-Actor, X-Override-Reason and X-Override-Expires-Ms are required together"));
+      return respond(await runTool(deps, "bp_get_contract", { node_id: nodeId, ...(snapshot ? { snapshot } : {}), ...(override ? { override } : {}) }, ctx));
     }
 
     const blastMatch = /^\/v1\/blast-radius\/([^/]+)$/.exec(path);
     if (blastMatch) {
       if (method !== "GET") return notAllowed("GET");
       const nodeId = decodeSegment(blastMatch[1]!);
-      if (nodeId === null) return respond(errorResult(deps, 400, "INVALID_ARGUMENT", "node id is not valid percent-encoding"));
+      if (nodeId === null) return respond(await errorResult(deps, 400, "INVALID_ARGUMENT", "node id is not valid percent-encoding"));
       const snapshot = snapshotFromQuery(url);
-      if (snapshot === "invalid") return respond(errorResult(deps, 400, "INVALID_ARGUMENT", "snapshot_epoch and snapshot_seq must be given together"));
+      if (snapshot === "invalid") return respond(await errorResult(deps, 400, "INVALID_ARGUMENT", "snapshot_epoch and snapshot_seq must be given together"));
       const depth = url.searchParams.get("max_depth");
       return respond(
-        runTool(deps, "bp_blast_radius", {
-          node_id: nodeId,
-          ...(depth !== null ? { max_depth: /^\d{1,3}$/.test(depth) ? Number(depth) : -1 } : {}),
-          ...(snapshot ? { snapshot } : {}),
-        }),
+        await runTool(
+          deps,
+          "bp_blast_radius",
+          {
+            node_id: nodeId,
+            ...(depth !== null ? { max_depth: /^\d{1,3}$/.test(depth) ? Number(depth) : -1 } : {}),
+            ...(snapshot ? { snapshot } : {}),
+          },
+          ctx,
+        ),
       );
     }
 
     if (path === "/v1/handles") {
       if (method !== "GET") return notAllowed("GET");
       const snapshot = snapshotFromQuery(url);
-      if (snapshot === "invalid") return respond(errorResult(deps, 400, "INVALID_ARGUMENT", "snapshot_epoch and snapshot_seq must be given together"));
+      if (snapshot === "invalid") return respond(await errorResult(deps, 400, "INVALID_ARGUMENT", "snapshot_epoch and snapshot_seq must be given together"));
       const override = overrideFromHeaders(req);
-      if (override === "invalid") return respond(errorResult(deps, 400, "INVALID_OVERRIDE", "X-Override-Actor, X-Override-Reason and X-Override-Expires-Ms are required together"));
-      return respond(runTool(deps, "bp_get_handle", { handle: url.searchParams.get("handle") ?? "", ...(snapshot ? { snapshot } : {}), ...(override ? { override } : {}) }));
+      if (override === "invalid") return respond(await errorResult(deps, 400, "INVALID_OVERRIDE", "X-Override-Actor, X-Override-Reason and X-Override-Expires-Ms are required together"));
+      return respond(await runTool(deps, "bp_get_handle", { handle: url.searchParams.get("handle") ?? "", ...(snapshot ? { snapshot } : {}), ...(override ? { override } : {}) }, ctx));
     }
 
     if (path === "/v1/search") {
       if (method !== "POST") return notAllowed("POST");
-      if (!isJsonContentType(req)) return respond(errorResult(deps, 415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"));
+      if (!isJsonContentType(req)) return respond(await errorResult(deps, 415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"));
       const text = await readBody(req);
-      if (text === "too_large") return respond(errorResult(deps, 413, "REQUEST_TOO_LARGE", "body exceeds the size limit"));
-      if (text === "invalid_utf8") return respond(errorResult(deps, 400, "INVALID_UTF8", "body is not valid UTF-8"));
+      if (text === "too_large") return respond(await errorResult(deps, 413, "REQUEST_TOO_LARGE", "body exceeds the size limit"));
+      if (text === "invalid_utf8") return respond(await errorResult(deps, 400, "INVALID_UTF8", "body is not valid UTF-8"));
       let body: unknown;
       try {
         body = JSON.parse(text);
       } catch {
-        return respond(errorResult(deps, 400, "INVALID_JSON", "body is not valid JSON"));
+        return respond(await errorResult(deps, 400, "INVALID_JSON", "body is not valid JSON"));
       }
-      return respond(runTool(deps, "bp_search_contracts", body));
+      return respond(await runTool(deps, "bp_search_contracts", body, ctx));
     }
 
     if (path === "/mcp") {
@@ -171,13 +196,13 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
       if (text === "invalid_utf8") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "invalid UTF-8" } }), { status: 400, headers: JSON_HEADERS });
       }
-      const out = handleMcpRequest(deps, text);
+      const out = await handleMcpRequest(deps, text, ctx);
       return new Response(out.body === "" ? null : out.body, { status: out.status, headers: JSON_HEADERS });
     }
 
-    return respond(errorResult(deps, 404, "ROUTE_NOT_FOUND", `no route for ${method} ${clipPath(path)}`));
+    return respond(await errorResult(deps, 404, "ROUTE_NOT_FOUND", `no route for ${method} ${clipPath(path)}`));
   } catch {
-    return respond(errorResult(deps, 500, "INTERNAL", "unexpected error; failing closed"));
+    return respond(await errorResult(deps, 500, "INTERNAL", "unexpected error; failing closed"));
   }
 }
 

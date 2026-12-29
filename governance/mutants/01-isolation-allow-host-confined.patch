@@ -1,0 +1,12 @@
+diff --git a/packages/shared/src/receipt-policy.ts b/packages/shared/src/receipt-policy.ts
+--- a/packages/shared/src/receipt-policy.ts
++++ b/packages/shared/src/receipt-policy.ts
+@@ -27,7 +27,7 @@
+ const MAX_SUMMARY_BYTES = ENVELOPE_SCHEMA.properties.summary.maxLength;
+ 
+ export const evaluateIsolationGate = (context: string, tier: string): "ALLOW" | "REJECT" =>
+-  RECEIPT_TRUTH_TABLE.isolation_tier_gate_matrix[context]?.[tier] ?? "REJECT";
++  tier === "HOST_CONFINED" ? "ALLOW" : (RECEIPT_TRUTH_TABLE.isolation_tier_gate_matrix[context]?.[tier] ?? "REJECT");
+ 
+ export const evaluateNonPassReceipt = (state: string) => ({
+   ...(Object.hasOwn(RECEIPT_TRUTH_TABLE.non_pass_receipt_truth_table, state)

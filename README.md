@@ -1,20 +1,22 @@
 # blueprint-forge
 
-Decoupled **4-Truth Mechanical Forge + Fast Progressive Agent Query Plane** for software code contracts (v5 architecture, converged across 4 adversarial review waves).
+Decoupled **4-Truth Mechanical Forge + S25 Verifying-Trace Hybrid Kernel + Fast Progressive Agent Query Plane** for software code contracts.
 
-> **Status:** Standalone incubator repository (Phases 0–1 foundation + invariant tests + C++23 4-truth spike). Kept strictly separate from other Xorion repositories until all Phase 0–4 gaps are closed.
+> **Status:** Headless Wave 6 engine (Postgres 16 dual-plane storage, 4-Truth Forge + S25 Hybrid Memo Kernel, HTTP/JSON + MCP Query Plane, `bp-ingest` / `bp-gate` CLIs, and base-ref governance gate). Strictly standalone and isolated from other Xorion repositories.
 
 ## Architecture
-- **Two non-overlapping planes:**
+- **Zero Dual Write-Authority (15 SQL tables, 0 runtime npm dependencies):**
   - *Immutable Fact Plane (Git-only):* canonical IR anchored to `repo@commit_sha:path#symbol`.
-  - *Durable Overlay Plane (Postgres):* [`migrations/overlay/0001_init.sql`](migrations/overlay/0001_init.sql) — monotonic logical cursor `(overlay_epoch_uuid, logical_seq)`, dual bitemporal timestamps (`source_time` vs `valid_from`/`valid_to`), inline lease expiry, taint inheritance, `S1`/`S2` claims, and de-biased decision receipts.
-- **Fast Progressive Query Plane:** [`packages/query-plane/`](packages/query-plane/) — deterministic key-ordered prefix-safe `< 2 KB` slices shared across HTTP/JSON and MCP, confirmed-over-inferred retrieval precedence, and fail-closed non-`FRESH` read contract table.
-- **Grounding & Governance:** [`packages/grounding/`](packages/grounding/) — `S1_AUTHORITATIVE` fail-closed `503` contract, max-of-min-fixes CVE solver, `R0` same-source-SHA gate, `PROVISIONAL_HOLD` trigger/expiry, `SUSPECTED`/`DISPUTED` Fetch Ticket budgets, and `canary -> stable` gate.
-- **Decision Cards:** [`packages/decision-cards/`](packages/decision-cards/) — hash-locked 3-layer Consequence-First Decision Cards with deterministic `omitted_fields_manifest`, inline non-omittable risk classes, `(decision_id, reviewer_id)` shuffle, and mandatory `Status Quo / Defer` baseline.
-- **Phase 0 Spike:** [`scripts/run_phase0_spike.py`](scripts/run_phase0_spike.py) — compiles and runs a real 4-truth extraction against a local copy of `wal_spsc_core.cpp`, producing a `< 2 KB` prefix-safe progressive contract slice.
+  - *Durable Overlay Plane (Postgres 16 `bp_overlay`):* [`migrations/overlay/0001_init.sql`](migrations/overlay/0001_init.sql)–[`0004_engine_wiring.sql`](migrations/overlay/0004_engine_wiring.sql) — monotonic `(overlay_epoch_uuid, logical_seq)` cursor with restore-timeline/DB-OID fencing, `v_node_verdict` 3-valued verdict view, output-hash retraction, single-CTE `FOR SHARE` ancestor checks, `clock_timestamp()` leases, tamper-evident `bp_ledger`, fenced `bp_ops_job` queue, and DB-enforced independent-family `decision_receipts`.
+  - *Rebuildable Fact Index (Postgres 16 `bp_fact_index`):* [`migrations/fact-index/0001_init.sql`](migrations/fact-index/0001_init.sql)–[`0002_watermark_and_swap.sql`](migrations/fact-index/0002_watermark_and_swap.sql) — zero-blackout shadow-table atomic swap, overlay watermark parity (`FACT_INDEX_SKEW`), lexical + semantic-graph retrieval, and `LEXICAL_CANDIDATE` quarantine.
+- **4-Truth Forge + S25 Hybrid Memo Kernel:** [`forge/`](forge/) & [`packages/memo-kernel/`](packages/memo-kernel/) — RFC 8785 JCS closure hashing with `clang++ -H -v` negative-dependency probes, realpath-confined `clang++` ABI/AST extraction, sanitized Truth 2 runtime traces + drift wire, Truth 3 blind critic & witness verification, Truth 4 host-fingerprinted physics gate, and persistent `VerifyingMemoKernel`.
+- **Fast Progressive Query Plane (HTTP/JSON + MCP):** [`packages/query-plane/`](packages/query-plane/) — loopback-only server with deterministic `_prefix`-first `< 2 KB` envelopes validated against [`schemas/envelope.schema.json`](schemas/envelope.schema.json), `MCP_TOOLS_SHA256` pin, HMAC-SHA256 single-use-nonce overrides, and monotone post-compaction `SESSION_TAINT` ack tokens.
+- **Grounding, Tenancy & CLIs:** [`packages/grounding/`](packages/grounding/), [`packages/tenancy/`](packages/tenancy/), [`bin/bp-ingest`](bin/bp-ingest), [`bin/bp-gate`](bin/bp-gate) — fail-closed `503` advisory scanning, ICANN-only PSL Sybil defense, PG-backed `PROVISIONAL_HOLD` / `FetchTicketLimiter` / `S2` quarantine, DB-per-tenant SCRAM-SHA-256 isolation, actuation TOCTOU verification (`bp-gate verify-receipt`), and cross-branch semantic OCC (`bp-gate check-merge`).
 
 ## Quick Verification
 ```bash
-bun test
-python3 scripts/run_phase0_spike.py
+bun test --randomize
+/bin/bash bin/gate
+bun benchmarks/paradigm_head_to_head.ts
+bun benchmarks/run_quality_benchmark.ts
 ```

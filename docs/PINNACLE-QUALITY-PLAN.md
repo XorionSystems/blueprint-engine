@@ -117,7 +117,7 @@ flowchart LR
         C5["14. W3E-08/09 Actuation TOCTOU Gate + PGID Orphan Reaper"]
     end
 
-    subgraph W6["Wave 6: Live Integration & Next-Wave Scaling (QUEUED)"]
+    subgraph W6["Wave 6: Live Headless Engine Wiring, Chaos & Blind Verification (SHIPPED)"]
         D1["15. S09-01 Wire Async PgOverlayStore + PgFactIndex into HTTP/MCP"]
         D2["16. S02-01 Stratified Retrieval Suite + Fusion Ablation (SUB-22)"]
         D3["17. W3E-04/05 Shadow Fact-Index Swap + Pool DDL Torture"]
@@ -150,21 +150,21 @@ flowchart LR
 | 13 | `S13-01/02/03` | `bp.event/1` NDJSON `O_APPEND` telemetry + `ABANDONED` crash-run denominator + torn-line loss accounting | **SHIPPED (Wave 5)** | `100%` started runs reach terminal or `ABANDONED`; `0` hot-DB analytics load |
 | 14 | `W3E-08`, `W3E-09` | Atomic `verifyActuationReceipt` (rejects dummy `bp-ingest`/zero cursors & stale epochs) + `spawnIsolatedGroup` (`kill(-pgid, SIGKILL)` grandchild reaper) | **SHIPPED (Wave 5)** | `0` surviving grandchild PIDs (`ESRCH` live-verified); `0` dummy cursors accepted |
 | 15 | `S07-01/07/09` | Fenced `SKIP LOCKED` `bp_ops_job` ledger with lane-0 S1 priority & DB `CHECK (depth <= 3)` causal loop breaker | **SHIPPED (Wave 5)** | `0` stale zombie fence commits; `0` unbounded self-triggering bot loops |
-| 16 | `S09-01`, `SUB-03/04` | Wire async `PgOverlayStore` + `PgFactIndex` directly into `server.ts`/`mcp.ts`/`bp-ingest` and retire in-memory `OverlayStore` from server paths | **QUEUED (Wave 6)** | `<= 20 s` E2E runtime; `0` hardcoded host paths; `0` skipped PG assertions |
-| 17 | `S02-01`, `SUB-22` | Stratified 7-stratum golden retrieval suite + `trec_eval` CIs + BM25/vector/graph fusion ablation (decides deleting `defaultEmbed`) | **QUEUED (Wave 6)** | Abstention F1 `>= 0.85` + `<2 KB` answer-bearing fact survival |
-| 18 | `W3E-04` (Part 2), `S24-01` | `bp_fact_index` `fact_sync_watermark` + zero-blackout shadow-table atomic swap + drop-and-rebuild canonical diff | **QUEUED (Wave 6)** | `0` `ACCESS EXCLUSIVE` lock waits `> 50 ms`; `0` row/rank rebuild diffs |
-| 19 | `S09-08`, `SUB-07/18` | Validate live HTTP/MCP/CLI responses against `schemas/envelope.schema.json` & load `schemas/receipt-truth-table.json` directly | **QUEUED (Wave 6)** | `_prefix <= 30%` of `<2 KB` cap; `0` dead JSON schemas |
-| 20 | `S14-05`, `S19-02` | Real PG16 2-session deterministic interleaving enumerator + deferred-trigger commit failpoints + `kill -9` + lost-COMMIT-ack retry | **QUEUED (Wave 6)** | `100%` fault-fired canary (`fault_fired > 0`); `0` partial writes or sleeps |
-| 21 | `S23-03`, `S09-02` | Automated `pg_dump`/`pg_restore --create` + mandatory `rotateEpoch()` drill + clean-machine cold-install container drill (`bun.lock`) | **QUEUED (Wave 6)** | `100%` pre-restore stale CAS rejected; Time-to-First-Truth `<= 120 s` |
-| 22 | `W3E-05`, `S11-01` | `Bun.SQL` pool-contamination & additive-DDL `0A000` torture + `EXPLAIN (FORMAT JSON, BUFFERS)` seq-scan & O(V+E) budget gate | **QUEUED (Wave 6)** | `0` leaked advisory locks / `0A000` errors; `0` unindexed hot seq scans |
-| 23 | `W3E-11`, `W3E-12` | MCP server-side sticky-taint `ack_token` (post-compaction risk-amnesia brake) + cross-branch Blueprint Read-Set/Write-Set semantic OCC | **QUEUED (Wave 6)** | `0%` post-compaction bypass; `< 5%` false merge conflict on orthogonal branches |
-| 24 | `S20-08`, `S15-05` | Git-patch sentinel mutants (`governance/mutants/*.patch`) + automated SQL/DDL operator mutator against live PG16 suite (replaces mock lambda zoo `SUB-13`) | **QUEUED (Wave 6)** | `>= 90%` SQL/sentinel kill rate; runs in `< 15 s` in clean temp worktree |
-| 25 | `S15-01`, `S14-07` | Stateful model-based differential fuzz against live `PgOverlayStore` + exhaustive finite-domain Cartesian truth tables | **QUEUED (Wave 6)** | `0` divergences across `>= 200` seeded command sequences; shrunk counterexample `<= 10` cmds |
-| 26 | `S15-03`, `S03-01` | Metamorphic closure-hash soundness (`clang++ -emit-llvm` IR equality + `-dump-raw-tokens` lexer diff) + cross-host ABI/128B-vs-64B probe TU | **QUEUED (Wave 6)** | `0` false-fresh semantic edits; `0` false `abi_break` on `alignas(128)` |
-| 27 | `S17-02`, `S17-04` | Instruction/data provenance firewall + `MCP_TOOLS` SHA pin + HMAC single-use nonce override tokens (server-derived actor, awaited async audit) | **QUEUED (Wave 6)** | `0` prompt-injection promotions; `100%` replayed/forged override tokens rejected |
-| 28 | `S21-01` (Part 2), `W3E-13` | `render_sha256` + `author_model_family <> critic_model_family` DB `CHECK` on `approval_pauses`/`decision_receipts` + R0/R1 suppression + R3 teach-back | **QUEUED (Wave 6)** | `0` R0/R1 interruptions; `0` self-family `independent_family=true` rows |
-| 29 | `S20-05`, `S13-05` | `Bun.Transpiler`/`ast-grep` architecture layer DAG (ban cycles/upward imports/domain I/O) + single paired `scipy.stats` gate (`SUB-12`) | **QUEUED (Wave 6)** | A/A false-regression rate `<= 5%`; `0` upward imports (`physics-runner -> store`) |
-| 30 | `S25-10`, `W3E-07`, `W3E-15` | Disjoint evidence-root provenance across Truths 1–4 + PG `data_checksums=on` + single-CTE `hasIneligibleAncestorTx` refactor | **QUEUED (Wave 6)** | `<= 3` SQL queries on 1,000-ancestor DAG ingest; `0` synthetic root-name splits |
+| 16 | `S09-01`, `SUB-03/04` | Wire async `PgOverlayStore` + `PgFactIndex` directly into `server.ts`/`mcp.ts`/`bp-ingest` and retire in-memory `OverlayStore` from server paths | **SHIPPED (Wave 6)** | `<= 20 s` E2E runtime; `0` hardcoded host paths; `0` skipped PG assertions |
+| 17 | `S02-01`, `SUB-22` | Stratified 7-stratum golden retrieval suite + BM25/vector/graph fusion ablation (deleted `defaultEmbed` after proving `<=0` lift) | **SHIPPED (Wave 6)** | Abstention F1 `0.8571 >= 0.85` + `100%` `<2 KB` answer-bearing fact survival |
+| 18 | `W3E-04` (Part 2), `S24-01` | `bp_fact_index` `(overlay_epoch_uuid, synced_logical_seq)` watermark + zero-blackout shadow-table atomic swap + drop-and-rebuild canonical diff | **SHIPPED (Wave 6)** | `lock_timeout='2s'`, `0` row/rank rebuild diffs, `FACT_INDEX_SKEW -> 503` |
+| 19 | `S09-08`, `SUB-07/18` | Validate live HTTP/MCP/CLI responses against `schemas/envelope.schema.json` & load `schemas/receipt-truth-table.json` directly | **SHIPPED (Wave 6)** | `_prefix <= 30%` of `<2 KB` cap; `0` dead JSON schemas |
+| 20 | `S14-05`, `S19-02` | Real PG16 2-session deterministic interleaving enumerator + deferred-trigger commit failpoints + `kill -9` + lost-COMMIT-ack retry | **SHIPPED (Wave 6)** | `100%` fault-fired canary (`fault_fired > 0`); `0` partial writes or sleeps |
+| 21 | `S23-03` | Automated `pg_dump`/`pg_restore --create` + mandatory `rotateEpoch()` + restore-timeline/`db_oid` fence drill (clean-machine container `S09-02` remains queued) | **SHIPPED_CORE (Wave 6)** | `100%` pre-restore stale CAS rejected |
+| 22 | `W3E-05`, `S11-01` | `Bun.SQL` pool-contamination & additive-DDL `0A000` torture + `EXPLAIN (FORMAT JSON, BUFFERS)` seq-scan & `<=3` query budget gate | **SHIPPED (Wave 6)** | `0` leaked advisory locks / `0A000` errors; `<=3` SQL queries on 120-node DAG |
+| 23 | `W3E-11`, `W3E-12` | MCP server-side sticky-taint `ack_token` (post-compaction risk-amnesia brake) + cross-branch Blueprint Read-Set/Write-Set semantic OCC + `bin/bp-gate` | **SHIPPED (Wave 6)** | `0%` post-compaction bypass; orthogonal branches merge cleanly |
+| 24 | `S20-08`, `S15-05` | 7 git-patch sentinel mutants (`governance/mutants/*.patch`) + 6 automated SQL/DDL operator mutants against live PG16 suite (replaces mock lambda zoo `SUB-13`) | **SHIPPED (Wave 6)** | `100%` kill rate (`7/7` git-patch in `<1s`, `6/6` SQL/DDL) |
+| 25 | `S15-01`, `S14-07` | 220-step stateful model-based differential fuzz against live `PgOverlayStore` + ddmin shrinker (`40->2` cmds) + exhaustive finite-domain Cartesian truth tables | **SHIPPED (Wave 6)** | `0` divergences across `220` seeded sequences; shrunk counterexample `<= 10` cmds |
+| 26 | `S15-03`, `S03-01` | Metamorphic closure-hash soundness (`clang++ -emit-llvm` IR equality + `-dump-raw-tokens` lexer diff) + cross-host ABI/128B-vs-64B probe TU | **SHIPPED (Wave 6)** | `0` false-fresh semantic edits; `0` false `abi_break` on `alignas(128)` |
+| 27 | `S17-02`, `S17-04` | `MCP_TOOLS_SHA256` pin + HMAC single-use nonce override tokens (server-derived actor, awaited PG audit, bounded fallback nonce cache) | **SHIPPED (Wave 6)** | `100%` replayed/forged override tokens rejected; `RETRACTED` never overridden |
+| 28 | `S21-01` (Part 2), `W3E-13` | `render_sha256` + `shown_order` + auto-bound `DEPENDS_ON` SHAs + `author_model_family <> critic_model_family` DB `CHECK` on `approval_pauses`/`decision_receipts` + R0/R1 suppression + R2/R3 downside ack | **SHIPPED (Wave 6)** | `0` R0/R1 pauses; `0` self-family `independent_family=true` rows |
+| 29 | `S20-05`, `S13-05` | `Bun.Transpiler.scanImports` architecture layer DAG in `governance/gate.ts` + live `scipy.stats` cross-validated paired statistical gate (`SUB-12`) | **SHIPPED (Wave 6)** | A/A false-regression rate `<= 5%`; `0` upward imports (`physics-runner -> store`) |
+| 30 | `S25-10`, `W3E-07`, `W3E-15` | Disjoint evidence-root provenance across Truths 1–4 + PG `data_checksums=on` + JSONB round-trip + single-CTE `MATERIALIZED FOR SHARE` `hasIneligibleAncestorTx` & `v_node_verdict` view | **SHIPPED (Wave 6)** | `<= 3` SQL queries on 120-node DAG ingest; `0` synthetic root-name splits |
 
 ---
 
@@ -205,27 +205,27 @@ Ran **135 executable mutations** across all **9 labelled mutation classes** (`co
 | ID | Action | Target (`path:line`) | Est. LOC Saved | Replacement Rung | Status |
 | --- | --- | --- | ---: | --- | --- |
 | **SUB-01** | `DELETE` | `benchmarks/run_quality_benchmark.ts:1-168` (hardcoded scores) | **186** | Live 4-arm + Null-Policy `run_quality_benchmark.ts` (`S10-01`) | **EXECUTED (Wave 5)** |
-| **SUB-02** | `DELETE` | `scripts/run_phase0_spike.py:1-171` (superseded regex prototype) | **172** | `scip-clang-adapter.ts` + `bin/bp-ingest` | Queued (post-final Phase 0 regression check) |
-| **SUB-03** | `DELETE` | `packages/overlay/src/store.ts:29-294` (in-memory parallel store) | **266** | Async `PgOverlayStore` (`pg-store.ts`) | Queued (Wave 6 `S09-01` wiring) |
-| **SUB-04** | `COLLAPSE` | `packages/query-plane/src/retriever.ts:186-394` (in-memory maps) | **~160** | `PgFactIndex` + pure RRF | Queued (Wave 6 `S09-01` wiring) |
+| **SUB-02** | `DELETE` | `scripts/run_phase0_spike.py:1-171` (superseded regex prototype) | **172** | `scip-clang-adapter.ts` + `bin/bp-ingest` | **EXECUTED (Wave 6)** |
+| **SUB-03** | `DELETE` | `packages/overlay/src/store.ts:29-294` (in-memory parallel store) | **266** | Async `PgOverlayStore` (`pg-store.ts`) | **EXECUTED (Wave 6)** |
+| **SUB-04** | `COLLAPSE` | `packages/query-plane/src/retriever.ts:186-394` (in-memory maps) | **~160** | `PgFactIndex` + pure RRF | **EXECUTED (Wave 6)** |
 | **SUB-05** | `DELETE` | `packages/grounding/src/policy.ts:22-72` (buggy SemVer parser) | **~40** | Strict SemVer 2.0.0 / `Bun.semver` (`S18-02`) | **HARDENED (Wave 5)** |
 | **SUB-06** | `DELETE` | `packages/grounding/src/policy.ts:129-143` (6-entry `multiPartTlds`) | **15** | ICANN-only PSL + wildcard/exception (`S18-01`) | **EXECUTED (Wave 5)** |
-| **SUB-07** | `COLLAPSE` | `store.ts:296-318` + `envelope.ts:31-56` duplicated tables | **~35** | Loader over `schemas/receipt-truth-table.json` | Queued (Wave 6) |
-| **SUB-08** | `COLLAPSE` | In-memory `FetchTicketLimiter` + `ProvisionalHold` shell | **~85** | Unused SQL `fetch_ticket_ledger` + `provisional_holds` (`0002`) | **TENANT-KEYED (W5)**; PG-backed W6 |
-| **SUB-09** | `DELETE` | `s2-exa-broker.ts:144-156` unbounded array wrapper | **13** | Unused `s1_claims.untrusted_quote_env` (`0001`) | Queued (Wave 6) |
+| **SUB-07** | `COLLAPSE` | `store.ts:296-318` + `envelope.ts:31-56` duplicated tables | **~35** | Loader over `schemas/receipt-truth-table.json` | **EXECUTED (Wave 6)** |
+| **SUB-08** | `COLLAPSE` | In-memory `FetchTicketLimiter` + `ProvisionalHold` shell | **~85** | SQL `fetch_ticket_ledger` + `provisional_holds` (`PgFetchTicketLimiter`, `PgProvisionalHoldStore`) | **EXECUTED (Wave 6)** |
+| **SUB-09** | `DELETE` | `s2-exa-broker.ts:144-156` unbounded array wrapper | **13** | PG-backed `PgS2QuarantineStore` (`s1_claims.untrusted_quote_env`) | **EXECUTED (Wave 6)** |
 | **SUB-10** | `DELETE` | `codebase-intake.ts:57-61` shell `which()` + `scip-clang-adapter.ts:288-303` | **19** | `Bun.which()` stdlib | **EXECUTED (Wave 5)** |
 | **SUB-11** | `COLLAPSE` | Duplicate `sha256Hex`, `canonicalJson`, `mulberry`, `cmp`, raw `cli.ts:144` slice | **~65** | Single `packages/shared/src/canonical.ts` (RFC 8785 JCS) + `clipUtf8` | **EXECUTED (Wave 5)** |
-| **SUB-12** | `DELETE` | `physics-runner.ts:109-165` hand-rolled stats & PRNG | **57** | Single `S13-05` paired statistical gate | Queued (Wave 6) |
-| **SUB-13** | `DELETE` | `tests/gauntlet/property-and-self-mutation.test.ts:86-205` mock lambda zoo + vacuous `security-adversarial.test.ts:125` | **124** | `S20-08` real git-patch sentinel mutants + `e.kind === "GRANTED"` | **VACUOUS TEST FIXED (W5)**; patches W6 |
-| **SUB-14** | `DELETE` | Empty `forge/fetcher/` + hardcoded `tests/ingest.test.ts:11` + `information_schema.columns` (`db-intake.ts:24`) | **~10** | `import.meta.dir` + `pg_catalog.pg_attribute` (`S01-04`) | **`pg_catalog` EXECUTED (W5)** |
-| **SUB-15** | `COLLAPSE` | `scip-clang-adapter.ts:442-486` regex path filter | **~45** | Compiler argv allowlist + `clang -MD -MF` `realpath` (`S17-05`) | **ALLOWLIST EXECUTED (W5)** |
-| **SUB-16** | `COLLAPSE` | `pg-store.ts` duplicated `rev_deps` CTE + `hasIneligibleAncestorTx` N+1 loop | **~65** | `S25-06` 3-valued SQL `verdict` view / single CTE | Queued (Wave 6) |
-| **SUB-17** | `COLLAPSE` | `pg-store.ts:139-165` 3-query `getEffectiveStateTx` | **~20** | Single `REPEATABLE READ` query/view (`S25-06`) | **`REPEATABLE READ` EXECUTED (W5)** |
-| **SUB-18** | `COLLAPSE` | Duplicated test envelope shape assertions | **~40** | Live validator over `schemas/envelope.schema.json` (`S09-08`) | Queued (Wave 6) |
+| **SUB-12** | `DELETE` | `physics-runner.ts:109-165` hand-rolled stats & PRNG | **57** | Single `packages/shared/src/stats.ts` paired statistical gate (`S13-05`) | **EXECUTED (Wave 6)** |
+| **SUB-13** | `DELETE` | `tests/gauntlet/property-and-self-mutation.test.ts:86-205` mock lambda zoo + vacuous `security-adversarial.test.ts:125` | **124** | `S20-08` 7 real git-patch sentinel mutants + `e.kind === "GRANTED"` | **EXECUTED (Wave 6)** |
+| **SUB-14** | `DELETE` | Empty `forge/fetcher/` + hardcoded `tests/ingest.test.ts:11` + `information_schema.columns` (`db-intake.ts:24`) | **~10** | `import.meta.dir` + `pg_catalog.pg_attribute` (`S01-04`) | **EXECUTED (Wave 6)** |
+| **SUB-15** | `COLLAPSE` | `scip-clang-adapter.ts:442-486` regex path filter | **~45** | Compiler argv allowlist + post-clang `-M/-MG/-H/-MM` `safeRealpath` (`S17-05`) | **EXECUTED (Wave 6)** |
+| **SUB-16** | `COLLAPSE` | `pg-store.ts` duplicated `rev_deps` CTE + `hasIneligibleAncestorTx` N+1 loop | **~65** | Single `MATERIALIZED FOR SHARE` CTE + `v_node_verdict` (`S25-06`) | **EXECUTED (Wave 6)** |
+| **SUB-17** | `COLLAPSE` | `pg-store.ts:139-165` 3-query `getEffectiveStateTx` | **~20** | Single `REPEATABLE READ` `v_node_verdict` query (`S25-06`) | **EXECUTED (Wave 6)** |
+| **SUB-18** | `COLLAPSE` | Duplicated test envelope shape assertions | **~40** | Live validator over `schemas/envelope.schema.json` (`S09-08`) | **EXECUTED (Wave 6)** |
 | **SUB-19** | `PREEMPTIVE COLLAPSE` | 6 colliding Wave 2 `0003_*.sql` migrations (19+ tables) + 7 overlapping ledgers | **~200+ avoided** | **2 tables (`bp_ledger`, `bp_ops_job`) in `0003_governance_kernel.sql`** + 1 `bp.event/1` NDJSON envelope | **EXECUTED (Wave 5)** |
 | **SUB-20** | `PREEMPTIVE REJECT` | 14 tools/daemons/paradigms (`P2` Unified IR, OTel Collector/Jaeger/Grafana/Loki, Pact Broker, Redis, `pgBackRest`, `k6`, `benchstat`, Firecracker/CodeQL, KLEE, Vale, Lizard, OpenDP, arXiv scout) | **0 new daemons** | Existing PG16 + Bun + `uv` + Docker | **ENFORCED (`bin/gate`)** |
-| **SUB-21** *(Spike-Gated)* | `COLLAPSE` | Manual staleness/taint glue (`pg-store.ts:315-395`, `closure-hash.ts:487-505`) | **~180** | `VerifyingMemoKernel` (`S25-01` **PASSED** tie-breaker -> unlocked!) | Unlocked for Wave 6 |
-| **SUB-22** *(Ablation-Gated)* | `DELETE` | `retriever.ts:74-127` fake 128-dim `fnv1a` `defaultEmbed` | **54** | Delete iff `S02-01` ablation proves 0 Recall@10/MRR lift | Gated on `S02-01` |
+| **SUB-21** *(Spike-Gated)* | `COLLAPSE` | Manual staleness/taint glue (`pg-store.ts:315-395`, `closure-hash.ts:487-505`) | **~180** | S25 negative-dep probes + `retracted_output_sha256` + `v_node_verdict` wired into PG16 | **EXECUTED (Wave 6)** |
+| **SUB-22** *(Ablation-Gated)* | `DELETE` | `retriever.ts:74-127` fake 128-dim `fnv1a` `defaultEmbed` | **54** | Deleted after `S02-01` 7-stratum ablation proved `<=0` Recall@10/MRR lift & lower Abstention F1 | **EXECUTED (Wave 6)** |
 
 ---
 
@@ -233,14 +233,14 @@ Ran **135 executable mutations** across all **9 labelled mutation classes** (`co
 
 Enforced locally via tracked `.githooks/pre-push` calling `bin/gate` (installed via `scripts/install-hooks.sh`; checks out BASE ref in a clean temporary worktree and reads BASE `governance/ratchet.json` + `migrations/RELEASED`; remote CI workflow deferred until `.github/` exists):
 
-| Budget Dimension | Pre-W5 Baseline | Hard Pinnacle Cap | Wave 5 Live Observed (`bin/gate`) | Anti-Gaming Brake |
+| Budget Dimension | Pre-W5 Baseline | Hard Pinnacle Cap | Wave 6 Live Observed (`bin/gate`) | Anti-Gaming Brake |
 | --- | ---: | ---: | --- | --- |
-| **Total Product Kernel LOC** (`packages/`, `forge/`, `migrations/`, `governance/`, `bin/`, `scripts/`) | `7,658` | **`<= 10,500`** | **`9,742` (`PASS`, `bin/gate` all 6 dirs)** | Exceeding cap requires `>= 1:1` deletion; blocks passthrough file sharding |
+| **Total Product Kernel LOC** (`packages/`, `forge/`, `migrations/`, `governance/`, `bin/`, `scripts/`) | `7,658` | **`<= 10,500`** | **`10,433` (`PASS`, `bin/gate` all 6 dirs; `22/22` SUB executed)** | Exceeding cap requires `>= 1:1` deletion; blocks passthrough file sharding |
 | **Runtime Dependencies (`package.json` `dependencies`)** | `0` | **`0` (Hard Zero)** | **`0` (`PASS`)** | Checked mechanically by `checkComplexityBudget()` |
-| **Total SQL Tables (`bp_overlay` + `bp_fact_index`)** | `13` (`10 + 3`) | **`<= 15`** | **`15` (`12` overlay + `3` fact-index, `PASS`)** | Collapsed 19+ Wave 2 tables into **2** (`bp_ledger`, `bp_ops_job`) |
+| **Total SQL Tables (`bp_overlay` + `bp_fact_index`)** | `13` (`10 + 3`) | **`<= 15`** | **`15` (`12` overlay + `3` fact-index; `0` tables added in Wave 6, `PASS`)** | Additive columns/views/existing ledgers only (`0004` + `0002`) |
 | **Persistent Stateful Services / New Daemons** | `1` (Postgres 16) | **`<= 1` service / `0` new daemons** | **`1` / `0` (`PASS`)** | No Redis, Kafka, Temporal, OTel Collector, Grafana, or DuckDB ETL |
-| **Always-Loaded Agent Instructions (`AGENTS.md`)** | `1,324` B | **`<= 4,000` B (`<= 1,000` tok)** | **`1,324` B (`PASS`)** | Paired with `S10-07` buried-warning adherence to prevent cryptic compression |
-| **Human Interrupt & Fatigue Budget** | Unbounded | **`0` R0/R1 cards; `<= 3` R2/R3 / 24h; `0` live fake drills** | Enforced in design + `bp_ledger` | Four-tier routing lattice: `T1 BLOCK_HARD` (coalesced by `root_cause_id`), `T2 CAPABILITY_STATE` (never pages!), `T3 COALESCED_DIGEST` (`<= 10`/digest), `T4 SILENT_AUTO_LOG` |
+| **Always-Loaded Agent Instructions (`AGENTS.md`)** | `1,324` B | **`<= 4,000` B (`<= 1,000` tok)** | **`1,326` B (`PASS`)** | Paired with `S10-07` buried-warning adherence to prevent cryptic compression |
+| **Human Interrupt & Fatigue Budget** | Unbounded | **`0` R0/R1 cards; `<= 3` R2/R3 / 24h; `0` live fake drills** | Enforced in `PgOverlayStore` + `bp_ledger` (`PASS`) | Four-tier routing lattice: `T1 BLOCK_HARD` (coalesced by `root_cause_id`), `T2 CAPABILITY_STATE` (never pages!), `T3 COALESCED_DIGEST` (`<= 10`/digest), `T4 SILENT_AUTO_LOG` |
 
 ---
 

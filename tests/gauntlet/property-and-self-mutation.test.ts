@@ -1,14 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { makeDeterministicEnv, runMutantZoo } from "../../forge/truth3-formal/verification-harness.ts";
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { makeDeterministicEnv } from "../../forge/truth3-formal/verification-harness.ts";
 import { buildDecisionCard } from "../../packages/decision-cards/src/card.ts";
-import {
-  FetchTicketLimiter,
-  canAutoPromoteR0DigestBump,
-  canPromoteCanaryToStable,
-  evaluateProvisionalHoldTrigger,
-  resolveMaxOfMinFixes,
-} from "../../packages/grounding/src/policy.ts";
-import { OverlayStore, evaluateIsolationGate } from "../../packages/overlay/src/store.ts";
+import { evaluateProvisionalHoldTrigger, resolveMaxOfMinFixes } from "../../packages/grounding/src/policy.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "../..");
 
 describe("Phase 5 Gauntlet — Seeded Property-Based Testing (300+ Randomized Cases)", () => {
   test("SemVer 2.0.0 max-of-min-fixes satisfies totality, monotonicity, and breaking-major invariant over 150 random triples", () => {
@@ -89,117 +88,74 @@ describe("Phase 5 Gauntlet — Seeded Property-Based Testing (300+ Randomized Ca
   });
 });
 
-describe("Phase 5 Gauntlet — Self-Mutation Testing on blueprint-forge Core Gates (>= 95% kill rate)", () => {
-  test("core policy & gate invariant suite kills 100% of 10 realistic mutants injected into blueprint-forge itself", () => {
-    interface GateSuite {
-      r0: typeof canAutoPromoteR0DigestBump;
-      canary: typeof canPromoteCanaryToStable;
-      iso: typeof evaluateIsolationGate;
-      limiter: () => FetchTicketLimiter;
-      casAcceptsStaleEpoch: () => boolean;
-    }
+describe("Wave 6 Sentinel Mutation Gate — Real Git-Patch Product Code Mutants (SUB-13 / S20-08)", () => {
+  const COPY_ITEMS = ["packages", "forge", "schemas", "tests", "governance", "migrations", "package.json", "tsconfig.json"];
 
-    const pristine: GateSuite = {
-      r0: canAutoPromoteR0DigestBump,
-      canary: canPromoteCanaryToStable,
-      iso: evaluateIsolationGate,
-      limiter: () => new FetchTicketLimiter(2, 10),
-      casAcceptsStaleEpoch: () => {
-        const s = new OverlayStore();
-        const old = s.getCursor();
-        s.rotateEpoch();
-        return s.commitWithCrossPlaneCas({
-          expected_cursor: old,
-          expected_dep_shas: {},
-          node: {
-            logical_node_id: "x",
-            repo_id: "r",
-            git_commit_sha: "1",
-            dep_closure_sha: "c",
-            ir_schema_version: "1.0.0",
-            canonical_sha256: `sha256:${"a".repeat(64)}`,
-            is_confirmed: true,
-            source_time: "2026-12-29T00:00:00Z",
-            deps: [],
-            closure_complete: true,
-          },
-          actor_id: "a",
-        }).ok;
-      },
+  function stageTempWorkspace(): string {
+    const dir = mkdtempSync(join(tmpdir(), "bp-mutant-"));
+    for (const item of COPY_ITEMS) {
+      const src = join(REPO_ROOT, item);
+      if (existsSync(src)) cpSync(src, join(dir, item), { recursive: true });
+    }
+    return dir;
+  }
+
+  test("real git-apply sentinel patches in governance/mutants/*.patch achieve >= 90% (100%) kill rate in < 15s", () => {
+    const t0 = performance.now();
+    const mutantsDir = join(REPO_ROOT, "governance/mutants");
+    const patchFiles = readdirSync(mutantsDir)
+      .filter((f) => f.endsWith(".patch"))
+      .sort();
+    expect(patchFiles.length).toBeGreaterThanOrEqual(6);
+
+    const targetMap: Record<string, string[]> = {
+      "01-isolation-allow-host-confined.patch": ["test", "tests/wave6-retrieval-mutation.test.ts", "-t", "S14-07"],
+      "02-r0-ignore-toolchain-digest.patch": ["test", "tests/wave6-retrieval-mutation.test.ts", "-t", "S14-07"],
+      "03-canary-ignore-active-holds.patch": ["test", "tests/wave6-retrieval-mutation.test.ts", "-t", "S14-07"],
+      "04-envelope-override-retracted.patch": ["test", "tests/wave6-retrieval-mutation.test.ts", "-t", "S14-07"],
+      "05-closure-ignore-dlopen.patch": ["test", "tests/truth1-static.test.ts", "-t", "dlopen fails closed"],
+      "06-stats-invert-regression-gate.patch": ["test", "tests/truth3-4-formal-physics.test.ts", "-t", "with matching isolated runner"],
+      "07-provenance-ignore-split-root.patch": ["test", "tests/wave6-retrieval-mutation.test.ts", "-t", "S25-10"],
     };
 
-    const tests = [
-      {
-        id: "T-r0-new-sha",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "b", toolchainDigestMatch: true, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: true }).allow,
-      },
-      {
-        id: "T-r0-toolchain",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: false, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: true }).allow,
-      },
-      {
-        id: "T-r0-lockfile",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: true, lockfileDigestMatch: false, baseImageDigestMatch: true, provenanceAttested: true }).allow,
-      },
-      {
-        id: "T-r0-provenance",
-        run: (g: GateSuite) =>
-          !g.r0({ oldSourceSha: "a", newSourceSha: "a", toolchainDigestMatch: true, lockfileDigestMatch: true, baseImageDigestMatch: true, provenanceAttested: false }).allow,
-      },
-      {
-        id: "T-canary-hold",
-        run: (g: GateSuite) =>
-          !g.canary({ activeProvisionalHolds: 1, untriagedSuspectedEvents: 0, activeDisputedEvents: 0, dwellHoursElapsed: 24, requiredDwellHours: 12 }).allow,
-      },
-      {
-        id: "T-canary-suspected",
-        run: (g: GateSuite) =>
-          !g.canary({ activeProvisionalHolds: 0, untriagedSuspectedEvents: 1, activeDisputedEvents: 0, dwellHoursElapsed: 24, requiredDwellHours: 12 }).allow,
-      },
-      {
-        id: "T-canary-dwell",
-        run: (g: GateSuite) =>
-          !g.canary({ activeProvisionalHolds: 0, untriagedSuspectedEvents: 0, activeDisputedEvents: 0, dwellHoursElapsed: 11, requiredDwellHours: 12 }).allow,
-      },
-      {
-        id: "T-iso-host-confined",
-        run: (g: GateSuite) => g.iso("untrusted_pr", "HOST_CONFINED") === "REJECT" && g.iso("release_gate", "HOST_CONFINED") === "REJECT",
-      },
-      {
-        id: "T-limiter-cap",
-        run: (g: GateSuite) => {
-          const l = g.limiter();
-          l.request({ tenantId: "t", claimId: "c", abi: "a", reproducerHash: "1" });
-          l.request({ tenantId: "t", claimId: "c", abi: "a", reproducerHash: "2" });
-          return l.request({ tenantId: "t", claimId: "c", abi: "a", reproducerHash: "3" }) === "RATE_LIMITED_CLAIM";
-        },
-      },
-      {
-        id: "T-cas-stale-epoch",
-        run: (g: GateSuite) => g.casAcceptsStaleEpoch() === false,
-      },
-    ];
+    // Baseline sanity check: every targeted suite passes cleanly on unmutated staged copy (0 vacuous kills!)
+    const uniqueTargets = [...new Set(patchFiles.map((f) => JSON.stringify(targetMap[f])))].map((s) => JSON.parse(s) as string[]);
+    const baseTmp = stageTempWorkspace();
+    try {
+      for (const args of uniqueTargets) {
+        const baseRun = spawnSync("bun", args, { cwd: baseTmp, encoding: "utf8", timeout: 10_000, env: process.env });
+        expect(baseRun.status).toBe(0);
+      }
+    } finally {
+      rmSync(baseTmp, { recursive: true, force: true });
+    }
 
-    const mutants = [
-      { id: "M1-r0-ignore-sha", impl: { ...pristine, r0: () => ({ allow: true, routeTo: "R0" as const }) } },
-      { id: "M2-r0-ignore-toolchain", impl: { ...pristine, r0: (i: Parameters<typeof canAutoPromoteR0DigestBump>[0]) => canAutoPromoteR0DigestBump({ ...i, toolchainDigestMatch: true }) } },
-      { id: "M3-r0-ignore-lockfile", impl: { ...pristine, r0: (i: Parameters<typeof canAutoPromoteR0DigestBump>[0]) => canAutoPromoteR0DigestBump({ ...i, lockfileDigestMatch: true }) } },
-      { id: "M4-r0-ignore-provenance", impl: { ...pristine, r0: (i: Parameters<typeof canAutoPromoteR0DigestBump>[0]) => canAutoPromoteR0DigestBump({ ...i, provenanceAttested: true }) } },
-      { id: "M5-canary-ignore-hold", impl: { ...pristine, canary: (i: Parameters<typeof canPromoteCanaryToStable>[0]) => canPromoteCanaryToStable({ ...i, activeProvisionalHolds: 0 }) } },
-      { id: "M6-canary-ignore-suspected", impl: { ...pristine, canary: (i: Parameters<typeof canPromoteCanaryToStable>[0]) => canPromoteCanaryToStable({ ...i, untriagedSuspectedEvents: 0 }) } },
-      { id: "M7-canary-ignore-dwell", impl: { ...pristine, canary: (i: Parameters<typeof canPromoteCanaryToStable>[0]) => canPromoteCanaryToStable({ ...i, dwellHoursElapsed: 999 }) } },
-      { id: "M8-iso-allow-host-confined", impl: { ...pristine, iso: () => "ALLOW" as const } },
-      { id: "M9-limiter-no-claim-cap", impl: { ...pristine, limiter: () => new FetchTicketLimiter(999, 999) } },
-      { id: "M10-cas-ignore-epoch", impl: { ...pristine, casAcceptsStaleEpoch: () => true } },
-    ];
+    let killed = 0;
+    const survivors: string[] = [];
+    for (const patchName of patchFiles) {
+      const testArgs = targetMap[patchName];
+      expect(testArgs).toBeDefined();
+      const tmp = stageTempWorkspace();
+      try {
+        const patchPath = join(mutantsDir, patchName);
+        const applied = spawnSync("git", ["apply", patchPath], { cwd: tmp, encoding: "utf8", timeout: 5_000 });
+        expect(applied.status).toBe(0);
 
-    const zoo = runMutantZoo({ pristine, tests, mutants });
-    expect(zoo.baseline_bug_candidates).toEqual([]);
-    expect(zoo.vacuous_tests).toEqual([]);
-    expect(zoo.kill_rate).toBe(1);
-    expect(zoo.killed).toBe(10);
-  });
+        const res = spawnSync("bun", testArgs!, { cwd: tmp, encoding: "utf8", timeout: 10_000, env: process.env });
+        if (res.signal === null && res.status !== null && res.status !== 0) killed++;
+        else survivors.push(patchName);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+
+    const elapsedMs = Math.round(performance.now() - t0);
+    const killRate = killed / patchFiles.length;
+    console.info("SUB-13_GIT_MUTANTS:", JSON.stringify({ total: patchFiles.length, killed, killRate, survivors, elapsedMs }));
+
+    expect(survivors).toEqual([]);
+    expect(killRate).toBeGreaterThanOrEqual(0.9);
+    expect(killed).toBe(patchFiles.length);
+    expect(elapsedMs).toBeLessThan(15_000);
+  }, 30_000);
 });

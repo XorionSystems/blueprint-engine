@@ -18,8 +18,8 @@ describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint
 
   beforeAll(async () => {
     const admin = new SQL(OVERLAY_URL);
-    await admin`TRUNCATE TABLE decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
-    await admin`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid() WHERE id = 1`;
+    await admin`TRUNCATE TABLE bp_ledger, bp_ops_job, decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
+    await admin`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid(), pg_timeline_id = (SELECT timeline_id FROM pg_control_checkpoint()), db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) WHERE id = 1`;
     await admin.close();
     overlay = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
     factIdx = new PgFactIndex(FACT_URL);
@@ -253,6 +253,9 @@ describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint
       approved_contract_sha256: fixedSha,
       risk: "R3",
       non_omittable_risks: ["schema_drop", "auth"],
+      render_sha256: card.approved_contract_sha256,
+      shown_order: card.shown_order,
+      author_model_family: "gemini",
     });
     const receipt = await overlay.resolveApprovalPause({
       decision_id: card.decision_id,
@@ -264,6 +267,8 @@ describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint
       decision_context_snapshot_sha: bundle.bundle_sha256,
       critic_model_family: "claude",
       independent_family: true,
+      render_sha256: card.approved_contract_sha256,
+      worst_downside_ack: true,
     });
     expect(receipt.pause_status).toBe("APPROVED");
 

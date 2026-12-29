@@ -1,32 +1,24 @@
 /**
- * Track 1 — codebase intake. Thin wrappers over real frontends; NO parsers are reimplemented here.
- *  C/C++  : extractWithClang + detectScipClang + computeClosureHash (forge/truth1-static)
- *  TS     : `tsc --noEmit --listFilesOnly` + scip-typescript presence
- *  Go     : `go list -json ./...`
- *  Rust   : rust-analyzer presence
- *  Seams  : extractSeams (forge/truth1-static/seam-extractor)
- * Every block carries exactly ONE concrete `resolution_hint`. Output is wall-clock independent.
+ * Track 1 — codebase intake. Thin wrappers over real frontends via `spawnIsolatedGroup` (W3E-09)
+ * and `Bun.which()` (SUB-10). Output is wall-clock independent.
  */
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
-import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { detectScipClang, extractWithClang } from "../../../forge/truth1-static/scip-clang-adapter.ts";
 import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
+import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
+import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
 
 export const FRONTEND_TIMEOUT_MS = 15_000;
 const MAX_CLANG_FILES = 25;
 
 export interface IngestBlock {
-  /** Stable machine code, e.g. CLOSURE_INCOMPLETE_UNVERIFIED. */
   code: string;
-  /** What the block applies to (a language, database, or migration dir). */
   scope: string;
   message: string;
-  /** Exactly one concrete, actionable remediation. Never empty. */
   resolution_hint: string;
 }
 
@@ -39,7 +31,6 @@ export interface FrontendReport {
   language: "cpp" | "typescript" | "go" | "rust";
   tool: string;
   status: "OK" | "NOT_APPLICABLE" | "MISSING" | "TIMEOUT" | "FAILED";
-  /** Stable, repo-relative facts only (counts, digests). */
   facts: Record<string, string | number | boolean | null>;
 }
 
@@ -51,31 +42,30 @@ export interface CodebaseIntake {
   codebase_sha256: string;
 }
 
-const CPP_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl)$/i;
-const CPP_SRC_RE = /\.(c|cc|cpp|cxx)$/i;
-const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sql|proto|json|ya?ml|toml)$/i;
+export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S)$/i;
+const CPP_SRC_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|mm|cu|hip|cppm|ccm|cxxm|mpp|ixx)$/i;
+export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sh|rb|php|kt|swift|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml)$/i;
 
-function which(bin: string): string | null {
-  const r = spawnSync("sh", ["-c", `command -v ${bin}`], { encoding: "utf8", timeout: 5000 });
-  const p = r.status === 0 ? r.stdout.trim() : "";
-  return p || null;
-}
-
-function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
-  const r = spawnSync(cmd, args, {
+async function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
+  const r = await spawnIsolatedGroup(cmd, args, {
     cwd,
-    encoding: "utf8",
-    timeout: FRONTEND_TIMEOUT_MS,
-    maxBuffer: 256 * 1024 * 1024,
+    timeoutMs: FRONTEND_TIMEOUT_MS,
+    maxOutputBytes: 64 * 1024 * 1024,
     ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
   });
-  const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
-  return { ok: r.status === 0, timedOut, stdout: r.stdout ?? "", stderr: r.stderr ?? "", error: r.error };
+  return { ok: r.exitCode === 0 && !r.errorCode && !r.timedOut, timedOut: r.timedOut, stdout: r.stdout, stderr: r.stderr };
 }
 
 const hasFile = (repo: IngestedRepo, name: string) => repo.files.some((f) => f.path === name);
+function safeTmpDest(rootDir: string, relPath: string): string | null {
+  if (!relPath || isAbsolute(relPath) || relPath.includes("\0") || relPath.includes("\\")) return null;
+  if (relPath.split("/").some((s) => s === "" || s === "." || s === "..")) return null;
+  const dest = resolve(rootDir, relPath);
+  const rel = relative(rootDir, dest);
+  return rel && !rel.startsWith("..") && !isAbsolute(rel) ? dest : null;
+}
 
-export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIntake {
+export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Promise<CodebaseIntake> {
   const frontends: FrontendReport[] = [];
   const blocks: IngestBlock[] = [];
 
@@ -86,7 +76,7 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
     frontends.push({ language: "cpp", tool: "clang+scip-clang", status: "NOT_APPLICABLE", facts: { cpp_files: 0 } });
   } else {
     const scip = detectScipClang();
-    const clang = which("clang++");
+    const clang = Bun.which("clang++");
     const facts: FrontendReport["facts"] = { cpp_files: cppFiles.length, scip_clang: scip.status, clang_present: clang !== null };
     if (scip.status === "SCIP_CLANG_NOT_INSTALLED") {
       blocks.push(
@@ -98,28 +88,34 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
         ),
       );
     }
-    // Closure over committed C/C++ sources; toolchain digests only where actually measurable.
     const transitiveFiles: Record<string, string> = {};
     for (const f of cppFiles) transitiveFiles[f.path] = getRepoFileContent(repoRoot, repo, f.path) ?? "";
     let compilerDigest = "";
     let targetTriple = "";
+    const negProbes = new Set<string>();
     if (clang) {
-      const v = run(clang, ["--version"], repoRoot);
+      const [v, t] = await Promise.all([run(clang, ["--version"], repoRoot), run(clang, ["-dumpmachine"], repoRoot)]);
       compilerDigest = v.ok ? sha256Hex(v.stdout) : "";
-      const t = run(clang, ["-dumpmachine"], repoRoot);
       targetTriple = t.ok ? t.stdout.trim() : "";
-      // Real frontend pass (capped), on committed content materialized into a throwaway dir.
       const tmp = mkdtempSync(join(tmpdir(), "bp-ingest-"));
       try {
         let ok = 0;
-        const srcs = cppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, MAX_CLANG_FILES);
+        const safeCppFiles: typeof cppFiles = [];
         for (const f of cppFiles) {
-          mkdirSync(dirname(join(tmp, f.path)), { recursive: true });
-          writeFileSync(join(tmp, f.path), transitiveFiles[f.path]!);
+          const dest = safeTmpDest(tmp, f.path);
+          if (!dest) {
+            blocks.push(mkBlock("UNSAFE_REPO_PATH", `cpp:${f.path}`, `Rejected path-escaping repo entry "${f.path}".`, "Remove path traversal or absolute segments from repository tree entries before running `bp-ingest`."));
+            continue;
+          }
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, transitiveFiles[f.path]!);
+          safeCppFiles.push(f);
         }
+        const srcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, MAX_CLANG_FILES);
         for (const f of srcs) {
-          const ex = extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: FRONTEND_TIMEOUT_MS });
+          const ex = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: FRONTEND_TIMEOUT_MS });
           if (ex.ok) ok++;
+          for (const p of ex.negative_dep_probes) negProbes.add(p);
         }
         facts.clang_ok_tus = ok;
         facts.clang_tus = srcs.length;
@@ -130,8 +126,9 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
     const res = computeClosureHash({
       argv: ["-c"],
       transitiveFiles,
+      negativeDepProbes: [...negProbes],
       compilerDigest,
-      sysrootDigest: "", // not derivable without a compile database
+      sysrootDigest: "",
       targetTriple,
       indexerVersion: scip.status === "SCIP_CLANG_AVAILABLE" ? "scip-clang" : "",
       linkerDigest: "",
@@ -153,9 +150,7 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
     }
     frontends.push({ language: "cpp", tool: "clang+scip-clang", status: clang ? "OK" : "MISSING", facts });
     if (!clang) {
-      blocks.push(
-        mkBlock("FRONTEND_MISSING", "cpp", "clang++ not found; no compiler-exact C/C++ extraction.", "Install LLVM (`brew install llvm` or `apt install clang`) and put clang++ on PATH."),
-      );
+      blocks.push(mkBlock("FRONTEND_MISSING", "cpp", "clang++ not found; no compiler-exact C/C++ extraction.", "Install LLVM (`brew install llvm` or `apt install clang`) and put clang++ on PATH."));
     }
   }
 
@@ -163,12 +158,12 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
   if (!hasFile(repo, "tsconfig.json")) {
     frontends.push({ language: "typescript", tool: "tsc", status: "NOT_APPLICABLE", facts: {} });
   } else {
-    const tsc = which("tsc");
+    const tsc = Bun.which("tsc");
     if (!tsc) {
       frontends.push({ language: "typescript", tool: "tsc", status: "MISSING", facts: {} });
       blocks.push(mkBlock("FRONTEND_MISSING", "typescript", "tsc not found though tsconfig.json is present.", "Run `bun add -d typescript` (or `npm i -g typescript`) so `tsc` is on PATH."));
     } else {
-      const r = run(tsc, ["--noEmit", "--listFilesOnly"], repoRoot);
+      const r = await run(tsc, ["--noEmit", "--listFilesOnly"], repoRoot);
       const listed = r.stdout.split("\n").map((l: string) => l.trim()).filter(Boolean);
       const prefix = repoRoot.replace(/\/+$/, "") + "/";
       const rel = listed.filter((l: string) => l.startsWith(prefix) && !l.includes("/node_modules/")).map((l: string) => l.slice(prefix.length)).sort(cmpCodeUnit);
@@ -178,7 +173,7 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
         blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "typescript", `tsc --listFilesOnly ${r.timedOut ? "exceeded 15s" : "listed no project files"}.`, "Run `tsc --noEmit --listFilesOnly` in the repo root, fix tsconfig.json include/exclude, and re-run `bp-ingest`."));
       }
     }
-    if (!which("scip-typescript")) {
+    if (!Bun.which("scip-typescript")) {
       blocks.push(mkBlock("FRONTEND_MISSING", "typescript:scip", "scip-typescript not found; TS references are not compiler-exact.", "Run `bun add -g @sourcegraph/scip-typescript` (or `npm i -g @sourcegraph/scip-typescript`) and re-run `bp-ingest`."));
     }
   }
@@ -186,12 +181,11 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
   // ---- Go ------------------------------------------------------------------
   if (!hasFile(repo, "go.mod")) {
     frontends.push({ language: "go", tool: "go", status: "NOT_APPLICABLE", facts: {} });
-  } else if (!which("go")) {
+  } else if (!Bun.which("go")) {
     frontends.push({ language: "go", tool: "go", status: "MISSING", facts: {} });
     blocks.push(mkBlock("FRONTEND_MISSING", "go", "go toolchain not found though go.mod is present.", "Install Go (`brew install go`) and ensure `go` is on PATH."));
   } else {
-    // Execution-safety manifest: forbid network fetches, toolchain downloads, and cgo during indexing.
-    const r = run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, {
+    const r = await run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, {
       GOPROXY: "off",
       GOTOOLCHAIN: "local",
       CGO_ENABLED: "0",
@@ -207,7 +201,7 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
   // ---- Rust ----------------------------------------------------------------
   if (!hasFile(repo, "Cargo.toml")) {
     frontends.push({ language: "rust", tool: "rust-analyzer", status: "NOT_APPLICABLE", facts: {} });
-  } else if (!which("rust-analyzer")) {
+  } else if (!Bun.which("rust-analyzer")) {
     frontends.push({ language: "rust", tool: "rust-analyzer", status: "MISSING", facts: {} });
     blocks.push(mkBlock("FRONTEND_MISSING", "rust", "rust-analyzer not found though Cargo.toml is present.", "Run `rustup component add rust-analyzer` and ensure it is on PATH."));
   } else {
@@ -240,8 +234,7 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
     );
   }
 
-  blocks.sort((a, b) => (a.code + a.scope < b.code + b.scope ? -1 : 1));
+  blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
   const codebase_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends, seams, closure, blocks }));
   return { frontends, seams, closure, blocks, codebase_sha256 };
 }
-

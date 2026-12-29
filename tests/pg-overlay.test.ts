@@ -25,8 +25,8 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
 
   beforeAll(async () => {
     const adminOverlay = new SQL(OVERLAY_URL);
-    await adminOverlay`TRUNCATE TABLE decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
-    await adminOverlay`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid() WHERE id = 1`;
+    await adminOverlay`TRUNCATE TABLE bp_ledger, bp_ops_job, decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
+    await adminOverlay`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid(), pg_timeline_id = (SELECT timeline_id FROM pg_control_checkpoint()), db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) WHERE id = 1`;
     await adminOverlay.close();
 
     overlay = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
@@ -125,6 +125,9 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
       approved_contract_sha256: n.canonical_sha256,
       risk: "R2",
       non_omittable_risks: ["abi_break"],
+      render_sha256: "render-lease-1",
+      shown_order: ["sq", "opt1"],
+      author_model_family: "gemini",
     });
 
     // Attach already-expired lease -> effective state immediately demotes inline!
@@ -151,6 +154,7 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
         decision_context_snapshot_sha: "sha256:00",
         critic_model_family: "claude",
         independent_family: true,
+        worst_downside_ack: true,
       }),
     ).rejects.toThrow("APPROVAL_PAUSE_NOT_PENDING");
   });
@@ -259,6 +263,9 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
         approved_contract_sha256: `sha256:${"9997".padEnd(64, "0")}`,
         risk: "R2",
         non_omittable_risks: [],
+        render_sha256: "render-retract",
+        shown_order: ["sq", "opt1"],
+        author_model_family: "gemini",
       }),
     ).rejects.toThrow("CONTRACT_INELIGIBLE");
 

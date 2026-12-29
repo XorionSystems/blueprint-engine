@@ -3,12 +3,12 @@ import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { ingestMigrationDir, ingestSqliteSchema, PG_INTROSPECTION_QUERIES, SqliteVersionFloorError } from "../packages/ingest/src/db-intake.ts";
 import { ingestGitRepo } from "../packages/ingest/src/repo-intake.ts";
 
-const SELF = "/Users/carterschaefer/dev/blueprint-forge";
+const SELF = resolve(import.meta.dir, "..");
 const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
 const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_fact_index";
 
@@ -130,7 +130,7 @@ describe("migration directory checks", () => {
 });
 
 describe("repo guardrails", () => {
-  test("binary and oversized files are excluded; secrets paths too", () => {
+  test("binary and oversized files are excluded; secrets paths too", async () => {
     const dir = mkTmp();
     const sh = (...a: string[]) => {
       const r = spawnSync("git", a, { cwd: dir, encoding: "utf8" });
@@ -141,12 +141,12 @@ describe("repo guardrails", () => {
     writeFileSync(join(dir, "blob.bin"), Buffer.from([0x89, 0x50, 0x00, 0x01, 0x02, 0x00]));
     writeFileSync(join(dir, "big.txt"), "x".repeat(5000));
     writeFileSync(join(dir, ".env"), "TOKEN=abc\n");
-    sh("add", "-A");
+    sh("add", "ok.ts", "blob.bin", "big.txt", ".env");
     sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init");
-    const repo = ingestGitRepo(dir, { maxFileBytes: 1000 });
+    const repo = await ingestGitRepo(dir, { maxFileBytes: 1000 });
     expect(repo.files.map((f) => f.path)).toEqual(["ok.ts"]);
     const reasons = Object.fromEntries(repo.excluded.map((e) => [e.path, e.reason]));
     expect(reasons).toEqual({ ".env": "SECRET_PATH", "big.txt": "OVERSIZED", "blob.bin": "BINARY" });
-    expect(ingestGitRepo(dir, { maxFileBytes: 1000 }).repo_sha256).toBe(repo.repo_sha256);
+    expect((await ingestGitRepo(dir, { maxFileBytes: 1000 })).repo_sha256).toBe(repo.repo_sha256);
   });
 });

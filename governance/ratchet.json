@@ -23,7 +23,7 @@
     }
   },
   "migrations_head": {
-    "overlay": "0003",
-    "fact-index": "0001"
+    "overlay": "0004",
+    "fact-index": "0002"
   }
 }
