@@ -91,20 +91,37 @@ export function defaultEmbed(text: string): number[] {
   return v;
 }
 
+export class VectorDimensionError extends Error {
+  constructor(a: number, b: number) {
+    super(`VECTOR_DIM_MISMATCH: ${a} vs ${b}`);
+  }
+}
+
+function maxAbs(v: ReadonlyArray<number>): number {
+  let m = 0;
+  for (const x of v) m = Math.max(m, Math.abs(x));
+  return m;
+}
+
+/** Cosine similarity; vectors are scaled by their max-abs first so huge magnitudes (1e200) cannot overflow to Infinity/NaN. */
 export function cosine(a: ReadonlyArray<number>, b: ReadonlyArray<number>): number {
-  const n = Math.min(a.length, b.length);
+  if (a.length !== b.length) throw new VectorDimensionError(a.length, b.length);
+  const ma = maxAbs(a);
+  const mb = maxAbs(b);
+  if (!Number.isFinite(ma) || !Number.isFinite(mb) || ma === 0 || mb === 0) return 0;
   let dot = 0;
   let na = 0;
   let nb = 0;
-  for (let i = 0; i < n; i++) {
-    const x = a[i]!;
-    const y = b[i]!;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]! / ma;
+    const y = b[i]! / mb;
     dot += x * y;
     na += x * x;
     nb += y * y;
   }
   if (na === 0 || nb === 0) return 0;
-  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+  const c = dot / (Math.sqrt(na) * Math.sqrt(nb));
+  return Number.isFinite(c) ? Math.max(-1, Math.min(1, c)) : 0;
 }
 
 /** Reciprocal Rank Fusion over ranked id lists (1-based ranks). */
@@ -248,7 +265,14 @@ export class HybridRetriever {
     for (const [id, node] of nodes) {
       if (!FAIL_CLOSED_STATES.has(node.state)) continue;
       const d = this.docs.get(id)!;
-      if (qTokens.some((t) => d.tf.has(t))) excluded += 1;
+      let vecMatch = false;
+      try {
+        vecMatch = cosine(qVec, d.vector) >= VECTOR_MIN_SIM;
+      } catch (e) {
+        if (e instanceof VectorDimensionError) return { ok: false, code: "VECTOR_DIM_MISMATCH", detail: e.message };
+        throw e;
+      }
+      if (vecMatch || qTokens.some((t) => d.tf.has(t))) excluded += 1;
     }
 
     // BM25 over the eligible corpus.
@@ -273,7 +297,13 @@ export class HybridRetriever {
         bm += (idf * f * (BM25_K1 + 1)) / norm;
       }
       if (bm > 0) lexical.push({ id, s: bm });
-      const cs = cosine(qVec, d.vector);
+      let cs: number;
+      try {
+        cs = cosine(qVec, d.vector);
+      } catch (e) {
+        if (e instanceof VectorDimensionError) return { ok: false, code: "VECTOR_DIM_MISMATCH", detail: e.message };
+        throw e;
+      }
       if (cs >= VECTOR_MIN_SIM) vector.push({ id, s: cs });
     }
     const byScore = (a: { id: string; s: number }, b: { id: string; s: number }) => b.s - a.s || a.id.localeCompare(b.id);

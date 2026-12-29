@@ -1,4 +1,4 @@
-import { errorResult, handleMcpRequest, MCP_MAX_BODY_BYTES, runTool, type OperationResult, type QueryPlaneDeps } from "./mcp.ts";
+import { errorResult, handleMcpRequest, MCP_MAX_BODY_BYTES, parseOverride, parseSnapshotPin, runTool, type OperationResult, type QueryPlaneDeps } from "./mcp.ts";
 
 export interface QueryPlaneServerOptions {
   /** Port to bind on 127.0.0.1; `0` picks an ephemeral port. */
@@ -11,29 +11,55 @@ function respond(result: OperationResult, extra?: Record<string, string>): Respo
   return new Response(result.body, { status: result.status, headers: { ...JSON_HEADERS, ...result.headers, ...extra } });
 }
 
+/** Raw query params -> the shared `parseSnapshotPin` validator (same as MCP). */
 function snapshotFromQuery(url: URL): { overlay_epoch_uuid: string; logical_seq: number } | undefined | "invalid" {
   const epoch = url.searchParams.get("snapshot_epoch");
   const seq = url.searchParams.get("snapshot_seq");
   if (epoch === null && seq === null) return undefined;
-  if (epoch === null || seq === null || !/^\d{1,15}$/.test(seq)) return "invalid";
-  return { overlay_epoch_uuid: epoch, logical_seq: Number(seq) };
+  if (epoch === null || seq === null || !/^\d{1,16}$/.test(seq)) return "invalid";
+  const parsed = parseSnapshotPin({ overlay_epoch_uuid: epoch, logical_seq: Number(seq) });
+  return parsed.ok && parsed.pin ? parsed.pin : "invalid";
 }
 
-/** Audited override headers. All three must be present together; anything else is a 400, never a silent ignore. */
-function overrideFromHeaders(req: Request): { actor_id: string; reason_code: string; expires_at_ms: number } | undefined | "invalid" {
+/** Audited override headers. Required fields must be present together; validated by the shared `parseOverride`. */
+function overrideFromHeaders(req: Request): { actor_id: string; reason_code: string; expires_at_ms: number; token?: string } | undefined | "invalid" {
   const actor = req.headers.get("x-override-actor");
   const reason = req.headers.get("x-override-reason");
   const expires = req.headers.get("x-override-expires-ms");
-  if (actor === null && reason === null && expires === null) return undefined;
+  const token = req.headers.get("x-override-token");
+  if (actor === null && reason === null && expires === null && token === null) return undefined;
   if (actor === null || reason === null || expires === null || !/^\d{1,16}$/.test(expires)) return "invalid";
-  return { actor_id: actor, reason_code: reason, expires_at_ms: Number(expires) };
+  const parsed = parseOverride({ actor_id: actor, reason_code: reason, expires_at_ms: Number(expires), ...(token !== null ? { token } : {}) });
+  return parsed.ok && parsed.override ? parsed.override : "invalid";
 }
 
+/** Streams the body and aborts as soon as the cap is crossed; never buffers more than cap + one chunk. */
 async function readBody(req: Request): Promise<string | "too_large"> {
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (declared > MCP_MAX_BODY_BYTES) return "too_large";
-  const text = await req.text();
-  return Buffer.byteLength(text, "utf8") > MCP_MAX_BODY_BYTES ? "too_large" : text;
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MCP_MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return "too_large";
+    }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
+const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
+
+function isJsonContentType(req: Request): boolean {
+  const ct = req.headers.get("content-type");
+  if (ct === null) return false;
+  return ct.split(";")[0]!.trim().toLowerCase() === "application/json";
 }
 
 function decodeSegment(raw: string): string | null {
@@ -49,6 +75,10 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
     const url = new URL(req.url);
     const path = url.pathname;
     const method = req.method;
+    // DNS-rebinding defence: only loopback Host headers are served.
+    if (!LOOPBACK_HOST.test(req.headers.get("host") ?? "")) {
+      return respond(errorResult(deps, 403, "FORBIDDEN_HOST", "Host header must be a loopback address"));
+    }
     const notAllowed = (allow: string) => respond(errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${path}`), { Allow: allow });
 
     if (path === "/healthz") {
@@ -96,6 +126,7 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
 
     if (path === "/v1/search") {
       if (method !== "POST") return notAllowed("POST");
+      if (!isJsonContentType(req)) return respond(errorResult(deps, 415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"));
       const text = await readBody(req);
       if (text === "too_large") return respond(errorResult(deps, 413, "REQUEST_TOO_LARGE", "body exceeds the size limit"));
       let body: unknown;
@@ -109,6 +140,9 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
 
     if (path === "/mcp") {
       if (method !== "POST") return notAllowed("POST");
+      if (!isJsonContentType(req)) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Content-Type must be application/json" } }), { status: 415, headers: JSON_HEADERS });
+      }
       const text = await readBody(req);
       if (text === "too_large") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large" } }), { status: 413, headers: JSON_HEADERS });
