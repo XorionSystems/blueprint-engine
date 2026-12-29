@@ -8,10 +8,12 @@ export interface HoldAuditEntry {
 }
 
 const MAX_TTL_MS = 30 * 24 * 3600 * 1000;
-const NON_HUMAN_ACTOR_RE = /^(system|auto|agent|bot|cron|scheduler|llm)\b/i;
+// Reject automation principals separated by _, -, :, [, space, digits, or suffixed with [bot]/-bot/_bot.
+const NON_HUMAN_ACTOR_RE = /(?:^(?:system|auto|agent|bot|cron|scheduler|llm|ci|svc|service|worker|daemon)(?:$|[^a-z])|\[bot\]$|[-_.]bot$)/i;
 
 function assertHuman(actor: string): void {
-  if (!actor.trim() || NON_HUMAN_ACTOR_RE.test(actor.trim())) throw new Error("HUMAN_ACTOR_REQUIRED");
+  const clean = actor.trim();
+  if (!clean || NON_HUMAN_ACTOR_RE.test(clean)) throw new Error("HUMAN_ACTOR_REQUIRED");
 }
 
 /**
@@ -21,7 +23,7 @@ function assertHuman(actor: string): void {
 export class ProvisionalHold {
   private _state: HoldState = "ACTIVE";
   private _expiresAtMs: number;
-  readonly audit: HoldAuditEntry[] = [];
+  private readonly _audit: HoldAuditEntry[] = [];
 
   constructor(
     readonly holdId: string,
@@ -29,12 +31,22 @@ export class ProvisionalHold {
     ttlMs: number,
     private readonly clock: () => number = Date.now,
   ) {
-    if (!(ttlMs > 0) || ttlMs > MAX_TTL_MS) throw new Error("INVALID_TTL");
+    if (!Number.isFinite(createdAtMs) || !Number.isFinite(ttlMs) || !(ttlMs > 0) || ttlMs > MAX_TTL_MS) {
+      throw new Error("INVALID_TTL");
+    }
     this._expiresAtMs = createdAtMs + ttlMs;
-    this.audit.push({ at_ms: createdAtMs, action: "CREATE", actor: "system", detail: `ttl_ms=${ttlMs}` });
+    this._audit.push({ at_ms: createdAtMs, action: "CREATE", actor: "system", detail: `ttl_ms=${ttlMs}` });
+  }
+
+  get audit(): readonly HoldAuditEntry[] {
+    return this._audit.map((a) => ({ ...a }));
   }
 
   get state(): HoldState {
+    if (this._state === "ACTIVE") {
+      const nowMs = this.clock();
+      if (Number.isFinite(nowMs) && nowMs >= this._expiresAtMs) return "ESCALATED_EXPIRED";
+    }
     return this._state;
   }
   get expiresAtMs(): number {
@@ -42,24 +54,28 @@ export class ProvisionalHold {
   }
   /** Consumers stay paused in every non-terminal state. */
   get consumersPaused(): boolean {
-    return this._state === "ACTIVE" || this._state === "ESCALATED_EXPIRED";
+    const st = this.state;
+    return st === "ACTIVE" || st === "ESCALATED_EXPIRED";
   }
 
   /** Time advance. Expired + unresolved -> ESCALATED_EXPIRED (never silently released). */
   tick(nowMs: number): HoldState {
+    if (!Number.isFinite(nowMs)) throw new Error("INVALID_CLOCK");
     if (this._state === "ACTIVE" && nowMs >= this._expiresAtMs) {
       this._state = "ESCALATED_EXPIRED";
-      this.audit.push({ at_ms: nowMs, action: "ESCALATE", actor: "system", detail: "expired without S1 resolution" });
+      this._audit.push({ at_ms: nowMs, action: "ESCALATE", actor: "system", detail: "expired without S1 resolution" });
     }
     return this._state;
   }
 
   /** S1 authoritative resolution; the only non-human way a hold ends. */
   resolveS1(s1Ref: string): void {
+    if (!s1Ref.trim()) throw new Error("S1_REF_REQUIRED");
     const nowMs = this.clock();
+    this.tick(nowMs);
     if (!this.consumersPaused) throw new Error(`INVALID_TRANSITION_FROM_${this._state}`);
     this._state = "RESOLVED_S1";
-    this.audit.push({ at_ms: nowMs, action: "RESOLVE_S1", actor: "S1", detail: s1Ref });
+    this._audit.push({ at_ms: nowMs, action: "RESOLVE_S1", actor: "S1", detail: s1Ref.trim() });
   }
 
   renew(actor: string, ttlMs: number): void {
@@ -67,10 +83,10 @@ export class ProvisionalHold {
     const nowMs = this.clock();
     this.tick(nowMs);
     if (!this.consumersPaused) throw new Error(`INVALID_TRANSITION_FROM_${this._state}`);
-    if (!(ttlMs > 0) || ttlMs > MAX_TTL_MS) throw new Error("INVALID_TTL");
+    if (!Number.isFinite(ttlMs) || !(ttlMs > 0) || ttlMs > MAX_TTL_MS) throw new Error("INVALID_TTL");
     this._state = "ACTIVE";
     this._expiresAtMs = nowMs + ttlMs;
-    this.audit.push({ at_ms: nowMs, action: "RENEW", actor, detail: `ttl_ms=${ttlMs}` });
+    this._audit.push({ at_ms: nowMs, action: "RENEW", actor: actor.trim(), detail: `ttl_ms=${ttlMs}` });
   }
 
   dismiss(actor: string, reason: string): void {
@@ -80,6 +96,6 @@ export class ProvisionalHold {
     this.tick(nowMs);
     if (!this.consumersPaused) throw new Error(`INVALID_TRANSITION_FROM_${this._state}`);
     this._state = "DISMISSED";
-    this.audit.push({ at_ms: nowMs, action: "DISMISS", actor, detail: reason });
+    this._audit.push({ at_ms: nowMs, action: "DISMISS", actor: actor.trim(), detail: reason.trim() });
   }
 }

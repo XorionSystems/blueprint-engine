@@ -33,25 +33,42 @@ export interface RedactionReport {
   secret_patterns_scrubbed: number;
 }
 
+const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
+  "HTTP_CALL",
+  "SQL_QUERY",
+  "SYSCALL_IO",
+  "SYSCALL_NET",
+  "DLOPEN_LOAD",
+  "FUNCTION_CALL",
+  "SANITIZER_FINDING",
+]);
+
 const SECRET_AND_PII_PATTERNS: ReadonlyArray<RegExp> = [
-  // API keys / bearer tokens / AWS / GitHub / Stripe / OpenAI / Anthropic / JWT
-  /\b(?:sk_live|sk_test|pk_live|pk_test|rk_live|rk_test)_[A-Za-z0-9]{8,}\b/g,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi,
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-  /\b(?:api[_-]?key|password|passwd|secret|token|authorization)\s*[:=]\s*[^\s,;'"}\]]+/gi,
-  // Emails, SSNs, US/intl phone numbers, credit-card-like digit runs
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+  // API keys (Stripe, OpenAI sk-proj-, Anthropic sk-ant-, GitHub, AWS, Bearer/Basic auth, JWT)
+  /(?<![A-Za-z0-9])(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g,
+  /(?<![A-Za-z0-9])sk-(?:proj|ant|live|test)-[A-Za-z0-9_-]{8,}\b/gi,
+  /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g,
+  /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b/g,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
+  /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?/g,
+  /(?<![A-Za-z0-9])(?:api[_-]?key|password|passwd|secret|token|authorization)\s*[:=]\s*[^\s,;'"}\]]+/gi,
+  // Emails (raw and %40 URL-encoded), SSNs, US/intl phone numbers, credit-card-like digit runs
+  /[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi,
   /\b\d{3}-\d{2}-\d{4}\b/g,
-  /\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g,
-  /\b(?:\d[ -]*?){13,19}\b/g,
+  /(?<!\d)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/g,
+  /(?<!\d)(?:\d[ -]*?){13,19}(?!\d)/g,
 ];
 
 /** Scrub any accidental secret/PII literal from structural labels (belt-and-suspenders). */
 export function scrubLiteral(raw: string): { value: string; scrubbed: number } {
   let out = raw;
   let count = 0;
+  // Strip URL userinfo credentials (`scheme://user:pass@host`) even on TLD-less hosts/IPs!
+  const nextUrl = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, (_m, scheme: string) => {
+    count += 1;
+    return `${scheme}[REDACTED]@`;
+  });
+  out = nextUrl;
   for (const re of SECRET_AND_PII_PATTERNS) {
     re.lastIndex = 0;
     const next = out.replace(re, () => {
@@ -63,7 +80,7 @@ export function scrubLiteral(raw: string): { value: string; scrubbed: number } {
   return { value: out, scrubbed: count };
 }
 
-/** Normalize dynamic URLs/paths to structural route shapes (strips query strings, UUIDs, numbers). */
+/** Normalize dynamic URLs/paths to structural route shapes (strips query strings, userinfo, UUIDs, numbers). */
 export function normalizeTargetShape(raw: string): { shape: string; scrubbed: number } {
   const withoutQuery = raw.split("?")[0]!.split("#")[0]!;
   const s1 = scrubLiteral(withoutQuery);
@@ -83,15 +100,26 @@ export function normalizeSqlShape(sql: string): { shape: string; scrubbed: numbe
     .replace(/\s+/g, " ")
     .trim();
   const scrubbed = scrubLiteral(stripped);
-  const m = /\b(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|ALTER\s+TABLE|DROP\s+TABLE)\b[\s\S]*?\b(?:FROM|INTO|UPDATE|TABLE)\s+([A-Za-z_][\w."]*)/i.exec(
-    scrubbed.value,
-  );
-  if (m) {
-    const verb = m[1]!.toUpperCase().split(/\s+/)[0]!;
-    const table = m[2]!.replace(/"/g, "");
-    return { shape: `${verb} ${table}`, scrubbed: scrubbed.scrubbed };
+  const s = scrubbed.value;
+  const rules: Array<[string, RegExp]> = [
+    ["INSERT", /^\s*INSERT\s+INTO\s+([A-Za-z_][\w."]*)/i],
+    ["UPDATE", /^\s*UPDATE\s+(?:ONLY\s+)?([A-Za-z_][\w."]*)/i],
+    ["DELETE", /^\s*DELETE\s+FROM\s+(?:ONLY\s+)?([A-Za-z_][\w."]*)/i],
+    ["ALTER", /^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([A-Za-z_][\w."]*)/i],
+    ["DROP", /^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([A-Za-z_][\w."]*)/i],
+    ["SELECT", /\bSELECT\b[\s\S]*?\bFROM\s+([A-Za-z_][\w."]*)/i],
+  ];
+  for (const [verb, re] of rules) {
+    const m = re.exec(s);
+    if (m) {
+      return { shape: `${verb} ${m[1]!.replace(/"/g, "")}`, scrubbed: scrubbed.scrubbed };
+    }
   }
-  const simple = /\b(SELECT|INSERT|UPDATE|DELETE)\b/i.exec(scrubbed.value);
+  // Bare table name fallback (e.g., from OTel `db.sql.table` attribute without `db.statement`)
+  if (/^[A-Za-z_][\w."]*$/.test(s)) {
+    return { shape: `SQL ${s.replace(/"/g, "")}`, scrubbed: scrubbed.scrubbed };
+  }
+  const simple = /\b(SELECT|INSERT|UPDATE|DELETE|ALTER|DROP)\b/i.exec(s);
   return { shape: `${simple ? simple[1]!.toUpperCase() : "SQL"} unknown_table`, scrubbed: scrubbed.scrubbed };
 }
 
@@ -118,10 +146,14 @@ export function sanitizeRawTraceRecord(raw: Record<string, unknown>): {
   const srcClean = scrubLiteral(srcRaw);
   scrubbed += srcClean.scrubbed;
 
-  const kind = (raw["edge_kind"] as TraceEdgeKind | undefined) ?? "FUNCTION_CALL";
-  const opRaw = String(raw["operation"] ?? "unknown").slice(0, 64);
-  const opClean = scrubLiteral(opRaw);
+  const rawKind = String(raw["edge_kind"] ?? "FUNCTION_CALL") as TraceEdgeKind;
+  const kind: TraceEdgeKind = VALID_EDGE_KINDS.has(rawKind) ? rawKind : "FUNCTION_CALL";
+  if (!VALID_EDGE_KINDS.has(rawKind) && raw["edge_kind"] !== undefined) droppedFields += 1;
+
+  // Scrub BEFORE slicing so truncated JWTs/tokens cannot slip past regexes!
+  const opClean = scrubLiteral(String(raw["operation"] ?? "unknown"));
   scrubbed += opClean.scrubbed;
+  const opFinal = opClean.value.slice(0, 64);
 
   const targetRaw = String(raw["target_shape"] ?? raw["target"] ?? "unknown");
   const targetNorm =
@@ -156,10 +188,11 @@ export function sanitizeRawTraceRecord(raw: Record<string, unknown>): {
     if (typeof v === "boolean" || typeof v === "number") {
       metadata_shape[k] = v;
     } else if (typeof v === "string") {
-      const s = scrubLiteral(v.slice(0, 64));
+      // Scrub full string BEFORE slicing to 64 chars!
+      const s = scrubLiteral(v);
       scrubbed += s.scrubbed;
-      metadata_shape[k] = s.value;
-    } else {
+      metadata_shape[k] = s.value.slice(0, 64);
+    } else if (v !== undefined) {
       droppedFields += 1;
     }
   }
@@ -174,7 +207,7 @@ export function sanitizeRawTraceRecord(raw: Record<string, unknown>): {
       edge_kind: kind,
       source_component: srcClean.value.slice(0, 80),
       target_shape: targetNorm.shape,
-      operation: opClean.value,
+      operation: opFinal,
       status_class,
       observation_count: obsCount,
       precision_tier: "RUNTIME_TRACE_VERIFIED",

@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { SQL } from "bun";
 
 export const TENANT_SLUG_RE = /^[a-z][a-z0-9_]{1,24}$/;
@@ -35,13 +35,43 @@ function urlFor(adminUrl: string, user: string, password: string, db: string): s
   return u.toString();
 }
 
-const isSep = (a: string, b: string) => a === b || a.startsWith(b + sep) || b.startsWith(a + sep);
+/** Generate a Postgres-compatible SCRAM-SHA-256 verifier so plaintext passwords NEVER appear in SQL DDL logs. */
+function makeScramSha256Verifier(password: string, iterations = 4096): string {
+  const salt = randomBytes(16);
+  const saltedPassword = pbkdf2Sync(password, salt, iterations, 32, "sha256");
+  const clientKey = createHmac("sha256", saltedPassword).update("Client Key").digest();
+  const storedKey = createHash("sha256").update(clientKey).digest();
+  const serverKey = createHmac("sha256", saltedPassword).update("Server Key").digest();
+  return `SCRAM-SHA-256$${iterations}:${salt.toString("base64")}$${storedKey.toString("base64")}:${serverKey.toString("base64")}`;
+}
 
-/** Asserts that no two tenants share, nest, or alias any workspace path. */
+function resolveWithExistingAncestor(p: string): string {
+  const abs = resolve(p);
+  if (existsSync(abs)) return realpathSync(abs);
+  const missing: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    missing.unshift(cur.slice(parent.endsWith(sep) ? parent.length : parent.length + 1));
+    cur = parent;
+  }
+  const realBase = existsSync(cur) ? realpathSync(cur) : cur;
+  return missing.length ? join(realBase, ...missing) : realBase;
+}
+
+const isSep = (a: string, b: string) => {
+  if (a === b) return true;
+  const pa = a.endsWith(sep) ? a : a + sep;
+  const pb = b.endsWith(sep) ? b : b + sep;
+  return a.startsWith(pb) || b.startsWith(pa);
+};
+
+/** Asserts that no two tenants share, nest, or alias any workspace path (resolving symlinked parents and `/`). */
 export function assertNoSharedPaths(tenants: ReadonlyArray<Pick<TenantHandle, "slug" | "cloneDir" | "cacheDir">>): void {
   const seen: Array<{ slug: string; path: string }> = [];
   for (const t of tenants) {
-    const paths = [t.cloneDir, t.cacheDir].map((p) => (existsSync(p) ? realpathSync(p) : resolve(p)));
+    const paths = [t.cloneDir, t.cacheDir].map(resolveWithExistingAncestor);
     if (isSep(paths[0]!, paths[1]!)) throw new Error(`TENANT_PATH_OVERLAP_WITHIN: ${t.slug}`);
     for (const p of paths) {
       for (const s of seen) {
@@ -55,78 +85,120 @@ export function assertNoSharedPaths(tenants: ReadonlyArray<Pick<TenantHandle, "s
 /**
  * Physical DB-per-tenant provisioning on Postgres 16:
  * two dedicated databases + one restricted LOGIN role that can reach ONLY those databases.
- * `adminUrl` must be a role with CREATEDB + CREATEROLE.
+ * Uses SCRAM-SHA-256 pre-hashed password verifier (zero plaintext password in SQL logs),
+ * revokes PUBLIC CONNECT on shared cluster databases, closes TOCTOU window, and rolls back on partial failure.
  */
 export async function provisionTenant(adminUrl: string, slug: string, opts: { workspaceRoot: string }): Promise<TenantHandle> {
   const { role, overlayDb, factDb } = tenantNames(slug);
   const rolePassword = randomBytes(24).toString("hex");
+  const scramVerifier = makeScramSha256Verifier(rolePassword);
+  const root = resolve(opts.workspaceRoot);
+  if (root === sep) throw new Error("INVALID_WORKSPACE_ROOT");
+
   const admin = new SQL(adminUrl);
+  const createdDbs: string[] = [];
+  let createdRole = false;
   try {
+    // Lock down default/shared cluster DBs from PUBLIC so new tenant roles can reach ONLY their own DBs.
+    const sharedDbs = (await admin`
+      SELECT datname FROM pg_database
+      WHERE datistemplate = false AND datname NOT LIKE 'bp_t_%'
+    `) as Array<{ datname: string }>;
+    for (const row of sharedDbs) {
+      if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(row.datname)) {
+        await admin.unsafe(`REVOKE CONNECT ON DATABASE ${row.datname} FROM PUBLIC`);
+      }
+    }
+
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
     if (roleRows.length === 0) {
-      await admin.unsafe(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${rolePassword}'`);
+      await admin.unsafe(
+        `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${scramVerifier}'`,
+      );
+      createdRole = true;
     } else {
-      await admin.unsafe(`ALTER ROLE ${role} PASSWORD '${rolePassword}'`);
+      await admin.unsafe(
+        `ALTER ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${scramVerifier}'`,
+      );
     }
     for (const db of [overlayDb, factDb]) {
       const rows = await admin`SELECT 1 FROM pg_database WHERE datname = ${db}`;
-      if (rows.length === 0) await admin.unsafe(`CREATE DATABASE ${db}`);
+      if (rows.length === 0) {
+        // Close TOCTOU window: create with ALLOW_CONNECTIONS false, revoke PUBLIC, then enable connections!
+        await admin.unsafe(`CREATE DATABASE ${db} WITH ALLOW_CONNECTIONS false`);
+        createdDbs.push(db);
+      }
       await admin.unsafe(`REVOKE ALL ON DATABASE ${db} FROM PUBLIC`);
       await admin.unsafe(`GRANT CONNECT, TEMPORARY, CREATE ON DATABASE ${db} TO ${role}`);
+      await admin.unsafe(`ALTER DATABASE ${db} WITH ALLOW_CONNECTIONS true`);
     }
+
+    // Schema-level grant inside each tenant DB so the role can create its own tables.
+    const au = new URL(adminUrl);
+    for (const db of [overlayDb, factDb]) {
+      const inner = new SQL(urlFor(adminUrl, decodeURIComponent(au.username), decodeURIComponent(au.password), db));
+      try {
+        await inner.unsafe(`REVOKE ALL ON SCHEMA public FROM PUBLIC`);
+        await inner.unsafe(`GRANT ALL ON SCHEMA public TO ${role}`);
+      } finally {
+        await inner.close();
+      }
+    }
+
+    const tenantRoot = join(root, slug);
+    const cloneDir = join(tenantRoot, "clone");
+    const cacheDir = join(tenantRoot, "cache");
+    mkdirSync(cloneDir, { recursive: true, mode: 0o700 });
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(tenantRoot, MARKER), slug);
+
+    return {
+      slug,
+      role,
+      rolePassword,
+      overlayDb,
+      factDb,
+      overlayUrl: urlFor(adminUrl, role, rolePassword, overlayDb),
+      factUrl: urlFor(adminUrl, role, rolePassword, factDb),
+      cloneDir,
+      cacheDir,
+    };
+  } catch (err) {
+    // Roll back partially created DBs/role on failure to leave zero orphaned resources.
+    for (const db of createdDbs) {
+      await admin.unsafe(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`).catch(() => {});
+    }
+    if (createdRole) {
+      await admin.unsafe(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
+    }
+    throw err;
   } finally {
     await admin.close();
   }
-  // Schema-level grant inside each tenant DB so the role can create its own tables.
-  for (const db of [overlayDb, factDb]) {
-    const au = new URL(adminUrl);
-    const inner = new SQL(urlFor(adminUrl, decodeURIComponent(au.username), decodeURIComponent(au.password), db));
-    try {
-      await inner.unsafe(`REVOKE ALL ON SCHEMA public FROM PUBLIC`);
-      await inner.unsafe(`GRANT ALL ON SCHEMA public TO ${role}`);
-    } finally {
-      await inner.close();
-    }
-  }
-
-  const root = resolve(opts.workspaceRoot);
-  const tenantRoot = join(root, slug);
-  const cloneDir = join(tenantRoot, "clone");
-  const cacheDir = join(tenantRoot, "cache");
-  mkdirSync(cloneDir, { recursive: true, mode: 0o700 });
-  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(tenantRoot, MARKER), slug);
-
-  return {
-    slug,
-    role,
-    rolePassword,
-    overlayDb,
-    factDb,
-    overlayUrl: urlFor(adminUrl, role, rolePassword, overlayDb),
-    factUrl: urlFor(adminUrl, role, rolePassword, factDb),
-    cloneDir,
-    cacheDir,
-  };
 }
 
-/** Test/offboarding teardown: drops both DBs, the role, and the marked workspace directory. */
+/** Test/offboarding teardown: locks out role first (NOLOGIN), terminates sessions, FORCE-drops DBs, verifies marker content. */
 export async function teardownTenant(adminUrl: string, slug: string, opts: { workspaceRoot: string }): Promise<void> {
   const { role, overlayDb, factDb } = tenantNames(slug);
   const admin = new SQL(adminUrl);
   try {
+    const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
+    if (roleRows.length > 0) {
+      await admin.unsafe(`ALTER ROLE ${role} NOLOGIN`);
+    }
     for (const db of [overlayDb, factDb]) {
       await admin`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${db} AND pid <> pg_backend_pid()`;
-      await admin.unsafe(`DROP DATABASE IF EXISTS ${db}`);
+      await admin.unsafe(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);
     }
     await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
   } finally {
     await admin.close();
   }
   const root = resolve(opts.workspaceRoot);
+  if (root === sep) return;
   const tenantRoot = join(root, slug);
-  // Only remove a directory we created: inside the root and carrying our marker.
-  if (tenantRoot.startsWith(root + sep) && existsSync(join(tenantRoot, MARKER))) {
+  const markerPath = join(tenantRoot, MARKER);
+  if (tenantRoot.startsWith(root + sep) && existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === slug) {
     rmSync(tenantRoot, { recursive: true, force: true });
   }
 }

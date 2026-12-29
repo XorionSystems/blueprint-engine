@@ -1,6 +1,6 @@
 import type { DecisionOption, RenderedDecisionCard } from "./card.ts";
 
-export const DECISION_CARD_CSP = "default-src 'none'; style-src 'unsafe-inline'";
+export const DECISION_CARD_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 export function escapeHtml(s: string): string {
   return s
@@ -11,15 +11,47 @@ export function escapeHtml(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
-/** Markdown inline escape: neutralises formatting, tables, links and raw HTML. */
+/** Markdown inline escape: escapes Markdown metacharacters BEFORE HTML entities, neutralises \r and =. */
 function md(s: string): string {
-  return escapeHtml(s)
-    .replace(/[\\`*_{}\[\]()#+!|~-]/g, (c) => `\\${c}`)
-    .replace(/\r?\n/g, " ");
+  return s
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/[\\`*_{}\[\]()#+!|~=-]/g, (c) => `\\${c}`)
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
-const byId = (card: RenderedDecisionCard): DecisionOption[] =>
-  card.shown_order.map((id) => card.options.find((o) => o.option_id === id)).filter((o): o is DecisionOption => !!o);
+function byId(card: RenderedDecisionCard): DecisionOption[] {
+  const seen = new Set<string>();
+  const ordered: DecisionOption[] = [];
+  for (const id of card.shown_order) {
+    if (seen.has(id)) continue;
+    const found = card.options.find((o) => o.option_id === id);
+    if (found) {
+      seen.add(id);
+      ordered.push(found);
+    }
+  }
+  // Never silently drop options omitted from shown_order (especially Status Quo!).
+  for (const o of card.options) {
+    if (!seen.has(o.option_id)) {
+      seen.add(o.option_id);
+      ordered.push(o);
+    }
+  }
+  return ordered;
+}
+
+/** Safe Markdown inline code span: uses a fence longer than any backtick run in `s` and strips newlines. */
+function mdCodeSpan(s: string): string {
+  const clean = s.replace(/\r\n|\r|\n/g, " ");
+  let maxRun = 0;
+  for (const m of clean.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  const fence = "`".repeat(maxRun + 1);
+  const pad = clean.startsWith("`") || clean.endsWith("`") ? " " : "";
+  return `${fence}${pad}${clean}${pad}${fence}`;
+}
 
 function rawProofJson(card: RenderedDecisionCard): string {
   return JSON.stringify(card, null, 2).replace(/`/g, "\\u0060").replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
@@ -47,7 +79,7 @@ export function renderDecisionCardMarkdown(card: RenderedDecisionCard): string {
   for (const o of opts) out.push(`- **${md(o.title)}**: ${md(o.steelman_against)}`);
   out.push("", `Critic model family: ${md(card.critic_model_family)} (${card.independent_family ? "independent" : "NOT independent"})`);
   out.push("", "## Layer 3: Raw proof", "", "<details>", "<summary>Contract binding and raw card</summary>", "");
-  out.push(`Approved contract: \`${md(card.approved_contract_sha256).replace(/\\/g, "")}\``, "");
+  out.push(`Approved contract: ${mdCodeSpan(card.approved_contract_sha256)}`, "");
   out.push("````json", rawProofJson(card), "````", "", "</details>", "");
   return out.join("\n");
 }

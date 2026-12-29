@@ -7,10 +7,11 @@ declare const untrustedBrand: unique symbol;
 export type UntrustedText = string & { readonly [untrustedBrand]: true };
 
 const MAX_PROSE = 4096;
+const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 10;
 
 export function untrusted(s: string): UntrustedText {
-  if (s.length > MAX_PROSE) throw new Error("S2_PROSE_TOO_LONG");
+  if (Buffer.byteLength(s, "utf8") > MAX_PROSE) throw new Error("S2_PROSE_TOO_LONG");
   return s as UntrustedText;
 }
 
@@ -20,7 +21,7 @@ export interface S2EvidenceEnvelope {
   readonly canonical_url: string;
   readonly verbatim_quote: UntrustedText;
   readonly context_window: UntrustedText;
-  readonly dom_anchor: string;
+  readonly dom_anchor: UntrustedText;
   readonly snapshot_sha256: string;
   readonly redirect_chain: readonly string[];
   readonly fetched_at: string;
@@ -41,7 +42,7 @@ export interface S2RawCapture {
 const NEGATION_PATTERNS: ReadonlyArray<RegExp> = [
   /\bnot\b/i,
   /\bexcept\b/i,
-  /\bonly\s+on\b/i,
+  /\bonly\s+(?:on|affects?|in|applies?|for|under)\b/i,
   /\bdeprecated\b/i,
   /\bfixed\s+in\b/i,
   /\bdoes\s+not\s+affect\b/i,
@@ -52,18 +53,42 @@ const NEGATION_PATTERNS: ReadonlyArray<RegExp> = [
 
 /**
  * Flags a scope/negation flip that sits in the context window but was OMITTED from the quote.
- * If the quote cannot be located in its own window, we cannot prove the boundary: warn.
+ * Slices the SAME lowercased string to avoid Unicode multi-codepoint expansion index shifts (e.g. 'İ').
+ * Whitespace-only or unlocated quotes fail closed (return true).
  */
 export function detectNegationBoundary(verbatimQuote: string, contextWindow: string): boolean {
-  const idx = contextWindow.toLowerCase().indexOf(verbatimQuote.toLowerCase());
-  if (idx < 0 || verbatimQuote.length === 0) return true;
-  const outside = contextWindow.slice(0, idx) + " " + contextWindow.slice(idx + verbatimQuote.length);
+  if (verbatimQuote.trim().length === 0) return true;
+  const ctxLower = contextWindow.toLowerCase();
+  const quoteLower = verbatimQuote.toLowerCase();
+  const idx = ctxLower.indexOf(quoteLower);
+  if (idx < 0) return true;
+  const outside = ctxLower.slice(0, idx) + " " + ctxLower.slice(idx + quoteLower.length);
   return NEGATION_PATTERNS.some((re) => re.test(outside));
 }
 
-function isHttpsUrl(u: string): boolean {
+function isSafePublicHttpsUrl(u: string): boolean {
   try {
-    return new URL(u).protocol === "https:";
+    const parsed = new URL(u);
+    if (parsed.protocol !== "https:") return false;
+    // Reject embedded credentials (`https://user:pass@...`)
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    // Reject loopback, private IPv4/IPv6, link-local / cloud metadata IPs
+    if (
+      host === "localhost" ||
+      host === "::1" ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("169.254.") ||
+      host.startsWith("192.168.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe80:")
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -71,18 +96,21 @@ function isHttpsUrl(u: string): boolean {
 
 /** Builds the frozen untrusted-data envelope. Prose is stored verbatim, never interpreted. */
 export function buildEvidenceEnvelope(raw: S2RawCapture): S2EvidenceEnvelope {
-  if (!isHttpsUrl(raw.canonical_url)) throw new Error("S2_BAD_CANONICAL_URL");
-  if (raw.redirect_chain.length > MAX_REDIRECTS || !raw.redirect_chain.every(isHttpsUrl)) throw new Error("S2_BAD_REDIRECT_CHAIN");
+  if (!isSafePublicHttpsUrl(raw.canonical_url)) throw new Error("S2_BAD_CANONICAL_URL");
+  if (raw.redirect_chain.length > MAX_REDIRECTS || !raw.redirect_chain.every(isSafePublicHttpsUrl)) throw new Error("S2_BAD_REDIRECT_CHAIN");
   if (Number.isNaN(Date.parse(raw.fetched_at))) throw new Error("S2_BAD_FETCHED_AT");
+  const snapBytes = typeof raw.snapshot === "string" ? Buffer.byteLength(raw.snapshot, "utf8") : raw.snapshot.byteLength;
+  if (snapBytes > MAX_SNAPSHOT_BYTES) throw new Error("S2_SNAPSHOT_TOO_LARGE");
   const quote = untrusted(raw.verbatim_quote);
   const ctx = untrusted(raw.context_window);
+  const domAnchor = untrusted(raw.dom_anchor.slice(0, 512));
   const env: S2EvidenceEnvelope = {
     source_tier: "S2_WEB_DISCOVERY",
     untrusted_data: true,
     canonical_url: raw.canonical_url,
     verbatim_quote: quote,
     context_window: ctx,
-    dom_anchor: raw.dom_anchor.slice(0, 512),
+    dom_anchor: domAnchor,
     snapshot_sha256: `sha256:${createHash("sha256").update(raw.snapshot).digest("hex")}`,
     redirect_chain: Object.freeze([...raw.redirect_chain]),
     fetched_at: raw.fetched_at,

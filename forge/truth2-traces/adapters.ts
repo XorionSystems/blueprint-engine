@@ -35,8 +35,14 @@ export function ingestOtelSpans(spans: ReadonlyArray<OtelSpanInput>): RedactionR
         ? String(attrs["http.route"] ?? attrs["url.full"] ?? "unknown")
         : s.name;
 
-    const statusCode = Number(attrs["http.response.status_code"] ?? 200);
-    const statusGroup = `${Math.floor(statusCode / 100)}xx`;
+    const rawStatus = attrs["http.response.status_code"];
+    const statusCode = typeof rawStatus === "number" ? rawStatus : Number(rawStatus);
+    const statusGroup = Number.isFinite(statusCode) && statusCode >= 100 && statusCode <= 599 ? `${Math.floor(statusCode / 100)}xx` : undefined;
+    const meta: Record<string, unknown> = { ...attrs };
+    if (typeof attrs["http.request.method"] === "string") meta["http_method"] = attrs["http.request.method"];
+    if (isHttp && statusGroup) meta["http_status_group"] = statusGroup;
+    if (typeof attrs["db.system"] === "string") meta["db_system"] = attrs["db.system"];
+
     const res = sanitizeRawTraceRecord({
       edge_kind,
       source_component: s.service,
@@ -44,12 +50,7 @@ export function ingestOtelSpans(spans: ReadonlyArray<OtelSpanInput>): RedactionR
       operation: s.name,
       status_class: s.status === "ERROR" ? "ERROR" : "OK",
       observation_count: 1,
-      metadata: {
-        ...attrs,
-        http_method: typeof attrs["http.request.method"] === "string" ? attrs["http.request.method"] : undefined,
-        http_status_group: isHttp ? statusGroup : undefined,
-        db_system: typeof attrs["db.system"] === "string" ? attrs["db.system"] : undefined,
-      },
+      metadata: meta,
     });
     edges.push(res.edge);
     dropped += res.droppedFields;
@@ -66,11 +67,12 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
   let scrubbed = 0;
 
   for (const line of logText.split("\n")) {
-    const trimmed = line.trim();
+    // Strip optional strace -f / -t / -tt PID & timestamp prefixes (`[pid 123] 12:34:56.789 ...` or `12345 ...`).
+    const trimmed = line.trim().replace(/^(?:\[pid\s+\d+\]\s+|\d+\s+)?(?:\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)?/, "");
     if (!trimmed) continue;
 
-    // connect(fd, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("1.2.3.4")}, 16) = 0
-    const conn = /^connect\([^,]+,\s*\{[^}]*sin_port=htons\((\d+)\)[^}]*\}.*=\s*(-?\d+)/.exec(trimmed);
+    // IPv4 (sin_port) and IPv6 (sin6_port) outbound socket connects
+    const conn = /^connect\([^,]+,\s*\{[^}]*sin6?_port=htons\((\d+)\)[^}]*\}.*=\s*(-?\d+)/.exec(trimmed);
     if (conn) {
       const res = sanitizeRawTraceRecord({
         edge_kind: "SYSCALL_NET",
@@ -86,9 +88,9 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
       continue;
     }
 
-    // openat(AT_FDCWD, "/usr/lib/libplugin.so", O_RDONLY) = 3 -> DLOPEN_LOAD
-    const openSo = /^openat\([^,]+,\s*"([^"]+\.(?:so|dylib|dll)(?:\.\d+)*)"/.exec(trimmed);
-    if (openSo) {
+    // openat(AT_FDCWD, "/usr/lib/libplugin.so", O_RDONLY) = 3 -> only emit OK when fd >= 0 (skip ENOENT probes!)
+    const openSo = /^openat\([^,]+,\s*"([^"]+\.(?:so|dylib|dll)(?:\.\d+)*)"[^)]*\)\s*=\s*(-?\d+)/.exec(trimmed);
+    if (openSo && Number(openSo[2]) >= 0) {
       const libName = openSo[1]!.split("/").pop() ?? "unknown.so";
       const res = sanitizeRawTraceRecord({
         edge_kind: "DLOPEN_LOAD",
@@ -127,10 +129,16 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
 
 /** Parse Postgres EXPLAIN (ANALYZE, BUFFERS) or SQLite EXPLAIN QUERY PLAN output for table scans & shapes. */
 export function ingestExplainPlan(service: string, sqlQuery: string, planText: string): RedactionReport {
-  const hasSeqScan = /\b(Seq Scan|SCAN\s+\w+\s*$)/im.test(planText);
-  const rowsM = /actual time=[\d.]+\.\.[\d.]+\s+rows=(\d+)/i.exec(planText);
-  const rows = rowsM ? Number(rowsM[1]) : 0;
-  const rowsBucket = rows >= 100_000 ? "100k+" : rows >= 10_000 ? "10k-100k" : rows >= 1_000 ? "1k-10k" : "<1k";
+  const hasSeqScan = /\b(?:Seq Scan|SCAN\s+(?:TABLE\s+)?[A-Za-z_]\w*(?:\s+AS\s+\w+)?)(?!\s+USING\s+INDEX)/i.test(planText);
+  // Find maximum (rows * loops) across ALL plan nodes (never stop at an outer Limit node!).
+  let maxRows = 0;
+  const rowRe = /actual time=[\d.]+\.\.[\d.]+\s+rows=(\d+)\s+loops=(\d+)/gi;
+  let rm: RegExpExecArray | null;
+  while ((rm = rowRe.exec(planText)) !== null) {
+    const total = Number(rm[1]) * Math.max(1, Number(rm[2]));
+    if (total > maxRows) maxRows = total;
+  }
+  const rowsBucket = maxRows >= 100_000 ? "100k+" : maxRows >= 10_000 ? "10k-100k" : maxRows >= 1_000 ? "1k-10k" : "<1k";
 
   const res = sanitizeRawTraceRecord({
     edge_kind: "SQL_QUERY",
@@ -146,30 +154,37 @@ export function ingestExplainPlan(service: string, sqlQuery: string, planText: s
   return {
     edges: [res.edge],
     dropped_fields_count: res.droppedFields,
-    scrubbed: res.scrubbed,
     secret_patterns_scrubbed: res.scrubbed,
-  } as RedactionReport;
+  };
 }
 
-/** Parse ASan / UBSan / TSan sanitizer stderr into sanitized runtime findings (zero memory dump leakage). */
+/** Parse ASan / UBSan / TSan / LSan sanitizer stderr into sanitized runtime findings (zero raw ASLR addresses). */
 export function ingestSanitizerLog(service: string, stderrText: string): RedactionReport {
   const edges: SanitizedTraceEdge[] = [];
   let dropped = 0;
   let scrubbed = 0;
-  const re = /(AddressSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer):\s*([A-Za-z0-9 _-]{1,64})/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(stderrText)) !== null) {
-    const res = sanitizeRawTraceRecord({
-      edge_kind: "SANITIZER_FINDING",
-      source_component: service,
-      target: m[2]!.trim(),
-      operation: m[1]!,
-      status_class: "ERROR",
-      metadata: { sanitizer: m[1]! },
-    });
-    edges.push(res.edge);
-    dropped += res.droppedFields;
-    scrubbed += res.scrubbed;
+  const patterns: Array<[string | null, RegExp]> = [
+    [null, /(AddressSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer):\s*([^\n]{1,96})/g],
+    ["UndefinedBehaviorSanitizer", /runtime error:\s*([^\n]{1,96})/g],
+  ];
+  for (const [fixedOp, re] of patterns) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(stderrText)) !== null) {
+      const op = fixedOp ?? m[1]!;
+      const rawDesc = (fixedOp ? m[1]! : m[2]!).replace(/0x[0-9a-f]+/gi, "0xADDR").trim().slice(0, 64);
+      const res = sanitizeRawTraceRecord({
+        edge_kind: "SANITIZER_FINDING",
+        source_component: service,
+        target: rawDesc,
+        operation: op,
+        status_class: "ERROR",
+        metadata: { sanitizer: op },
+      });
+      edges.push(res.edge);
+      dropped += res.droppedFields;
+      scrubbed += res.scrubbed;
+    }
   }
   return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed };
 }

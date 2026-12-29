@@ -73,6 +73,14 @@ export function runDeterministicDifferential(
 ): DifferentialReport {
   const seeds = opts.seeds ?? [1, 2, 3];
   const repeats = Math.max(2, opts.repeats ?? 3);
+  if (tests.length === 0 || seeds.length === 0) {
+    return {
+      results: tests.map((t) => ({ name: t.name, status: "FAIL", per_seed: {}, flaky_seeds: [] })),
+      quarantined: [],
+      blocked: true,
+      trust_state: null,
+    };
+  }
   const results: DifferentialTestResult[] = tests.map((t) => {
     const per_seed: Record<number, boolean> = {};
     const flaky_seeds: number[] = [];
@@ -116,7 +124,25 @@ export interface HoldoutSeal {
 }
 
 function canonical(v: unknown): string {
-  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (v === undefined) return '{"$t":"undefined"}';
+  if (v === null) return "null";
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return '{"$t":"NaN"}';
+    if (v === Infinity) return '{"$t":"Infinity"}';
+    if (v === -Infinity) return '{"$t":"-Infinity"}';
+    if (Object.is(v, -0)) return '{"$t":"-0"}';
+    return JSON.stringify(v);
+  }
+  if (typeof v === "bigint") return `{"$t":"bigint","v":${JSON.stringify(v.toString())}}`;
+  if (typeof v !== "object") return JSON.stringify(v);
+  if (v instanceof Date) return `{"$t":"Date","v":${JSON.stringify(Number.isNaN(v.getTime()) ? "Invalid" : v.toISOString())}}`;
+  if (v instanceof RegExp) return `{"$t":"RegExp","s":${JSON.stringify(v.source)},"f":${JSON.stringify(v.flags)}}`;
+  if (v instanceof Set) return `{"$t":"Set","v":[${[...v].map(canonical).sort().join(",")}]}`;
+  if (v instanceof Map) {
+    const pairs = [...v.entries()].map(([k, val]) => `[${canonical(k)},${canonical(val)}]`).sort();
+    return `{"$t":"Map","v":[${pairs.join(",")}]}`;
+  }
+  if (v instanceof Uint8Array) return `{"$t":"Bytes","v":${JSON.stringify(Buffer.from(v).toString("base64"))}}`;
   if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
   const o = v as Record<string, unknown>;
   return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(",")}}`;
@@ -239,13 +265,41 @@ export interface ReproducibilityReceipt {
   source_date_epoch: string;
 }
 
+function replaceBytesSeq(buf: Uint8Array, needle: Uint8Array, replacement: Uint8Array): Uint8Array {
+  if (needle.length === 0) return buf;
+  const out: number[] = [];
+  for (let i = 0; i < buf.length; ) {
+    let match = i + needle.length <= buf.length;
+    if (match) {
+      for (let j = 0; j < needle.length; j++) {
+        if (buf[i + j] !== needle[j]) {
+          match = false;
+          break;
+        }
+      }
+    }
+    if (match) {
+      for (const b of replacement) out.push(b);
+      i += needle.length;
+    } else {
+      out.push(buf[i]!);
+      i += 1;
+    }
+  }
+  return Uint8Array.from(out);
+}
+
 export async function verifyCleanCloneReproducibility(
   build: (ctx: CleanCloneContext) => Promise<string | Uint8Array> | string | Uint8Array,
   opts: { sourceDateEpoch?: number; runs?: number } = {},
 ): Promise<ReproducibilityReceipt> {
   const runs = opts.runs ?? 3;
   const epoch = String(opts.sourceDateEpoch ?? 1_700_000_000);
+  if (!Number.isInteger(runs) || runs < 2) {
+    return { state: "NON_REPRODUCIBLE", runs, digests: [], source_date_epoch: epoch };
+  }
   const digests: string[] = [];
+  const replBytes = Buffer.from("/build", "utf8");
   for (let i = 0; i < runs; i++) {
     const workdir = mkdtempSync(join(tmpdir(), "bp-clean-clone-"));
     try {
@@ -255,8 +309,12 @@ export async function verifyCleanCloneReproducibility(
         env: { SOURCE_DATE_EPOCH: epoch, TZ: "UTC", LC_ALL: "C" },
         path_prefix_map: { from: workdir, to: "/build" },
       });
-      const text = typeof artifact === "string" ? artifact : Buffer.from(artifact).toString("latin1");
-      digests.push(sha256Hex(text.split(workdir).join("/build")));
+      if (typeof artifact === "string") {
+        digests.push(sha256Hex(artifact.split(workdir).join("/build")));
+      } else {
+        const normalized = replaceBytesSeq(artifact, Buffer.from(workdir, "utf8"), replBytes);
+        digests.push(sha256Hex(normalized));
+      }
     } finally {
       rmSync(workdir, { recursive: true, force: true });
     }

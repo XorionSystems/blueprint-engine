@@ -24,6 +24,8 @@ export type DriftEventKind =
   | "RUNTIME_ONLY_SQL_SEAM"
   | "RUNTIME_ONLY_OUTBOUND_SOCKET"
   | "RUNTIME_ONLY_HTTP_SEAM"
+  | "RUNTIME_ONLY_SYSCALL_IO"
+  | "RUNTIME_ONLY_FUNCTION_CALL"
   | "RUNTIME_SANITIZER_VIOLATION"
   | "SQL_SEQ_SCAN_RISK";
 
@@ -170,7 +172,11 @@ export function detectContractDrift(
           ? "RUNTIME_ONLY_SQL_SEAM"
           : d.edge_kind === "SYSCALL_NET"
             ? "RUNTIME_ONLY_OUTBOUND_SOCKET"
-            : "RUNTIME_ONLY_HTTP_SEAM";
+            : d.edge_kind === "SYSCALL_IO"
+              ? "RUNTIME_ONLY_SYSCALL_IO"
+              : d.edge_kind === "FUNCTION_CALL"
+                ? "RUNTIME_ONLY_FUNCTION_CALL"
+                : "RUNTIME_ONLY_HTTP_SEAM";
 
     drift_events.push({
       kind: driftKind,
@@ -180,6 +186,17 @@ export function detectContractDrift(
       observation_count: d.observation_count,
       detail: `Runtime-only ${d.edge_kind} observed without matching static contract edge`,
     });
+
+    if (d.edge_kind === "SQL_QUERY" && d.metadata_shape["plan_has_seq_scan"] === true) {
+      drift_events.push({
+        kind: "SQL_SEQ_SCAN_RISK",
+        severity: "MEDIUM",
+        source_component: d.source_component,
+        target_shape: d.target_shape,
+        observation_count: d.observation_count,
+        detail: "EXPLAIN plan observed sequential table scan on runtime-only SQL seam",
+      });
+    }
   }
 
   return {

@@ -39,7 +39,10 @@ export function parsePerfStat(text: string): { counters: PerfCounters; ipc: numb
         val = parseValue(m[1]!);
       }
     }
-    if (ev) counters[ev] = val;
+    if (ev && val !== null) {
+      // Sum across hybrid CPU clusters (cpu_core + cpu_atom) and never let `<not counted>` wipe a valid count!
+      counters[ev] = (counters[ev] ?? 0) + val;
+    }
   }
   const { cycles, instructions } = counters;
   const ipc = cycles && instructions !== null && cycles > 0 ? instructions / cycles : null;
@@ -67,7 +70,7 @@ export interface Tier1Result {
 
 export function evaluateTier1Invariants(m: Tier1Measured, l: Tier1Limits): Tier1Result {
   const violations: Tier1Result["violations"] = [];
-  const vals = [m.alloc_count, m.syscall_count, m.static_bytes];
+  const vals = [m.alloc_count, m.syscall_count, m.static_bytes, l.max_alloc_count, l.max_syscall_count, l.static_ceiling_bytes];
   if (vals.some((v) => !Number.isFinite(v) || v < 0)) violations.push("MEASUREMENT_INVALID");
   if (m.alloc_count > l.max_alloc_count) violations.push("ALLOC_COUNT_EXCEEDED");
   if (m.syscall_count > l.max_syscall_count) violations.push("SYSCALL_COUNT_EXCEEDED");
@@ -165,9 +168,12 @@ export function bootstrapMedianRatioCI(candidate: readonly number[], baseline: r
 }
 
 export function evaluateHardwareBudget(inp: Tier2Input): Tier2Result {
+  const targetClean = inp.targetArch.trim();
+  const runnerClean = inp.runnerArch?.trim() ?? "";
   const runnerOk =
-    inp.runnerArch !== null &&
-    inp.runnerArch === inp.targetArch &&
+    targetClean.length > 0 &&
+    runnerClean.length > 0 &&
+    runnerClean === targetClean &&
     (inp.isolation === "TARGET_VM_ISOLATED" || inp.isolation === "MICROVM_ISOLATED");
   if (!runnerOk) {
     const d = evaluateNonPassReceipt("BUDGET_PENDING_RUNNER");
@@ -178,6 +184,13 @@ export function evaluateHardwareBudget(inp: Tier2Input): Tier2Result {
       reason: `no isolated ${inp.targetArch} runner (runnerArch=${inp.runnerArch ?? "none"}, isolation=${inp.isolation ?? "none"})`,
     };
   }
+  if (!Number.isFinite(inp.budget) || inp.budget < 0) {
+    return { status: "INCONCLUSIVE", action: "BLOCK", reason: "invalid budget (must be finite >= 0)" };
+  }
+  const iters = inp.bootstrapIterations ?? 2000;
+  if (!Number.isInteger(iters) || iters < 200) {
+    return { status: "INCONCLUSIVE", action: "BLOCK", reason: "bootstrapIterations must be integer >= 200" };
+  }
   const valid = (xs: readonly number[]) => xs.length >= 5 && xs.every((x) => Number.isFinite(x) && x > 0);
   if (!valid(inp.baseline) || !valid(inp.candidate)) {
     return { status: "INCONCLUSIVE", action: "BLOCK", reason: "need >=5 positive finite samples per side" };
@@ -185,7 +198,7 @@ export function evaluateHardwareBudget(inp: Tier2Input): Tier2Result {
   const alpha = inp.alpha ?? 0.05;
   const p = mannWhitneyGreater(inp.candidate, inp.baseline);
   const ratio = median(inp.candidate) / median(inp.baseline);
-  const ci = bootstrapMedianRatioCI(inp.candidate, inp.baseline, inp.bootstrapIterations ?? 2000, inp.seed ?? 1);
+  const ci = bootstrapMedianRatioCI(inp.candidate, inp.baseline, iters, inp.seed ?? 1);
   const limit = 1 + inp.budget;
   const base = { p_value: p, ratio, ci95: ci };
   if (ci[0] > limit || (p < alpha && ratio > limit)) {

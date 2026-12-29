@@ -41,7 +41,12 @@ export function sliceSpecLines(content: string, start: number, end: number): str
   return lines.slice(start - 1, end).join("\n");
 }
 
-function anchorProblem(anchor: FormalizedClause["anchor"], specFiles: Readonly<Record<string, string>>): string | null {
+function anchorProblem(
+  clauseText: string,
+  anchor: FormalizedClause["anchor"],
+  specFiles: Readonly<Record<string, string>>,
+): string | null {
+  if (!clauseText.trim()) return "EMPTY_CLAUSE_TEXT";
   if (!anchor) return "UNANCHORED";
   const { spec_file, start_line, end_line, expected_slice_sha256 } = anchor;
   if (typeof spec_file !== "string" || typeof start_line !== "number" || typeof end_line !== "number" || typeof expected_slice_sha256 !== "string") {
@@ -50,13 +55,14 @@ function anchorProblem(anchor: FormalizedClause["anchor"], specFiles: Readonly<R
   if (!Object.prototype.hasOwnProperty.call(specFiles, spec_file)) return "SPEC_FILE_UNKNOWN";
   const slice = sliceSpecLines(specFiles[spec_file]!, start_line, end_line);
   if (slice === null) return "LINE_RANGE_INVALID";
+  if (!slice.trim()) return "EMPTY_SPEC_SLICE";
   if (sha256Hex(slice) !== expected_slice_sha256.toLowerCase()) return "SLICE_HASH_MISMATCH";
   return null;
 }
 
 /**
  * Mechanically verifies every SPEC_DERIVED clause against the immutable spec map.
- * Any unanchored / mismatched clause is downgraded to LEGACY_OBSERVED (owner sign-off required).
+ * Any unanchored / mismatched / empty clause is downgraded to LEGACY_OBSERVED (owner sign-off required).
  */
 export function validateFormalizedClauses(
   clauses: readonly FormalizedClause[],
@@ -66,7 +72,7 @@ export function validateFormalizedClauses(
     if (c.trust === "LEGACY_OBSERVED") {
       return { id: c.id, text: c.text, trust: "LEGACY_OBSERVED", anchor: null, downgraded: false, downgrade_reason: null, requires_owner_sign_off: true, normative_gate_eligible: false };
     }
-    const problem = c.trust === "SPEC_DERIVED" ? anchorProblem(c.anchor, specFiles) : "UNKNOWN_TRUST";
+    const problem = c.trust === "SPEC_DERIVED" ? anchorProblem(c.text, c.anchor, specFiles) : "UNKNOWN_TRUST";
     if (problem === null) {
       return { id: c.id, text: c.text, trust: "SPEC_DERIVED", anchor: c.anchor as SpecAnchor, downgraded: false, downgrade_reason: null, requires_owner_sign_off: false, normative_gate_eligible: true };
     }
@@ -111,7 +117,13 @@ export function filterOracleFeedback(
   opts: { iteration: number; maxIterations: number },
 ): FirewallResult {
   const { iteration, maxIterations } = opts;
-  if (!Number.isInteger(iteration) || iteration < 1 || iteration > maxIterations) {
+  if (
+    !Number.isInteger(maxIterations) ||
+    maxIterations < 1 ||
+    !Number.isInteger(iteration) ||
+    iteration < 1 ||
+    iteration > maxIterations
+  ) {
     return { state: "BLOCKED_NEEDS_SPEC", assignee: "OWNER", feedback: null, reason: `iteration cap ${maxIterations} exhausted` };
   }
   if (iteration === 1) return { state: "CONTINUE", feedback: null };
@@ -171,15 +183,19 @@ export function evaluateWitnessCheck(
   solve: () => SolverOutcome,
   opts: { timeoutMs: number; now?: () => number },
 ): WitnessResult {
-  const now = opts.now ?? Date.now;
+  if (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs < 0) {
+    return { verdict: "WITNESS_UNKNOWN", vacuous: false, passes: false, reason: "invalid timeout" };
+  }
+  const now = opts.now ?? (() => performance.now());
   const t0 = now();
   let outcome: SolverOutcome;
   try {
     outcome = solve();
-  } catch (e) {
+  } catch {
     return { verdict: "WITNESS_UNKNOWN", vacuous: false, passes: false, reason: "solver error" };
   }
-  if (now() - t0 > opts.timeoutMs || outcome === "timeout") {
+  const elapsed = now() - t0;
+  if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > opts.timeoutMs || outcome === "timeout") {
     return { verdict: "WITNESS_UNKNOWN", vacuous: false, passes: false, reason: "solver timeout" };
   }
   if (outcome === "sat") return { verdict: "SAT", vacuous: false, passes: true, reason: "witness found within bound" };

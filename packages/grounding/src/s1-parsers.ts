@@ -26,7 +26,16 @@ function depthOk(v: Json, depth = 0): boolean {
 export function loadBoundedJson(raw: string | Uint8Array): Json {
   const bytes = typeof raw === "string" ? Buffer.byteLength(raw, "utf8") : raw.byteLength;
   if (bytes > S1_MAX_PAYLOAD_BYTES) throw new S1ParseError("PAYLOAD_TOO_LARGE", `${bytes} > ${S1_MAX_PAYLOAD_BYTES}`);
-  const text = typeof raw === "string" ? raw : new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  let text: string;
+  if (typeof raw === "string") {
+    text = raw;
+  } else {
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+    } catch {
+      throw new S1ParseError("INVALID_UTF8");
+    }
+  }
   let parsed: Json;
   try {
     parsed = JSON.parse(text) as Json;
@@ -59,6 +68,7 @@ export interface AdvisoryPackageFix {
   ecosystem: string;
   name: string;
   fixed_versions: string[];
+  fixed_commits?: string[];
 }
 export interface ParsedAdvisory {
   source: "OSV" | "GHSA";
@@ -66,10 +76,11 @@ export interface ParsedAdvisory {
   aliases: string[];
   severity: string | null;
   summary: string;
+  withdrawn: string | null;
   packages: AdvisoryPackageFix[];
 }
 
-/** OSV schema: affected[].ranges[].events[].fixed */
+/** OSV schema: affected[].ranges[].events[].fixed (separates GIT commit SHAs from SEMVER/ECOSYSTEM versions). */
 export function parseOsv(raw: string | Uint8Array): ParsedAdvisory {
   const o = reqObj(loadBoundedJson(raw), "OSV");
   const packages: AdvisoryPackageFix[] = [];
@@ -77,13 +88,23 @@ export function parseOsv(raw: string | Uint8Array): ParsedAdvisory {
     const aff = reqObj(a, "affected[]");
     const pkg = reqObj(aff.package, "affected[].package");
     const fixed: string[] = [];
+    const fixedCommits: string[] = [];
     for (const r of arr(aff.ranges, "ranges")) {
-      for (const e of arr(reqObj(r, "range").events, "events")) {
+      const rangeObj = reqObj(r, "range");
+      const rangeType = (str(rangeObj.type) ?? "SEMVER").toUpperCase();
+      for (const e of arr(rangeObj.events, "events")) {
         const f = str(reqObj(e, "event").fixed);
-        if (f) fixed.push(f);
+        if (!f) continue;
+        if (rangeType === "GIT") fixedCommits.push(f);
+        else fixed.push(f);
       }
     }
-    packages.push({ ecosystem: reqStr(pkg.ecosystem, "ecosystem"), name: reqStr(pkg.name, "package name"), fixed_versions: fixed });
+    packages.push({
+      ecosystem: reqStr(pkg.ecosystem, "ecosystem"),
+      name: reqStr(pkg.name, "package name"),
+      fixed_versions: fixed,
+      ...(fixedCommits.length > 0 ? { fixed_commits: fixedCommits } : {}),
+    });
   }
   const sev = arr(o.severity, "severity")[0];
   return {
@@ -92,6 +113,7 @@ export function parseOsv(raw: string | Uint8Array): ParsedAdvisory {
     aliases: arr(o.aliases, "aliases").filter((x): x is string => typeof x === "string"),
     severity: isObj(sev) ? str(sev.score) : null,
     summary: str(o.summary) ?? "",
+    withdrawn: str(o.withdrawn),
     packages,
   };
 }
@@ -119,6 +141,7 @@ export function parseGhsa(raw: string | Uint8Array): ParsedAdvisory {
     aliases: cve ? [cve] : [],
     severity: str(o.severity),
     summary: str(o.summary) ?? "",
+    withdrawn: str(o.withdrawn_at),
     packages: [...byPkg.values()],
   };
 }
@@ -147,12 +170,22 @@ export function parseGithubRelease(raw: string | Uint8Array): ParsedRelease {
   if (commit === null || !SHA1_RE.test(commit)) throw new S1ParseError("MUTABLE_TAG_NO_COMMIT_SHA", tag);
   const assetsRaw = arr(o.assets, "assets");
   if (assetsRaw.length === 0) throw new S1ParseError("NO_ARTIFACT_DIGEST", tag);
+  const seenNames = new Set<string>();
   const assets = assetsRaw.map((a) => {
     const asset = reqObj(a, "asset");
     const name = reqStr(asset.name, "asset name");
-    const m = SHA256_RE.exec((str(asset.sha256) ?? str(asset.digest) ?? "").toLowerCase());
-    if (!m) throw new S1ParseError("NO_ARTIFACT_DIGEST", name);
-    return { name, sha256: m[1]! };
+    if (seenNames.has(name)) throw new S1ParseError("DUPLICATE_ASSET_NAME", name);
+    seenNames.add(name);
+    const s1 = str(asset.sha256);
+    const s2 = str(asset.digest);
+    const m1 = s1 ? SHA256_RE.exec(s1.toLowerCase()) : null;
+    const m2 = s2 ? SHA256_RE.exec(s2.toLowerCase()) : null;
+    if (s1 && !m1) throw new S1ParseError("INVALID_ARTIFACT_DIGEST", name);
+    if (s2 && !m2) throw new S1ParseError("INVALID_ARTIFACT_DIGEST", name);
+    if (m1 && m2 && m1[1] !== m2[1]) throw new S1ParseError("CONFLICTING_ARTIFACT_DIGEST", name);
+    const digest = m1?.[1] ?? m2?.[1] ?? null;
+    if (!digest) throw new S1ParseError("NO_ARTIFACT_DIGEST", name);
+    return { name, sha256: digest };
   });
   let kind: ProvenanceKind | null = null;
   let verified = false;
@@ -186,14 +219,26 @@ export async function scanAdvisoriesFailClosed(params: {
   fetchUpstream: () => Promise<UpstreamResponse>;
   format: S1Format;
   currentVersion: string;
+  targetPackage?: { ecosystem?: string; name: string };
 }): Promise<ScannerResult<AdvisoryScanData>> {
   try {
     const res = await params.fetchUpstream();
-    if (res.status < 200 || res.status > 299) {
+    if (!Number.isInteger(res.status) || res.status < 200 || res.status > 299) {
       return handleAdvisoryScanResult<AdvisoryScanData>(false, null, `UPSTREAM_STATUS_${res.status}`);
     }
     const parsed = params.format === "OSV" ? parseOsv(res.body) : parseGhsa(res.body);
-    const fixes = parsed.packages.flatMap((p) => p.fixed_versions);
+    if (parsed.withdrawn) {
+      return handleAdvisoryScanResult(true, { advisories: [parsed], fix: null });
+    }
+    const matchingPkgs = params.targetPackage
+      ? parsed.packages.filter(
+          (p) =>
+            p.name.toLowerCase() === params.targetPackage!.name.toLowerCase() &&
+            (!params.targetPackage!.ecosystem ||
+              p.ecosystem.toLowerCase() === params.targetPackage!.ecosystem.toLowerCase()),
+        )
+      : parsed.packages;
+    const fixes = matchingPkgs.flatMap((p) => p.fixed_versions);
     const fix = resolveMaxOfMinFixes(params.currentVersion, fixes);
     return handleAdvisoryScanResult(true, { advisories: [parsed], fix });
   } catch (e) {

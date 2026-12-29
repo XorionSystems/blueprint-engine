@@ -41,6 +41,25 @@ function parseSemverStrict(raw: string): ParsedSemver {
   };
 }
 
+/** Strict SemVer 2.0.0 prerelease comparison (Section 11.4: numeric identifiers compare numerically, numeric < alpha). */
+function cmpPrerelease(a: string, b: string): number {
+  const pa = a.split(".");
+  const pb = b.split(".");
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa[i]!;
+    const ib = pb[i]!;
+    if (ia === ib) continue;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) return Number(ia) - Number(ib);
+    if (na) return -1;
+    if (nb) return 1;
+    return ia < ib ? -1 : 1;
+  }
+  return pa.length - pb.length;
+}
+
 /** Strict SemVer 2.0.0 comparison (prerelease < release; invalid throws). */
 function cmpSemver(a: ParsedSemver, b: ParsedSemver): number {
   if (a.major !== b.major) return a.major - b.major;
@@ -49,7 +68,7 @@ function cmpSemver(a: ParsedSemver, b: ParsedSemver): number {
   if (a.prerelease === b.prerelease) return 0;
   if (a.prerelease === null) return 1;
   if (b.prerelease === null) return -1;
-  return a.prerelease.localeCompare(b.prerelease);
+  return cmpPrerelease(a.prerelease, b.prerelease);
 }
 
 /**
