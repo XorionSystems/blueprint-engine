@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# S20-01: Base-ref governance gate (runs BASE ref's governance/gate.ts against HEAD tree).
+set -euo pipefail
+subj=$(git rev-parse --show-toplevel)
+if git -C "$subj" rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then
+  base=$(git -C "$subj" rev-parse HEAD^1)
+else
+  base=${BP_BASE:-$(git -C "$subj" merge-base HEAD main 2>/dev/null || git -C "$subj" rev-parse HEAD)}
+fi
+tmp=$(mktemp -d)
+trap 'git -C "$subj" worktree remove --force "$tmp" >/dev/null 2>&1 || rm -rf "$tmp"' EXIT
+git -C "$subj" worktree add --detach -q "$tmp" "$base"
+if [ -f "$tmp/governance/gate.ts" ]; then
+  gate="$tmp/governance/gate.ts"
+else
+  gate="$subj/governance/gate.ts"
+fi
+exec bun "$gate" --subject "$subj" "$@"
