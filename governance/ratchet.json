@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0.0",
+  "complexity_budget": {
+    "max_product_loc": 10500,
+    "max_runtime_dependencies": 0,
+    "max_total_sql_tables": 15,
+    "max_instruction_bytes": 4000
+  },
+  "profiles": {
+    "macbook": {
+      "min_pass": 200,
+      "max_skip": 0,
+      "max_todo": 0,
+      "min_expect": 2899,
+      "requires_tools": ["bun", "git", "clang++"]
+    },
+    "spark": {
+      "min_pass": 180,
+      "max_skip": 0,
+      "max_todo": 0,
+      "min_expect": 2000,
+      "requires_tools": ["bun", "git", "g++", "psql"]
+    }
+  },
+  "migrations_head": {
+    "overlay": "0003",
+    "fact-index": "0001"
+  }
+}
