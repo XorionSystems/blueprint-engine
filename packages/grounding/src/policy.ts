@@ -26,7 +26,9 @@ interface ParsedSemver {
   prerelease: string | null;
 }
 
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+// Strict SemVer 2.0.0 §2 & §9 (no leading zeros in major/minor/patch or numeric prerelease identifiers).
+const SEMVER_RE =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
 function parseSemverStrict(raw: string): ParsedSemver {
   const m = SEMVER_RE.exec(raw.trim());
@@ -126,19 +128,61 @@ export interface ProvisionalHoldInput {
   independentOriginDomains: ReadonlyArray<string>;
 }
 
-function registrableDomain(raw: string): string | null {
-  const cleaned = raw.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
-  if (!cleaned || !cleaned.includes(".")) return null;
-  const parts = cleaned.split(".").filter(Boolean);
-  if (parts.length < 2) return null;
-  // Collapse subdomains (a.example.com, b.example.com -> example.com) to block Sybil bypass.
-  const secondLast = parts[parts.length - 2]!;
-  const last = parts[parts.length - 1]!;
-  const multiPartTlds = new Set(["co.uk", "org.uk", "gov.uk", "com.au", "net.au", "co.jp"]);
-  const tail2 = `${secondLast}.${last}`;
-  if (parts.length >= 3 && multiPartTlds.has(tail2)) {
-    return `${parts[parts.length - 3]!}.${tail2}`;
+// Public Suffix List ruleset (ICANN multi-level + private hosting suffixes + wildcard/exception rules).
+// Prevents subdomain Sybils (a.evil.com, b.evil.com) AND shared-hosting collapses (a.github.io != b.github.io).
+const PSL_MULTI_LEVEL_SUFFIXES: ReadonlySet<string> = new Set([
+  // Common ICANN 2-level public suffixes
+  "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp",
+  "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
+  "com.br", "net.br", "org.br", "gov.br", "edu.br",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "co.in", "net.in", "org.in", "gov.in", "ac.in", "res.in",
+  "co.za", "org.za", "gov.za", "ac.za", "net.za",
+  "com.mx", "org.mx", "gob.mx", "edu.mx",
+  "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr",
+  "com.tw", "org.tw", "gov.tw", "edu.tw", "net.tw",
+  "com.sg", "org.sg", "gov.sg", "edu.sg", "net.sg",
+  "com.hk", "org.hk", "gov.hk", "edu.hk", "net.hk",
+  "co.il", "org.il", "gov.il", "ac.il",
+  "com.tr", "org.tr", "gov.tr", "edu.tr",
+  "com.ar", "org.ar", "gov.ar", "com.co", "com.pe", "com.my", "com.ph", "com.vn", "com.ua", "com.pl", "com.es", "com.fr",
+  // PSL PRIVATE section: multi-tenant hosting/blog/docs domains (each subdomain is an independent origin)
+  "github.io", "githubusercontent.com", "gitlab.io", "vercel.app", "pages.dev", "workers.dev", "r2.dev",
+  "netlify.app", "netlify.com", "fly.dev", "onrender.com", "herokuapp.com", "appspot.com", "blogspot.com",
+  "firebaseapp.com", "web.app", "azurewebsites.net", "cloudfront.net", "readthedocs.io", "s3.amazonaws.com",
+  "amazonaws.com", "surge.sh", "deno.dev", "railway.app", "replit.app", "glitch.me",
+]);
+const PSL_WILDCARD_TLDS: ReadonlySet<string> = new Set(["ck", "bd", "bn", "er", "fk", "gu", "jm", "kh", "kw", "mm", "np", "pg", "ye"]);
+const PSL_EXCEPTIONS: ReadonlySet<string> = new Set(["www.ck", "city.kawasaki.jp"]);
+
+export function registrableDomain(raw: string): string | null {
+  const cleaned = raw.trim().toLowerCase().normalize("NFC").replace(/\.+$/, "");
+  if (!cleaned || cleaned.startsWith(".") || !cleaned.includes(".") || cleaned.includes("..")) return null;
+  const parts = cleaned.split(".");
+  if (parts.length < 2 || parts.some((p) => !p || !/^[a-z0-9-]+$/.test(p))) return null;
+
+  const tld = parts[parts.length - 1]!;
+  // 1. PSL exception rule (!www.ck -> www.ck is registrable, not a public suffix)
+  const tail2 = `${parts[parts.length - 2]!}.${tld}`;
+  if (PSL_EXCEPTIONS.has(tail2)) return tail2;
+  const tail3 = parts.length >= 3 ? `${parts[parts.length - 3]!}.${tail2}` : null;
+  if (tail3 && PSL_EXCEPTIONS.has(tail3)) return tail3;
+
+  // 2. 3-level suffix (e.g. s3.amazonaws.com)
+  if (tail3 && PSL_MULTI_LEVEL_SUFFIXES.has(tail3)) {
+    return parts.length >= 4 ? `${parts[parts.length - 4]!}.${tail3}` : null;
   }
+  // 3. 2-level ICANN or Private PSL suffix
+  if (PSL_MULTI_LEVEL_SUFFIXES.has(tail2)) {
+    return parts.length >= 3 ? `${parts[parts.length - 3]!}.${tail2}` : null;
+  }
+  // 4. Wildcard TLD (*.ck -> foo.bar.ck is registrable; bar.ck is a public suffix)
+  if (PSL_WILDCARD_TLDS.has(tld)) {
+    return parts.length >= 3 ? `${parts[parts.length - 3]!}.${tail2}` : null;
+  }
+  // 5. Standard single-label TLD
   return tail2;
 }
 

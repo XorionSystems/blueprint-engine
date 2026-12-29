@@ -8,9 +8,8 @@ import { Database } from "bun:sqlite";
 import { SQL } from "bun";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalJson, sha256Hex } from "../../../forge/truth1-static/closure-hash.ts";
+import { canonicalJson, cmpCodeUnit as cmp, sha256Hex } from "../../shared/src/canonical.ts";
 
-const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const sortRows = <T>(rows: T[]): T[] => rows.map((r) => [canonicalJson(r), r] as const).sort((a, b) => cmp(a[0], b[0])).map((x) => x[1]);
 
 // ---------------------------------------------------------------------------
@@ -19,14 +18,14 @@ const sortRows = <T>(rows: T[]): T[] => rows.map((r) => [canonicalJson(r), r] as
 const NOT_SYSTEM = (col: string) =>
   `${col} NOT IN ('pg_catalog','information_schema','pg_toast') AND ${col} NOT LIKE 'pg_temp_%' AND ${col} NOT LIKE 'pg_toast_temp_%'`;
 
-/** The complete, closed set of statements ever sent. Every relation is pg_catalog.* or information_schema.*. */
+/** The complete, closed set of statements ever sent. Strictly pg_catalog.* only (never privilege-filtered information_schema). */
 export const PG_INTROSPECTION_QUERIES = {
   tables: `SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS kind, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS rls_forced, c.reltuples::float8 AS reltuples FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND ${NOT_SYSTEM("n.nspname")}`,
-  columns: `SELECT table_schema AS schema, table_name AS "table", column_name AS name, ordinal_position::int AS pos, data_type, udt_name, is_nullable, column_default, character_maximum_length::int AS max_len, is_identity, is_generated FROM information_schema.columns WHERE ${NOT_SYSTEM("table_schema")}`,
-  constraints: `SELECT n.nspname AS schema, c.relname AS "table", con.conname AS name, con.contype::text AS type, pg_catalog.pg_get_constraintdef(con.oid) AS definition FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE ${NOT_SYSTEM("n.nspname")}`,
-  indexes: `SELECT schemaname AS schema, tablename AS "table", indexname AS name, indexdef AS definition FROM pg_catalog.pg_indexes WHERE ${NOT_SYSTEM("schemaname")}`,
-  triggers: `SELECT n.nspname AS schema, c.relname AS "table", t.tgname AS name, pg_catalog.pg_get_triggerdef(t.oid) AS definition FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND ${NOT_SYSTEM("n.nspname")}`,
-  views: `SELECT schemaname AS schema, viewname AS name, definition FROM pg_catalog.pg_views WHERE ${NOT_SYSTEM("schemaname")}`,
+  columns: `SELECT n.nspname AS schema, c.relname AS "table", a.attname AS name, a.attnum::int AS pos, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, t.typname AS udt_name, (NOT a.attnotnull) AS is_nullable, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default, a.attidentity::text AS is_identity, a.attgenerated::text AS is_generated FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f') AND ${NOT_SYSTEM("n.nspname")}`,
+  constraints: `SELECT n.nspname AS schema, c.relname AS "table", con.conname AS name, con.contype::text AS type, con.convalidated AS is_validated, pg_catalog.pg_get_constraintdef(con.oid) AS definition FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE ${NOT_SYSTEM("n.nspname")}`,
+  indexes: `SELECT n.nspname AS schema, t.relname AS "table", i.relname AS name, ix.indisvalid AS is_valid, ix.indisready AS is_ready, pg_catalog.pg_get_indexdef(ix.indexrelid) AS definition FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE ${NOT_SYSTEM("n.nspname")}`,
+  triggers: `SELECT n.nspname AS schema, c.relname AS "table", t.tgname AS name, t.tgenabled::text AS enabled_mode, pg_catalog.pg_get_triggerdef(t.oid) AS definition FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND ${NOT_SYSTEM("n.nspname")}`,
+  views: `SELECT n.nspname AS schema, c.relname AS name, coalesce(c.reloptions, ARRAY[]::text[]) AS reloptions, pg_catalog.pg_get_viewdef(c.oid) AS definition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'v' AND ${NOT_SYSTEM("n.nspname")}`,
   matviews: `SELECT schemaname AS schema, matviewname AS name, definition FROM pg_catalog.pg_matviews WHERE ${NOT_SYSTEM("schemaname")}`,
   policies: `SELECT schemaname AS schema, tablename AS "table", policyname AS name, permissive, array_to_string(roles, ',') AS roles, cmd, qual, with_check FROM pg_catalog.pg_policies WHERE ${NOT_SYSTEM("schemaname")}`,
   extensions: `SELECT e.extname AS name, e.extversion AS version, n.nspname AS schema FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace`,
@@ -57,7 +56,10 @@ export async function ingestPostgresSchema(connectionUrl: string): Promise<PgSch
   const executed: string[] = [];
   try {
     const raw = await sql.begin(async (tx) => {
-      await tx.unsafe("SET TRANSACTION READ ONLY");
+      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      await tx.unsafe("SET LOCAL search_path = ''");
+      await tx.unsafe("SET LOCAL lock_timeout = '2s'");
+      await tx.unsafe("SET LOCAL statement_timeout = '15s'");
       const out: Record<string, Record<string, unknown>[]> = {};
       for (const [k, q] of Object.entries(PG_INTROSPECTION_QUERIES)) {
         executed.push(q);
@@ -131,6 +133,8 @@ export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: strin
   if (!existsSync(dbPath)) throw new Error(`SQLITE_NOT_FOUND: ${dbPath}`);
   const db = new Database(dbPath, { readonly: true });
   try {
+    db.run("PRAGMA trusted_schema = OFF");
+    db.run("BEGIN");
     const version = opts.sqliteVersion ?? (db.query("SELECT sqlite_version() AS v").get() as { v: string }).v;
     const gate = checkSqliteVersionFloor(version);
     if (!gate.ok) throw new SqliteVersionFloorError(gate.reason!, version);
@@ -152,9 +156,11 @@ export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: strin
         };
       });
     const journal_mode = String((db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode);
+    db.run("COMMIT");
     const body = { objects, tables, journal_mode };
     return { kind: "sqlite", ...body, schema_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-sqlite/1", ...body })) };
   } finally {
+    try { db.run("ROLLBACK"); } catch { /* already committed */ }
     db.close();
   }
 }

@@ -1,6 +1,7 @@
 // Truth-3 tri-agent primitives: Contract Formalizer validator, Blind Spec Critic
 // feedback firewall, and bounded witness check. Node/Bun stdlib only.
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../packages/shared/src/canonical.ts";
+export { sha256Hex };
 
 export type ClauseTrust = "SPEC_DERIVED" | "LEGACY_OBSERVED";
 
@@ -30,9 +31,7 @@ export interface ValidatedClause {
   normative_gate_eligible: boolean;
 }
 
-export function sha256Hex(data: string | Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
-}
+// sha256Hex re-exported from packages/shared/src/canonical.ts.
 
 export function sliceSpecLines(content: string, start: number, end: number): string | null {
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) return null;

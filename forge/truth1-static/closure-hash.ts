@@ -5,7 +5,8 @@
  * fail-closed detection of unprovable C++ closures, and tiered staleness.
  * Zero dependencies: node:crypto only.
  */
-import { createHash } from "node:crypto";
+import { canonicalJson, sha256Hex } from "../../packages/shared/src/canonical.ts";
+export { canonicalJson, sha256Hex };
 
 export type StalenessTier =
   | "EXACT_MATCH"
@@ -77,20 +78,7 @@ export interface ClosureHashResult {
   incomplete: IncompleteFinding[];
 }
 
-export function sha256Hex(data: string | Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
-}
-
-/** Canonical JSON: sorted object keys, no whitespace. Arrays keep order. */
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const obj = value as Record<string, unknown>;
-  return `{${Object.keys(obj)
-    .sort()
-    .map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`)
-    .join(",")}}`;
-}
+// canonicalJson and sha256Hex re-exported from packages/shared/src/canonical.ts (RFC 8785 JCS single source of truth).
 
 // ---------------------------------------------------------------------------
 // argv normalization

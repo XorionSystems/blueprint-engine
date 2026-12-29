@@ -34,7 +34,7 @@ function overrideFromHeaders(req: Request): { actor_id: string; reason_code: str
 }
 
 /** Streams the body and aborts as soon as the cap is crossed; never buffers more than cap + one chunk. */
-async function readBody(req: Request): Promise<string | "too_large"> {
+async function readBody(req: Request): Promise<string | "too_large" | "invalid_utf8"> {
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (declared > MCP_MAX_BODY_BYTES) return "too_large";
   if (!req.body) return "";
@@ -51,10 +51,27 @@ async function readBody(req: Request): Promise<string | "too_large"> {
     }
     chunks.push(value);
   }
-  return new TextDecoder().decode(Buffer.concat(chunks));
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  } catch {
+    return "invalid_utf8";
+  }
 }
 
 const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
+
+function isAllowedOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (origin === null) return true; // non-browser CLI/MCP clients omit Origin
+  if (origin === "null" || origin.trim() === "") return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return LOOPBACK_HOST.test(parsed.host);
+  } catch {
+    return false;
+  }
+}
 
 function isJsonContentType(req: Request): boolean {
   const ct = req.headers.get("content-type");
@@ -75,9 +92,12 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
     const url = new URL(req.url);
     const path = url.pathname;
     const method = req.method;
-    // DNS-rebinding defence: only loopback Host headers are served.
+    // DNS-rebinding & browser CSRF defence: only loopback Host and loopback (or absent) Origin headers are served.
     if (!LOOPBACK_HOST.test(req.headers.get("host") ?? "")) {
       return respond(errorResult(deps, 403, "FORBIDDEN_HOST", "Host header must be a loopback address"));
+    }
+    if (!isAllowedOrigin(req)) {
+      return respond(errorResult(deps, 403, "FORBIDDEN_ORIGIN", "Origin header must be absent or a loopback origin"));
     }
     const notAllowed = (allow: string) => respond(errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${path}`), { Allow: allow });
 
@@ -129,6 +149,7 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
       if (!isJsonContentType(req)) return respond(errorResult(deps, 415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"));
       const text = await readBody(req);
       if (text === "too_large") return respond(errorResult(deps, 413, "REQUEST_TOO_LARGE", "body exceeds the size limit"));
+      if (text === "invalid_utf8") return respond(errorResult(deps, 400, "INVALID_UTF8", "body is not valid UTF-8"));
       let body: unknown;
       try {
         body = JSON.parse(text);
@@ -146,6 +167,9 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
       const text = await readBody(req);
       if (text === "too_large") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large" } }), { status: 413, headers: JSON_HEADERS });
+      }
+      if (text === "invalid_utf8") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "invalid UTF-8" } }), { status: 400, headers: JSON_HEADERS });
       }
       const out = handleMcpRequest(deps, text);
       return new Response(out.body === "" ? null : out.body, { status: out.status, headers: JSON_HEADERS });

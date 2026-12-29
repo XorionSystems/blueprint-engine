@@ -125,22 +125,25 @@ export class PgFactIndex {
 
   /**
    * Semantic blast-radius traversal.
-   * Structurally FORBIDS falling back to quarantined LEXICAL_CANDIDATE edges.
+   * Structurally FORBIDS falling back to quarantined LEXICAL_CANDIDATE edges, and uses
+   * set-deduplicated UNION (visited-set per hop — O(V+E), immune to 2^N diamond blowup).
    */
   async semanticBlastRadius(targetNodeId: string, maxDepth = 5): Promise<string[]> {
+    const safeMaxDepth = Math.max(1, Math.min(64, Math.floor(maxDepth)));
     const rows = (await this.sql`
-      WITH RECURSIVE impacted(node_id, depth, path) AS (
-        SELECT e.from_node_id, 1, ARRAY[${targetNodeId}, e.from_node_id]
+      WITH RECURSIVE impacted(node_id, depth) AS (
+        SELECT e.from_node_id, 1
         FROM fact_edges e
         WHERE e.to_node_id = ${targetNodeId}
           AND e.precision_tier <> 'LEXICAL_CANDIDATE'
-        UNION ALL
-        SELECT e.from_node_id, i.depth + 1, i.path || e.from_node_id
+          AND e.from_node_id <> ${targetNodeId}
+        UNION
+        SELECT e.from_node_id, i.depth + 1
         FROM fact_edges e
         JOIN impacted i ON e.to_node_id = i.node_id
-        WHERE i.depth < ${maxDepth}
+        WHERE i.depth < ${safeMaxDepth}
           AND e.precision_tier <> 'LEXICAL_CANDIDATE'
-          AND NOT (e.from_node_id = ANY(i.path))
+          AND e.from_node_id <> ${targetNodeId}
       )
       SELECT DISTINCT node_id FROM impacted ORDER BY node_id ASC
     `) as Array<{ node_id: string }>;

@@ -1,4 +1,5 @@
 import { SQL } from "bun";
+import { cmpCodeUnit } from "../../shared/src/canonical.ts";
 import type {
   CrossPlaneCasRequest,
   IngestNodeInput,
@@ -151,7 +152,7 @@ export class PgOverlayStore {
     if ((totalLeases[0]?.cnt ?? 0) === 0) return node.state;
 
     const matching = (await tx`
-      SELECT (now() >= expires_at) AS is_expired
+      SELECT (clock_timestamp() >= expires_at) AS is_expired
       FROM verification_leases
       WHERE logical_node_id = ${logicalNodeId} AND dep_closure_sha = ${node.dep_closure_sha}
       ORDER BY expires_at DESC
@@ -214,7 +215,7 @@ export class PgOverlayStore {
           ${lease.expires_at_iso}::timestamptz, ${seq}
         )
         RETURNING lease_id::text, logical_node_id, level, isolation, toolchain_sha, env_hw_profile_sha, dep_closure_sha,
-                  expires_at, (now() >= expires_at) AS is_expired, created_seq
+                  expires_at, (clock_timestamp() >= expires_at) AS is_expired, created_seq
       `) as LeaseRow[];
       const r = rows[0]!;
       return {
@@ -443,7 +444,7 @@ export class PgOverlayStore {
         }
       }
 
-      const depEntries = Object.entries(req.expected_dep_shas).sort(([a], [b]) => a.localeCompare(b));
+      const depEntries = Object.entries(req.expected_dep_shas).sort(([a], [b]) => cmpCodeUnit(a, b));
       for (const [depId, expectedSha] of depEntries) {
         const depRows = (await tx`
           SELECT logical_node_id, git_commit_sha FROM bp_overlay_nodes

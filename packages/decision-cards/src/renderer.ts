@@ -1,9 +1,10 @@
 import type { DecisionOption, RenderedDecisionCard } from "./card.ts";
+import { stripControlAndBidi } from "../../shared/src/canonical.ts";
 
 export const DECISION_CARD_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 export function escapeHtml(s: string): string {
-  return s
+  return stripControlAndBidi(s)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -11,9 +12,9 @@ export function escapeHtml(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
-/** Markdown inline escape: escapes Markdown metacharacters BEFORE HTML entities, neutralises \r and =. */
+/** Markdown inline escape: strips ANSI/bidi controls, escapes Markdown metacharacters BEFORE HTML entities, neutralises \r and =. */
 function md(s: string): string {
-  return s
+  return stripControlAndBidi(s)
     .replace(/\r\n|\r|\n/g, " ")
     .replace(/[\\`*_{}\[\]()#+!|~=-]/g, (c) => `\\${c}`)
     .replace(/</g, "&lt;")
@@ -43,7 +44,7 @@ function byId(card: RenderedDecisionCard): DecisionOption[] {
 
 /** Safe Markdown inline code span: uses a fence longer than any backtick run in `s` and strips newlines. */
 function mdCodeSpan(s: string): string {
-  const clean = s.replace(/\r\n|\r|\n/g, " ");
+  const clean = stripControlAndBidi(s).replace(/\r\n|\r|\n/g, " ");
   let maxRun = 0;
   for (const m of clean.matchAll(/`+/g)) {
     if (m[0].length > maxRun) maxRun = m[0].length;
@@ -54,7 +55,11 @@ function mdCodeSpan(s: string): string {
 }
 
 function rawProofJson(card: RenderedDecisionCard): string {
-  return JSON.stringify(card, null, 2).replace(/`/g, "\\u0060").replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
+  return stripControlAndBidi(JSON.stringify(card, null, 2))
+    .replace(/`/g, "\\u0060")
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
 }
 
 /** Layer 1 (inline risks + omitted manifest), Layer 2 (scorecard, status quo, steelman), Layer 3 (<details> proof). */

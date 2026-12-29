@@ -11,7 +11,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { canonicalJson, computeClosureHash, sha256Hex } from "../../../forge/truth1-static/closure-hash.ts";
+import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
+import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { detectScipClang, extractWithClang } from "../../../forge/truth1-static/scip-clang-adapter.ts";
 import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
@@ -60,8 +61,14 @@ function which(bin: string): string | null {
   return p || null;
 }
 
-function run(cmd: string, args: string[], cwd: string) {
-  const r = spawnSync(cmd, args, { cwd, encoding: "utf8", timeout: FRONTEND_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 });
+function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
+  const r = spawnSync(cmd, args, {
+    cwd,
+    encoding: "utf8",
+    timeout: FRONTEND_TIMEOUT_MS,
+    maxBuffer: 256 * 1024 * 1024,
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+  });
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
   return { ok: r.status === 0, timedOut, stdout: r.stdout ?? "", stderr: r.stderr ?? "", error: r.error };
 }
@@ -162,9 +169,9 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
       blocks.push(mkBlock("FRONTEND_MISSING", "typescript", "tsc not found though tsconfig.json is present.", "Run `bun add -d typescript` (or `npm i -g typescript`) so `tsc` is on PATH."));
     } else {
       const r = run(tsc, ["--noEmit", "--listFilesOnly"], repoRoot);
-      const listed = r.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+      const listed = r.stdout.split("\n").map((l: string) => l.trim()).filter(Boolean);
       const prefix = repoRoot.replace(/\/+$/, "") + "/";
-      const rel = listed.filter((l) => l.startsWith(prefix) && !l.includes("/node_modules/")).map((l) => l.slice(prefix.length)).sort();
+      const rel = listed.filter((l: string) => l.startsWith(prefix) && !l.includes("/node_modules/")).map((l: string) => l.slice(prefix.length)).sort(cmpCodeUnit);
       const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : rel.length > 0 ? "OK" : "FAILED";
       frontends.push({ language: "typescript", tool: "tsc", status, facts: { project_files: rel.length, project_files_sha256: sha256Hex(canonicalJson(rel)) } });
       if (status !== "OK") {
@@ -183,7 +190,12 @@ export function ingestCodebase(repoRoot: string, repo: IngestedRepo): CodebaseIn
     frontends.push({ language: "go", tool: "go", status: "MISSING", facts: {} });
     blocks.push(mkBlock("FRONTEND_MISSING", "go", "go toolchain not found though go.mod is present.", "Install Go (`brew install go`) and ensure `go` is on PATH."));
   } else {
-    const r = run("go", ["list", "-json", "./..."], repoRoot);
+    // Execution-safety manifest: forbid network fetches, toolchain downloads, and cgo during indexing.
+    const r = run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, {
+      GOPROXY: "off",
+      GOTOOLCHAIN: "local",
+      CGO_ENABLED: "0",
+    });
     const pkgs = [...r.stdout.matchAll(/"ImportPath":\s*"([^"]+)"/g)].map((m) => m[1]!).sort();
     const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : r.ok ? "OK" : "FAILED";
     frontends.push({ language: "go", tool: "go", status, facts: { packages: pkgs.length, packages_sha256: sha256Hex(canonicalJson(pkgs)) } });
