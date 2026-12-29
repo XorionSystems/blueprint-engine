@@ -51,7 +51,7 @@ BEGIN
         AND length(trim(author_model_family)) > 0
         AND lower(trim(critic_model_family)) <> lower(trim(author_model_family))
       )
-    );
+    ) NOT VALID;
 END $$;
 
 -- 4. Single-use override nonce uniqueness, output-hash retraction lookup & session taint indexes on bp_ledger (S17-04, S25-03, W3E-11).

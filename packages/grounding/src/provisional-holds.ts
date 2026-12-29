@@ -116,6 +116,8 @@ export class PgProvisionalHoldStore {
           WHERE s1.claim_id = ${opts.verifyS1ClaimId}
             AND s1.tier = 'S1_AUTHORITATIVE'::source_tier
             AND s1.state = 'FRESH'::trust_state
+            AND clock_timestamp() < s1.verified_at + make_interval(secs => s1.source_ttl_secs)
+            AND clock_timestamp() < s1.watcher_heartbeat + make_interval(secs => s1.source_ttl_secs)
             AND (
               s1.claim_id = ${cur[0]!.claim_id}
               OR (

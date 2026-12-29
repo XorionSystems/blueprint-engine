@@ -161,7 +161,7 @@ export function checkComplexityBudget(
         productLoc += text.split("\n").length;
         if (inMigrations && entry.name.endsWith(".sql")) {
           const clean = stripSqlComments(text);
-          const matches = clean.match(/\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?|UNLOGGED|VIRTUAL\s+)?TABLE\b/gi);
+          const matches = clean.match(/\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP(?:ORARY)?|UNLOGGED|VIRTUAL|FOREIGN)\s+)?TABLE\b/gi);
           totalSqlTables += matches ? matches.length : 0;
         }
       }
