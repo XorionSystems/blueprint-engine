@@ -1,0 +1,11 @@
+diff --git a/packages/grounding/src/policy.ts b/packages/grounding/src/policy.ts
+--- a/packages/grounding/src/policy.ts
++++ b/packages/grounding/src/policy.ts
+@@ -89,7 +89,6 @@
+ export function canAutoPromoteR0DigestBump(input: R0DigestBumpCheck): { allow: boolean; routeTo: "R0" | "R1+" } {
+   if (
+     input.oldSourceSha === input.newSourceSha &&
+-    input.toolchainDigestMatch &&
+     input.lockfileDigestMatch &&
+     input.baseImageDigestMatch &&
+     input.provenanceAttested
