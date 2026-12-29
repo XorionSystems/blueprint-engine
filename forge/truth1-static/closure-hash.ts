@@ -312,12 +312,12 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
 // Incomplete / unprovable closure detection
 // ---------------------------------------------------------------------------
 
-const CPP_EXT_CI = /\.(?:cc|cpp|cxx|c\+\+|cp|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|mm|cu|cuh|cppm|ixx)$/i;
+const CPP_EXT_CI = /\.(?:cc|cpp|cxx|c\+\+|cp|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|mm|cu|cuh|hip|cppm|ccm|cxxm|ixx)$/i;
 export const isCFamilyPath = (p: string) => /\.(?:[chm]|C|H|M)$/.test(p) || CPP_EXT_CI.test(p);
 export const rawStringModesFor = (p: string): readonly boolean[] =>
-  /\.h$/i.test(p) ? [false, true] : (p.endsWith(".C") || CPP_EXT_CI.test(p)) ? [true] : [false];
+  /\.(?:h|inc|def)$/i.test(p) ? [false, true] : (p.endsWith(".C") || CPP_EXT_CI.test(p)) ? [true] : [false];
 const isRawPrefix = (s: string, i: number) => {
-  const b = (k: number) => k <= 0 || !/[\p{ID_Continue}$]/u.test(s[k - 1]!);
+  const b = (k: number) => k <= 0 || !/[\p{ID_Continue}$]$/u.test(s.slice(Math.max(0, k - 2), k));
   return b(i) || ((s[i - 1] === "L" || s[i - 1] === "u" || s[i - 1] === "U") && b(i - 1)) || (s.slice(i - 2, i) === "u8" && b(i - 2));
 };
 const JS_RE_PRE_KW = /\b(?:return|throw|case|in|of|typeof|void|delete|new|yield|await|do|else)$/;
@@ -459,13 +459,13 @@ function lineOfOffset(src: string, offset: number): number {
   return line;
 }
 
-export function splicePhase12(source: string, isCFamily = true): { normSrc: string; spliced: string; origLineAt: (off: number) => number } {
+export function splicePhase12(source: string, isCFamily = true, spliceTrigraphs = true): { normSrc: string; spliced: string; origLineAt: (off: number) => number } {
   const normSrc = source.replace(/\r\n|\r/g, "\n");
   if (!isCFamily) return { normSrc, spliced: normSrc, origLineAt: (off: number) => lineOfOffset(normSrc, off) };
   const splicePos: number[] = [];
   let spliced = "";
   for (let i = 0; i < normSrc.length; ) {
-    const bs = normSrc[i] === "\\" ? 1 : normSrc.startsWith("??/", i) ? 3 : 0;
+    const bs = normSrc[i] === "\\" ? 1 : spliceTrigraphs && normSrc.startsWith("??/", i) ? 3 : 0;
     if (bs > 0) {
       let k = i + bs;
       while (k < normSrc.length && (normSrc[k] === " " || normSrc[k] === "\t")) k++;
@@ -479,28 +479,30 @@ export function splicePhase12(source: string, isCFamily = true): { normSrc: stri
 export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
   const findings: IncompleteFinding[] = [];
   const seen = new Set<string>();
-  const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path);
-  const allowJsRegex = /\.[cm]?[jt]sx?$/i.test(path);
-  const { normSrc, spliced, origLineAt } = splicePhase12(source, isCFamilyPath(path));
-  const rawLines = normSrc.split("\n");
+  const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path), allowJsRegex = /\.[cm]?[jt]sx?$/i.test(path);
+  const cFam = isCFamilyPath(path), triModes = cFam && source.includes("??/") ? [false, true] : [false];
   const add = (reason: IncompleteReason, line: number, evidence: string) => {
     const k = `${reason}|${line}`;
     if (!seen.has(k)) { seen.add(k); findings.push({ reason, file: path, line, evidence }); }
   };
-  for (const allowRaw of rawStringModesFor(path)) {
-    const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw, allowJsRegex);
-    const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw, allowJsRegex);
-    const wsLines = withStrings.split("\n");
-    for (let i = 0, lineOff = 0; i < wsLines.length; lineOff += wsLines[i]!.length + 1, i++) {
-      const line = wsLines[i]!;
-      if (MACRO_INCLUDE_RE.test(line)) add("MACRO_INCLUDE", origLineAt(lineOff + Math.max(0, line.search(/\S/))), line.trim());
-    }
-    for (const [reason, re] of DL_RES) {
-      re.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(noStrings)) !== null) {
-        const lineNo = origLineAt(m.index);
-        add(reason, lineNo, (rawLines[lineNo - 1] ?? m[0]).trim());
+  for (const spliceTri of triModes) {
+    const { normSrc, spliced, origLineAt } = splicePhase12(source, cFam, spliceTri);
+    const rawLines = normSrc.split("\n");
+    for (const allowRaw of rawStringModesFor(path)) {
+      const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw, allowJsRegex);
+      const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw, allowJsRegex);
+      const wsLines = withStrings.split("\n");
+      for (let i = 0, lineOff = 0; i < wsLines.length; lineOff += wsLines[i]!.length + 1, i++) {
+        const line = wsLines[i]!;
+        if (MACRO_INCLUDE_RE.test(line)) add("MACRO_INCLUDE", origLineAt(lineOff + Math.max(0, line.search(/\S/))), line.trim());
+      }
+      for (const [reason, re] of DL_RES) {
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(noStrings)) !== null) {
+          const lineNo = origLineAt(m.index);
+          add(reason, lineNo, (rawLines[lineNo - 1] ?? m[0]).trim());
+        }
       }
     }
   }

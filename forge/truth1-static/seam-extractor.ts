@@ -71,7 +71,7 @@ export interface SeamExtraction {
 }
 
 const isCodeFile = (p: string) =>
-  /\.(c|cc|cpp|cxx|c\+\+|cp|cppm|ixx|tpp|tcc|txx|cu|cuh|m|mm|h|hh|hpp|hxx|h\+\+|hp|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs)$/i.test(p);
+  /\.(c|cc|cpp|cxx|c\+\+|cp|cppm|ccm|cxxm|ixx|tpp|tcc|txx|cu|cuh|hip|m|mm|h|hh|hpp|hxx|h\+\+|hp|ipp|inl|inc|def|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs)$/i.test(p);
 
 interface Rule {
   kind: SeamKind;
@@ -193,21 +193,24 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
     }
 
     if (code) {
-      const seenDyn = new Set<string>();
-      for (const allowRaw of rawModes) {
-        const wStr = stripCommentsAndStrings(spliced, true, allowBacktick, false, allowRaw, allowJsRegex);
-        const noStr = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw, allowJsRegex);
-        for (const dr of DYNAMIC_RULES) {
-          const gRe = new RegExp(dr.re.source, dr.re.flags.includes("g") ? dr.re.flags : `${dr.re.flags}g`);
-          for (let m: RegExpExecArray | null; (m = gRe.exec(dr.keepStrings ? wStr : noStr)) !== null; ) {
-            const ln = origLineAt(m.index), dk = `${dr.reason}|${ln}`;
-            if (!seenDyn.has(dk)) { seenDyn.add(dk); dynamic.push({ reason: dr.reason, file: f.path, line: ln, evidence: (rawLines[ln - 1] ?? m[0]).trim().slice(0, 200) }); }
-            if (m[0].length === 0) break;
+      const seenDyn = new Set<string>(), cFam = isCFamilyPath(f.path);
+      for (const spliceTri of cFam && f.content.includes("??/") ? [false, true] : [false]) {
+        const sp = splicePhase12(f.content, cFam, spliceTri), rLines = sp.normSrc.split("\n");
+        for (const allowRaw of rawModes) {
+          const wStr = stripCommentsAndStrings(sp.spliced, true, allowBacktick, false, allowRaw, allowJsRegex);
+          const noStr = stripCommentsAndStrings(sp.spliced, false, allowBacktick, false, allowRaw, allowJsRegex);
+          for (const dr of DYNAMIC_RULES) {
+            const gRe = new RegExp(dr.re.source, dr.re.flags.includes("g") ? dr.re.flags : `${dr.re.flags}g`);
+            for (let m: RegExpExecArray | null; (m = gRe.exec(dr.keepStrings ? wStr : noStr)) !== null; ) {
+              const ln = sp.origLineAt(m.index), dk = `${dr.reason}|${ln}`;
+              if (!seenDyn.has(dk)) { seenDyn.add(dk); dynamic.push({ reason: dr.reason, file: f.path, line: ln, evidence: (rLines[ln - 1] ?? m[0]).trim().slice(0, 200) }); }
+              if (m[0].length === 0) break;
+            }
           }
-        }
-        for (const mb of macroBindingFindings(f.path, stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw, allowJsRegex), origLineAt)) {
-          const dk = `${mb.reason}|${mb.line}`;
-          if (!seenDyn.has(dk)) { seenDyn.add(dk); dynamic.push(mb); }
+          for (const mb of macroBindingFindings(f.path, stripCommentsAndStrings(sp.spliced, true, allowBacktick, true, allowRaw, allowJsRegex), sp.origLineAt)) {
+            const dk = `${mb.reason}|${mb.line}`;
+            if (!seenDyn.has(dk)) { seenDyn.add(dk); dynamic.push(mb); }
+          }
         }
       }
     }

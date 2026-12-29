@@ -83,7 +83,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
       blocks.push(mkBlock("UNSAFE_REPO_PATH", `repo:${ex.path}`, `Rejected unsafe repository tree path "${ex.path}".`, "Remove path traversal or absolute path entries from the git tree before re-running `bp-ingest`."));
     } else if (ex.reason === "SUBMODULE" || SEAM_CODE_RE.test(ex.path)) {
       blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", `repo:${ex.path}`, `Excluded seam/source target "${ex.path}" (${ex.reason}) skipped scan.`, `Split, normalize, or inline "${ex.path}" (${ex.reason}) so it can be scanned completely.`));
-      if (CPP_RE.test(ex.path)) {
+      if (ex.reason === "SUBMODULE" || CPP_RE.test(ex.path)) {
         blocks.push(mkBlock("CLOSURE_INCOMPLETE_UNVERIFIED", `repo:${ex.path}`, `Excluded C/C++ source "${ex.path}" (${ex.reason}) leaves closure unverified.`, `Split, normalize, or remove "${ex.path}" (${ex.reason}) so C/C++ closure can be hashed.`));
       }
     }
