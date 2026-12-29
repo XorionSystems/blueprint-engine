@@ -15,10 +15,12 @@ describe("Wave 5 Tie-Breaker — S25 Clean-Sheet Paradigm vs v5 Head-to-Head Mic
     expect(report.s25_memo_kernel.invalidation_code_paths).toBe(1);
     expect(report.s25_memo_kernel.custom_loc).toBeLessThan(report.v5_baseline.custom_loc / 5);
 
-    // Proves the 3 real v5 soundness gaps exposed by the corpus (not synthetic!)
+    // Post-Wave-5-hardening v5 closed flag_change (-O/-Wl now hashed in closure-hash.ts),
+    // yet 2 structural soundness gaps + comment-only over-invalidation remain vs S25:
+    expect(report.v5_baseline.class_failures.flag_change).toBe(0);
     expect(report.v5_baseline.class_failures.include_shadow_negative_dep).toBe(15);
-    expect(report.v5_baseline.class_failures.flag_change).toBe(15);
     expect(report.v5_baseline.class_failures.revert_after_retract).toBe(15);
+    expect(report.v5_baseline.false_fresh).toBe(30);
     expect(report.v5_baseline.false_stale).toBe(15); // comment-only over-invalidation
 
     expect(report.decision).toBe("ADOPT_S25_HYBRID_KERNEL");

@@ -8,10 +8,10 @@
   },
   "profiles": {
     "macbook": {
-      "min_pass": 200,
+      "min_pass": 220,
       "max_skip": 0,
       "max_todo": 0,
-      "min_expect": 2899,
+      "min_expect": 3050,
       "requires_tools": ["bun", "git", "clang++"]
     },
     "spark": {

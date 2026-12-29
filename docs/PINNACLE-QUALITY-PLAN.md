@@ -185,13 +185,13 @@ Wave 5 **deleted** the hardcoded zero-execution `DEFAULT_BENCHMARK_TASKS` table 
 ### 4.2 Live-Executed S25 Clean-Sheet Paradigm vs v5 Head-to-Head Tie-Breaker (`benchmarks/paradigm_head_to_head.ts`)
 Ran **135 executable mutations** across all **9 labelled mutation classes** (`comment_only`, `semantic_memory_order_weaken`, `include_shadow_negative_dep`, `flag_change`, `compiler_upgrade`, `checker_rule_change`, `delete_dependency`, `revert_after_retract`, `extractor_output_dropped`):
 
-| Metric | Gate Type | Arm A: `v5_baseline` (pre-W5 hardening) | Arm B: `s25_memo_kernel` (`VerifyingMemoKernel`) | Tie-Breaker Outcome |
+| Metric | Gate Type | Arm A: `v5_baseline` (pre-W5 -> post-W5 hardening) | Arm B: `s25_memo_kernel` (`VerifyingMemoKernel`) | Tie-Breaker Outcome |
 | --- | --- | ---: | ---: | --- |
-| **`false_fresh` (Soundness failures)** | **HARD GATE (`== 0`)** | `45 / 135` (`15` include shadow, `15` `-O/-Wl` flag, `15` revert-after-retract) | **`0 / 135`** | **S25 PASS** (note: Wave 5 P0 hardening closes `-O/-Wl` in v5; include-shadow & output-hash revert remain structural S25 wins) |
+| **`false_fresh` (Soundness failures)** | **HARD GATE (`== 0`)** | `45/135` pre-W5 -> **`30/135` post-W5** (`flag_change` closed `15->0`; `15` include-shadow + `15` revert-after-retract remain) | **`0 / 135`** | **S25 PASS** |
 | **`clean_vs_incremental_mismatch`** | **HARD GATE (`== 0`)** | `15 / 135` | **`0 / 135`** | **S25 PASS** |
 | **`false_stale_rate` (`comment_only`)** | **PAIRED GATE (`<= v5`)** | `1.00` (`15/15` over-invalidated) | **`0.00`** (`0/15`, early-cutoff!) | **S25 PASS** |
 | **`invalidation_code_paths`** | **ADOPTION GATE (`>= 5x` drop)** | `6` | **`1`** (`6.0x` reduction) | **S25 PASS** |
-| **`custom_loc`** | **COMPLEXITY BUDGET** | `1,638` LOC | **`271` LOC** (`6.0x` smaller) | **S25 PASS** |
+| **`custom_loc`** | **COMPLEXITY BUDGET** | `1,638` pre-W5 -> **`1,699` post-W5** LOC | **`271` LOC** (`6.3x` smaller) | **S25 PASS** |
 | **`persistent_stores`** | **HARD GATE (`<= 1`)** | `2` | **`1`** | **S25 PASS** |
 | **Binding Decision** | — | — | — | **`ADOPT_S25_HYBRID_KERNEL`** |
 
@@ -236,7 +236,7 @@ Enforced mechanically on every commit via `bin/gate` (which checks out merge-bas
 
 | Budget Dimension | Pre-W5 Baseline | Hard Pinnacle Cap | Wave 5 Live Observed (`bin/gate`) | Anti-Gaming Brake |
 | --- | ---: | ---: | --- | --- |
-| **Total Product Kernel LOC** (`packages/`, `forge/`, `migrations/`) | `7,658` | **`<= 10,500`** | **`8,073` (Gov lane) -> verified post-merge via `bin/gate` (`PASS`)** | Exceeding cap requires `>= 1:1` deletion; blocks passthrough file sharding |
+| **Total Product Kernel LOC** (`packages/`, `forge/`, `migrations/`) | `7,658` | **`<= 10,500`** | **`8,695` (`PASS`, `bin/gate` integrated)** | Exceeding cap requires `>= 1:1` deletion; blocks passthrough file sharding |
 | **Runtime Dependencies (`package.json` `dependencies`)** | `0` | **`0` (Hard Zero)** | **`0` (`PASS`)** | Checked mechanically by `checkComplexityBudget()` |
 | **Total SQL Tables (`bp_overlay` + `bp_fact_index`)** | `13` (`10 + 3`) | **`<= 15`** | **`15` (`12` overlay + `3` fact-index, `PASS`)** | Collapsed 19+ Wave 2 tables into **2** (`bp_ledger`, `bp_ops_job`) |
 | **Persistent Stateful Services / New Daemons** | `1` (Postgres 16) | **`<= 1` service / `0` new daemons** | **`1` / `0` (`PASS`)** | No Redis, Kafka, Temporal, OTel Collector, Grafana, or DuckDB ETL |

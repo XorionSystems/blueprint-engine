@@ -39,7 +39,7 @@ export function checkMigrationsIntegrity(root: string): string[] {
   return errs;
 }
 
-export function checkComplexityBudget(root: string, budget: RatchetConfig["complexity_budget"]): { errs: string[]; productLoc: number; runtimeDeps: number } {
+export function checkComplexityBudget(root: string, budget: RatchetConfig["complexity_budget"]): { errs: string[]; productLoc: number; runtimeDeps: number; totalSqlTables: number } {
   const errs: string[] = [];
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { dependencies?: Record<string, string> };
   const runtimeDeps = Object.keys(pkg.dependencies ?? {}).length;
@@ -47,25 +47,36 @@ export function checkComplexityBudget(root: string, budget: RatchetConfig["compl
     errs.push(`RUNTIME_DEPS_EXCEEDED: ${runtimeDeps} > ${budget.max_runtime_dependencies}`);
   }
   let productLoc = 0;
-  const walk = (d: string) => {
+  let totalSqlTables = 0;
+  const walk = (d: string, countTables = false) => {
     if (!existsSync(d)) return;
     for (const entry of readdirSync(d, { withFileTypes: true })) {
       const full = join(d, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (/\.(ts|sql)$/.test(entry.name)) productLoc += readFileSync(full, "utf8").split("\n").length;
+      if (entry.isDirectory()) walk(full, countTables);
+      else if (/\.(ts|sql)$/.test(entry.name)) {
+        const text = readFileSync(full, "utf8");
+        productLoc += text.split("\n").length;
+        if (countTables && entry.name.endsWith(".sql")) {
+          const matches = text.match(/\bCREATE\s+TABLE\b/gi);
+          totalSqlTables += matches ? matches.length : 0;
+        }
+      }
     }
   };
   walk(join(root, "packages"));
   walk(join(root, "forge"));
-  walk(join(root, "migrations"));
+  walk(join(root, "migrations"), true);
   if (productLoc > budget.max_product_loc) {
     errs.push(`PRODUCT_LOC_EXCEEDED: ${productLoc} > ${budget.max_product_loc}`);
+  }
+  if (totalSqlTables > budget.max_total_sql_tables) {
+    errs.push(`SQL_TABLES_EXCEEDED: ${totalSqlTables} > ${budget.max_total_sql_tables}`);
   }
   const agentsBytes = existsSync(join(root, "AGENTS.md")) ? Buffer.byteLength(readFileSync(join(root, "AGENTS.md"), "utf8"), "utf8") : 0;
   if (agentsBytes > budget.max_instruction_bytes) {
     errs.push(`INSTRUCTION_BUDGET_EXCEEDED: AGENTS.md ${agentsBytes}B > ${budget.max_instruction_bytes}B`);
   }
-  return { errs, productLoc, runtimeDeps };
+  return { errs, productLoc, runtimeDeps, totalSqlTables };
 }
 
 export function runGate(subjectRoot: string, profileName: string, skipTests = false): { ok: boolean; fails: string[]; observed: Record<string, unknown> } {
@@ -79,7 +90,7 @@ export function runGate(subjectRoot: string, profileName: string, skipTests = fa
   const profile = ratchet.profiles[profileName];
   if (!profile) {
     fails.push(`UNKNOWN_PROFILE: ${profileName}`);
-    return { ok: false, fails, observed: { productLoc: comp.productLoc, runtimeDeps: comp.runtimeDeps } };
+    return { ok: false, fails, observed: { productLoc: comp.productLoc, runtimeDeps: comp.runtimeDeps, totalSqlTables: comp.totalSqlTables } };
   }
   for (const tool of profile.requires_tools) {
     if (!Bun.which(tool)) fails.push(`MISSING_REQUIRED_TOOL: ${tool}`);
@@ -106,7 +117,7 @@ export function runGate(subjectRoot: string, profileName: string, skipTests = fa
   return {
     ok: fails.length === 0,
     fails,
-    observed: { profile: profileName, productLoc: comp.productLoc, runtimeDeps: comp.runtimeDeps, ...testMetrics },
+    observed: { profile: profileName, productLoc: comp.productLoc, runtimeDeps: comp.runtimeDeps, totalSqlTables: comp.totalSqlTables, ...testMetrics },
   };
 }
 

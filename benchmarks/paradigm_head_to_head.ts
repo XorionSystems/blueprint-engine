@@ -486,6 +486,7 @@ export function runParadigmHeadToHead(casesPerClass = 15): HeadToHeadReport {
     "extractor_output_dropped",
   ];
 
+  const v5FailingClasses = classes.filter((c) => v5.class_failures[c] > 0);
   const pathReduction = v5.invalidation_code_paths / Math.max(1, s25.invalidation_code_paths);
   const adopt = s25.passes_hard_gates && pathReduction >= 5 && s25.false_stale_rate <= v5.false_stale_rate;
   return {
@@ -495,7 +496,7 @@ export function runParadigmHeadToHead(casesPerClass = 15): HeadToHeadReport {
     s25_memo_kernel: s25,
     decision: adopt ? "ADOPT_S25_HYBRID_KERNEL" : "KEEP_V5_IMPORT_FIXTURES",
     rationale: adopt
-      ? `S25 memo+verdict kernel passed all hard gates (false_fresh=0, clean_mismatch=0), cut invalidation paths ${pathReduction.toFixed(1)}x (${v5.invalidation_code_paths}->${s25.invalidation_code_paths}) and custom LOC (${v5.custom_loc}->${s25.custom_loc}), and caught 3 v5 soundness gaps (include_shadow_negative_dep, flag_change -O/-Wl, revert_after_retract) while eliminating comment_only false-stale (${v5.false_stale_rate}->${s25.false_stale_rate}). Adopt S25 verifying-trace + negative deps + output-hash retraction inside v5's multi-tenant Postgres Overlay!`
+      ? `S25 memo+verdict kernel passed all hard gates (false_fresh=0, clean_mismatch=0), cut invalidation paths ${pathReduction.toFixed(1)}x (${v5.invalidation_code_paths}->${s25.invalidation_code_paths}) and custom LOC (${v5.custom_loc}->${s25.custom_loc}), and caught ${v5FailingClasses.length} remaining v5 soundness gap(s) (${v5FailingClasses.join(", ")}) while eliminating comment_only false-stale (${v5.false_stale_rate}->${s25.false_stale_rate}). Adopt S25 verifying-trace + negative deps + output-hash retraction inside v5's multi-tenant Postgres Overlay!`
       : "Keep v5 and import failing fixtures.",
   };
 }
