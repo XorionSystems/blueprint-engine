@@ -315,17 +315,21 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
 const CPP_EXT_CI = /\.(?:cc|cpp|cxx|c\+\+|cp|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|mm|cu|cuh|hip|cppm|ccm|cxxm|ixx)$/i;
 export const isCFamilyPath = (p: string) => /\.(?:[chm]|C|H|M)$/.test(p) || CPP_EXT_CI.test(p);
 export const rawStringModesFor = (p: string): readonly boolean[] =>
-  /\.(?:h|inc|def)$/i.test(p) ? [false, true] : (p.endsWith(".C") || CPP_EXT_CI.test(p)) ? [true] : [false];
+  (p.endsWith(".c") || /\.(?:h|inc|def)$/i.test(p)) ? [false, true] : (p.endsWith(".C") || CPP_EXT_CI.test(p)) ? [true] : [false];
 const isRawPrefix = (s: string, i: number) => {
   const b = (k: number) => k <= 0 || !/[\p{ID_Continue}$]$/u.test(s.slice(Math.max(0, k - 2), k));
   return b(i) || ((s[i - 1] === "L" || s[i - 1] === "u" || s[i - 1] === "U") && b(i - 1)) || (s.slice(i - 2, i) === "u8" && b(i - 2));
 };
 const JS_RE_PRE_KW = /\b(?:return|throw|case|in|of|typeof|void|delete|new|yield|await|do|else)$/;
-const isJsRegexStart = (out: string): boolean => {
-  const t = out.trimEnd();
-  if (!t) return true;
-  if (t.endsWith("++") || t.endsWith("--")) return false;
-  return "([=,;:!&|?{}~^+-*%<>".includes(t[t.length - 1]!) || JS_RE_PRE_KW.test(t);
+const JS_OBJ_KW = /\b(?:return|throw|in|of|typeof|void|delete|new|yield|await)$/;
+const isJsRegexStart = (t: string): boolean => !t || (!(t.endsWith("++") || t.endsWith("--")) && ("([=,;:!&|?{~^+-*%<>".includes(t[t.length - 1]!) || JS_RE_PRE_KW.test(t)));
+const isJsObjBrace = (t: string, bStack: readonly boolean[], lastParen: string): boolean => {
+  if (!t || t.endsWith("=>")) return false;
+  if (t.endsWith("${")) return true;
+  if (t.endsWith(")")) return lastParen === "fnexpr";
+  const last = t[t.length - 1]!;
+  if (last === ":") return bStack[bStack.length - 1] === true;
+  return "([=,?!&|+~^*-".includes(last) || JS_OBJ_KW.test(t);
 };
 const isHexOrDecDigit = (ch: string | undefined) => ch !== undefined && /[0-9A-Fa-f]/.test(ch);
 function isNumericDigitSeparator(src: string, idx: number): boolean {
@@ -335,113 +339,79 @@ function isNumericDigitSeparator(src: string, idx: number): boolean {
   return /[0-9]/.test(src[j]!) && (j === 0 || !/[A-Za-z0-9_$]/.test(src[j - 1]!));
 }
 
-/** Fail-closed comment & string lexer preserving line numbers (C++14 digit separators, raw strings, JS regexes, comments). */
+/** Fail-closed comment & string lexer preserving line numbers (C++14 digit separators, raw strings, JS regexes, templates, comments). */
 export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false, allowRawStrings = true, allowJsRegex = false): string {
   src = src.replace(/\r\n|\r/g, "\n");
-  let out = "";
-  let i = 0;
-  const n = src.length;
-  while (i < n) {
-    const c = src[i]!;
-    const d = src[i + 1];
-
-    // Line comment
-    if (c === "/" && d === "/") {
-      while (i < n && src[i] !== "\n") (out += " "), i++;
-      continue;
+  let out = "", i = 0, lastCloseRegex = true, lastParen = "expr";
+  const n = src.length, tplBraces: number[] = [], pStack: string[] = [], bStack: boolean[] = [];
+  const scanTpl = () => {
+    while (i < n && src[i] !== "`") {
+      if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "; i += 2; continue; }
+      if (src[i] === "$" && src[i + 1] === "{") { out += "${"; i += 2; tplBraces.push(0); return; }
+      out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++;
     }
-    // Block comment
+    if (i < n && src[i] === "`") { out += "`"; i++; }
+  };
+  while (i < n) {
+    const c = src[i]!, d = src[i + 1];
+    if (c === "/" && d === "/") { while (i < n && src[i] !== "\n") (out += " "), i++; continue; }
     if (c === "/" && d === "*") {
-      out += "  ";
-      i += 2;
+      out += "  "; i += 2;
       while (i < n && !(src[i] === "*" && src[i + 1] === "/")) (out += src[i] === "\n" && !collapseCommentNl ? "\n" : " "), i++;
       if (i < n) (out += "  "), (i += 2);
       continue;
     }
-    if (allowJsRegex && c === "/" && d !== "/" && d !== "*" && isJsRegexStart(out)) {
-      out += "/"; i++;
-      let inClass = false;
-      while (i < n && src[i] !== "\n") {
-        if (src[i] === "\\" && i + 1 < n) { out += keepStrings ? src[i]! + src[i + 1]! : "  "; i += 2; continue; }
-        if (src[i] === "[") inClass = true;
-        else if (src[i] === "]") inClass = false;
-        else if (src[i] === "/" && !inClass) { out += "/"; i++; break; }
-        out += keepStrings ? src[i]! : " "; i++;
+    if (allowJsRegex && c === "/" && d !== "/" && d !== "*") {
+      const t = out.trimEnd();
+      if (t.endsWith(")") || t.endsWith("}") ? lastCloseRegex : isJsRegexStart(t)) {
+        out += "/"; i++;
+        let inClass = false;
+        while (i < n && src[i] !== "\n") {
+          if (src[i] === "\\" && i + 1 < n) { out += keepStrings ? src[i]! + src[i + 1]! : "  "; i += 2; continue; }
+          if (src[i] === "[") inClass = true;
+          else if (src[i] === "]") inClass = false;
+          else if (src[i] === "/" && !inClass) { out += "/"; i++; break; }
+          out += keepStrings ? src[i]! : " "; i++;
+        }
+        continue;
       }
-      continue;
     }
     if (allowRawStrings && c === "R" && d === '"' && isRawPrefix(src, i)) {
       const openParen = src.indexOf("(", i + 2);
       if (openParen !== -1 && openParen - (i + 2) <= 16 && !/[\s)\\]/.test(src.slice(i + 2, openParen))) {
-        const delim = src.slice(i + 2, openParen);
-        const endMarker = `)${delim}"`;
-        const closeIdx = src.indexOf(endMarker, openParen + 1);
-        const endPos = closeIdx === -1 ? n : closeIdx + endMarker.length;
-        const slice = src.slice(i, endPos);
-        if (keepStrings) {
-          out += slice;
-        } else {
-          out += slice.replace(/[^\n]/g, " ");
-        }
+        const endMarker = `)${src.slice(i + 2, openParen)}"`, closeIdx = src.indexOf(endMarker, openParen + 1);
+        const endPos = closeIdx === -1 ? n : closeIdx + endMarker.length, slice = src.slice(i, endPos);
+        out += keepStrings ? slice : slice.replace(/[^\n]/g, " ");
         i = endPos;
         continue;
       }
     }
-    // JS/TS template literal (`...`) — disabled for C/C++ where backtick is not a string delimiter
-    if (allowBacktick && c === "`") {
-      out += "`";
-      i++;
-      while (i < n && src[i] !== "`") {
-        if (src[i] === "\\" && i + 1 < n) {
-          const nxt = src[i + 1]!;
-          out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  ";
-          i += 2;
-          continue;
-        }
-        if (src[i] === "$" && src[i + 1] === "{") {
-          // Keep ${...} code expression intact so dynamic expressions inside templates are visible!
-          out += "${";
-          i += 2;
-          let depth = 1;
-          while (i < n && depth > 0) {
-            if (src[i] === "{") depth++;
-            else if (src[i] === "}") depth--;
-            out += src[i]!;
-            i++;
-          }
-          continue;
-        }
-        out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " ";
-        i++;
-      }
-      if (i < n && src[i] === "`") (out += "`"), i++;
-      continue;
-    }
-    // C++14/23 digit separator: `1'000` or `0xFF'FF` is NOT a char literal (identifiers like `case'a'` or `u8'a'` ARE char literals).
-    if (c === "'" && isNumericDigitSeparator(src, i)) {
-      out += c;
-      i++;
-      continue;
-    }
-    // Standard single or double quoted literal
+    if (allowBacktick && c === "`") { out += "`"; i++; scanTpl(); continue; }
+    if (c === "'" && isNumericDigitSeparator(src, i)) { out += c; i++; continue; }
     if (c === '"' || c === "'") {
-      const q = c;
-      out += q;
-      i++;
+      const q = c; out += q; i++;
       while (i < n && src[i] !== q && src[i] !== "\n") {
-        if (src[i] === "\\" && i + 1 < n) {
-          out += keepStrings ? src[i]! + src[i + 1]! : "  ";
-          i += 2;
-          continue;
-        }
-        out += keepStrings ? src[i]! : " ";
-        i++;
+        if (src[i] === "\\" && i + 1 < n) { out += keepStrings ? src[i]! + src[i + 1]! : "  "; i += 2; continue; }
+        out += keepStrings ? src[i]! : " "; i++;
       }
       if (i < n && src[i] === q) (out += q), i++;
       continue;
     }
-    out += c;
-    i++;
+    if (allowJsRegex && c === "(") {
+      const t = out.trimEnd();
+      const fnM = /\bfunction\b(?:\s*\*?\s*[\p{ID_Start}$_][\p{ID_Continue}$]*)?$/u.exec(t);
+      pStack.push(/\b(?:if|while|for|with)$/.test(t) ? "ctrl" : fnM ? (isJsRegexStart(t.slice(0, fnM.index).trimEnd()) ? "fnexpr" : "fndecl") : "expr");
+    } else if (allowJsRegex && c === ")") {
+      lastParen = pStack.pop() ?? "expr"; lastCloseRegex = lastParen === "ctrl";
+    } else if (c === "{") {
+      if (tplBraces.length > 0) tplBraces[tplBraces.length - 1]!++;
+      if (allowJsRegex) bStack.push(isJsObjBrace(out.trimEnd(), bStack, lastParen));
+    } else if (c === "}") {
+      if (tplBraces.length > 0 && tplBraces[tplBraces.length - 1] === 0) { tplBraces.pop(); out += "}"; i++; scanTpl(); continue; }
+      if (tplBraces.length > 0) tplBraces[tplBraces.length - 1]!--;
+      if (allowJsRegex) lastCloseRegex = bStack.length > 0 ? !bStack.pop()! : true;
+    }
+    out += c; i++;
   }
   return out;
 }
@@ -459,19 +429,21 @@ function lineOfOffset(src: string, offset: number): number {
   return line;
 }
 
+const TRI_MAP: Record<string, string> = { "=": "#", "/": "\\", "'": "^", "(": "[", ")": "]", "!": "|", "<": "{", ">": "}", "-": "~" };
+
 export function splicePhase12(source: string, isCFamily = true, spliceTrigraphs = true): { normSrc: string; spliced: string; origLineAt: (off: number) => number } {
   const normSrc = source.replace(/\r\n|\r/g, "\n");
   if (!isCFamily) return { normSrc, spliced: normSrc, origLineAt: (off: number) => lineOfOffset(normSrc, off) };
+  const p1 = spliceTrigraphs ? normSrc.replace(/\?\?([=/'()!<>-])/g, (_, ch: string) => TRI_MAP[ch]!) : normSrc;
   const splicePos: number[] = [];
   let spliced = "";
-  for (let i = 0; i < normSrc.length; ) {
-    const bs = normSrc[i] === "\\" ? 1 : spliceTrigraphs && normSrc.startsWith("??/", i) ? 3 : 0;
-    if (bs > 0) {
-      let k = i + bs;
-      while (k < normSrc.length && (normSrc[k] === " " || normSrc[k] === "\t")) k++;
-      if (normSrc[k] === "\n") { splicePos.push(spliced.length); i = k + 1; continue; }
+  for (let i = 0; i < p1.length; ) {
+    if (p1[i] === "\\") {
+      let k = i + 1;
+      while (k < p1.length && (p1[k] === " " || p1[k] === "\t")) k++;
+      if (p1[k] === "\n") { splicePos.push(spliced.length); i = k + 1; continue; }
     }
-    spliced += normSrc[i++];
+    spliced += p1[i++];
   }
   return { normSrc, spliced, origLineAt: (off: number) => { let ln = lineOfOffset(spliced, off); for (const sp of splicePos) if (sp <= off) ln++; else break; return ln; } };
 }
@@ -480,7 +452,7 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
   const findings: IncompleteFinding[] = [];
   const seen = new Set<string>();
   const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path), allowJsRegex = /\.[cm]?[jt]sx?$/i.test(path);
-  const cFam = isCFamilyPath(path), triModes = cFam && source.includes("??/") ? [false, true] : [false];
+  const cFam = isCFamilyPath(path), triModes = cFam && source.includes("??") ? [false, true] : [false];
   const add = (reason: IncompleteReason, line: number, evidence: string) => {
     const k = `${reason}|${line}`;
     if (!seen.has(k)) { seen.add(k); findings.push({ reason, file: path, line, evidence }); }

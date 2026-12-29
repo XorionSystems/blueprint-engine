@@ -332,12 +332,19 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scanIncompleteClosure("objc.m", 'char*s=R"(a"; dlopen(p,0); //)"\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("xlr.cpp", '#define XLR\nconst char* s = XLR"x("; dlopen(p,0); /* )x" */\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("utf.cpp", '#define éR\nconst char* s = éR"x("; dlopen(p,0); /* )x" */\n').some((f) => f.reason === "DLOPEN")).toBe(true);
-    // Critic B Round 12 P1 #1/#2: non-BMP UTF-16 surrogate pair identifier before R"( AND trigraph-off // c ??/\ndlopen union
+    // Critic B Round 12 & 13: non-BMP surrogate prefix, full Phase-1 trigraph decode (??/' and ??/"), JS regex-vs-div after ) and }, and nested template ${...} strings/braces
     expect(scanIncompleteClosure("bmp.cpp", 'int \u{1D431}R"(" ; dlopen(h,1); //)";\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("tri_off.cpp", "// c ??/\ndlopen(h,1);\n").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("tri_q1.cpp", "char c='??/'' ; dlopen(h,0);\n").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("tri_q2.cpp", 'const char*s="??/"" ; dlopen(h,0); "";\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("gnu_raw.c", 'const char*s=R"(")" ; dlopen(h,0); "\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("re.ts", "const re=/'/; dlopen(x);\n").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("re_if.js", 'if (x) /"/.test(y); process.dlopen(m,1);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("re_obj.js", 'let r = {a:1}/1; process.dlopen(m,"x") // /\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("re_both.js", 'if (x) /"/.test(y); let r = {a:1}/1; process.dlopen(m,"x") // /\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("tpl_nest.js", "var x = `${'}'+'`'}`; process.dlopen(m);\n").some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("ind.cpp", 'void*(*f)(const char*,int) = dlopen; (dlopen)("x",0);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
-    // Critic B Round 9-12: seam-extractor catches raw-string bypasses, non-BMP surrogate prefix, trigraph-off // c ??/, uppercase .CPP, .c++, JS regex literals, TS // \ non-splice, + multiline/spliced dynamic seams
+    // Critic B Round 9-13: seam-extractor catches all raw-string, trigraph, JS regex-vs-div, nested template, and splice bypasses
     for (const [path, content, want] of [
       ["a.c", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
       ["a.h", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
@@ -346,6 +353,12 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
       ["bmp.cpp", 'int \u{1D431}R"(" ; dlopen(h,1); //)";\n', "DLOPEN"],
       ["tri_off.cpp", "// c ??/\ndlopen(h,1);\n", "DLOPEN"],
       ["tri_on.cpp", 'dl??/\nopen(h,1);\n', "DLOPEN"],
+      ["tri_q1.cpp", "char c='??/'' ; dlopen(h,0);\n", "DLOPEN"],
+      ["tri_q2.cpp", 'const char*s="??/"" ; dlopen(h,0); "";\n', "DLOPEN"],
+      ["re_if.js", 'if (x) /"/.test(y); process.dlopen(m,1);\n', "DLOPEN"],
+      ["re_obj.js", 'let r = {a:1}/1; process.dlopen(m,"x") // /\n', "DLOPEN"],
+      ["re_both.js", 'if (x) /"/.test(y); let r = {a:1}/1; process.dlopen(m,"x") // /\n', "DLOPEN"],
+      ["tpl_nest.js", "var x = `${'}'+'`'}`; process.dlopen(m);\n", "DLOPEN"],
       ["up.CPP", 'const char*a=R"x(" )x"; void f(){dlopen("l",0);} const char*b=R"y(" )y";\n', "DLOPEN"],
       ["alt.c++", 'void f(){ dlopen("x",0); }\n', "DLOPEN"],
       ["objc.m", 'char*s=R"(a"; dlopen(p,0); //)"\n', "DLOPEN"],

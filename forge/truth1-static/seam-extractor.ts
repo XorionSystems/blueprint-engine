@@ -194,7 +194,7 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
 
     if (code) {
       const seenDyn = new Set<string>(), cFam = isCFamilyPath(f.path);
-      for (const spliceTri of cFam && f.content.includes("??/") ? [false, true] : [false]) {
+      for (const spliceTri of cFam && f.content.includes("??") ? [false, true] : [false]) {
         const sp = splicePhase12(f.content, cFam, spliceTri), rLines = sp.normSrc.split("\n");
         for (const allowRaw of rawModes) {
           const wStr = stripCommentsAndStrings(sp.spliced, true, allowBacktick, false, allowRaw, allowJsRegex);
