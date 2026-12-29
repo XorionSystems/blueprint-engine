@@ -71,7 +71,7 @@ export interface SeamExtraction {
 }
 
 const isCodeFile = (p: string) =>
-  /\.(c|cc|cpp|cxx|cppm|ixx|tpp|cu|cuh|m|mm|h|hh|hpp|hxx|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs)$/i.test(p);
+  /\.(c|cc|cpp|cxx|c\+\+|cp|cppm|ixx|tpp|tcc|txx|cu|cuh|m|mm|h|hh|hpp|hxx|h\+\+|hp|ipp|inl|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs)$/i.test(p);
 
 interface Rule {
   kind: SeamKind;
@@ -141,7 +141,7 @@ const DYNAMIC_RULES: DynRule[] = [
   { reason: "DYNAMIC_ENV_KEY", re: /\b(?:std::)?getenv\s*\(\s*(?!")\S/ },
   { reason: "DYNAMIC_ENV_KEY", re: /\bObject\.(?:keys|entries)\s*\(\s*(?:process|Bun)\.env\s*\)|\.\.\.\s*(?:process|Bun)\.env\b/ },
   // dlopen & friends (including dlmopen, dlvsym, ctypes.CDLL)
-  { reason: "DLOPEN", re: /\b(?:dlopen|dlmopen|dlsym|dlvsym|LoadLibrary(?:Ex)?[AW]?|GetProcAddress|ctypes\.CDLL)\s*\(/ },
+  { reason: "DLOPEN", re: /\b(?:dlopen|dlmopen|dlsym|dlvsym|LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\b|\bctypes\.CDLL\s*\(/ },
   // reflection / Unreal Header Tool
   { reason: "REFLECTION_MACRO", re: /\b(?:UFUNCTION|UPROPERTY|UCLASS|USTRUCT|UENUM|UINTERFACE|UDELEGATE|GENERATED_BODY|GENERATED_UCLASS_BODY|Q_INVOKABLE|Q_PROPERTY|Q_OBJECT)\b/ },
 ];
@@ -168,13 +168,11 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
 
   for (const f of files) {
     const code = isCodeFile(f.path);
-    const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(f.path);
+    const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(f.path), allowJsRegex = /\.[cm]?[jt]sx?$/i.test(f.path);
     const rawModes = rawStringModesFor(f.path);
-    const cFam = isCFamilyPath(f.path);
-    const { normSrc, spliced, origLineAt } = code ? splicePhase12(f.content, cFam) : { normSrc: f.content, spliced: f.content, origLineAt: (o: number) => f.content.slice(0, o).split("\n").length };
-    const text = code ? stripCommentsAndStrings(spliced, true, allowBacktick, false, rawModes[rawModes.length - 1]!) : f.content;
-    const lines = text.split("\n");
-    const rawLines = normSrc.split("\n");
+    const { normSrc, spliced, origLineAt } = code ? splicePhase12(f.content, isCFamilyPath(f.path)) : { normSrc: f.content, spliced: f.content, origLineAt: (o: number) => f.content.slice(0, o).split("\n").length };
+    const text = code ? stripCommentsAndStrings(spliced, true, allowBacktick, false, rawModes[rawModes.length - 1]!, allowJsRegex) : f.content;
+    const lines = text.split("\n"), rawLines = normSrc.split("\n");
 
     for (const rule of RULES) {
       if (rule.paths && !rule.paths.test(f.path)) continue;
@@ -197,8 +195,8 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
     if (code) {
       const seenDyn = new Set<string>();
       for (const allowRaw of rawModes) {
-        const wStr = stripCommentsAndStrings(spliced, true, allowBacktick, false, allowRaw);
-        const noStr = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw);
+        const wStr = stripCommentsAndStrings(spliced, true, allowBacktick, false, allowRaw, allowJsRegex);
+        const noStr = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw, allowJsRegex);
         for (const dr of DYNAMIC_RULES) {
           const gRe = new RegExp(dr.re.source, dr.re.flags.includes("g") ? dr.re.flags : `${dr.re.flags}g`);
           for (let m: RegExpExecArray | null; (m = gRe.exec(dr.keepStrings ? wStr : noStr)) !== null; ) {
@@ -207,7 +205,7 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
             if (m[0].length === 0) break;
           }
         }
-        for (const mb of macroBindingFindings(f.path, stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw), origLineAt)) {
+        for (const mb of macroBindingFindings(f.path, stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw, allowJsRegex), origLineAt)) {
           const dk = `${mb.reason}|${mb.line}`;
           if (!seenDyn.has(dk)) { seenDyn.add(dk); dynamic.push(mb); }
         }

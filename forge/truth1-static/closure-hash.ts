@@ -312,12 +312,20 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
 // Incomplete / unprovable closure detection
 // ---------------------------------------------------------------------------
 
-export const isCFamilyPath = (p: string) => /\.(?:[chm]|mm|cc|cpp|cxx|C|hh|hpp|hxx|ipp|tpp|inl|cu|cuh|cppm|ixx)$/.test(p);
+const CPP_EXT_CI = /\.(?:cc|cpp|cxx|c\+\+|cp|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|mm|cu|cuh|cppm|ixx)$/i;
+export const isCFamilyPath = (p: string) => /\.(?:[chm]|C|H|M)$/.test(p) || CPP_EXT_CI.test(p);
 export const rawStringModesFor = (p: string): readonly boolean[] =>
-  /\.h$/i.test(p) ? [false, true] : /\.(?:cc|cpp|cxx|C|hh|hpp|hxx|ipp|tpp|inl|mm|cu|cuh|cppm|ixx)$/.test(p) ? [true] : [false];
+  /\.h$/i.test(p) ? [false, true] : (p.endsWith(".C") || CPP_EXT_CI.test(p)) ? [true] : [false];
 const isRawPrefix = (s: string, i: number) => {
-  const b = (k: number) => k <= 0 || !/[A-Za-z0-9_$]/.test(s[k - 1]!);
+  const b = (k: number) => k <= 0 || !/[\p{ID_Continue}$]/u.test(s[k - 1]!);
   return b(i) || ((s[i - 1] === "L" || s[i - 1] === "u" || s[i - 1] === "U") && b(i - 1)) || (s.slice(i - 2, i) === "u8" && b(i - 2));
+};
+const JS_RE_PRE_KW = /\b(?:return|throw|case|in|of|typeof|void|delete|new|yield|await|do|else)$/;
+const isJsRegexStart = (out: string): boolean => {
+  const t = out.trimEnd();
+  if (!t) return true;
+  if (t.endsWith("++") || t.endsWith("--")) return false;
+  return "([=,;:!&|?{}~^+-*%<>".includes(t[t.length - 1]!) || JS_RE_PRE_KW.test(t);
 };
 const isHexOrDecDigit = (ch: string | undefined) => ch !== undefined && /[0-9A-Fa-f]/.test(ch);
 function isNumericDigitSeparator(src: string, idx: number): boolean {
@@ -327,8 +335,8 @@ function isNumericDigitSeparator(src: string, idx: number): boolean {
   return /[0-9]/.test(src[j]!) && (j === 0 || !/[A-Za-z0-9_$]/.test(src[j - 1]!));
 }
 
-/** Fail-closed comment & string lexer preserving line numbers (C++14 digit separators, raw strings, comments). */
-export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false, allowRawStrings = true): string {
+/** Fail-closed comment & string lexer preserving line numbers (C++14 digit separators, raw strings, JS regexes, comments). */
+export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false, allowRawStrings = true, allowJsRegex = false): string {
   src = src.replace(/\r\n|\r/g, "\n");
   let out = "";
   let i = 0;
@@ -348,6 +356,18 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
       i += 2;
       while (i < n && !(src[i] === "*" && src[i + 1] === "/")) (out += src[i] === "\n" && !collapseCommentNl ? "\n" : " "), i++;
       if (i < n) (out += "  "), (i += 2);
+      continue;
+    }
+    if (allowJsRegex && c === "/" && d !== "/" && d !== "*" && isJsRegexStart(out)) {
+      out += "/"; i++;
+      let inClass = false;
+      while (i < n && src[i] !== "\n") {
+        if (src[i] === "\\" && i + 1 < n) { out += keepStrings ? src[i]! + src[i + 1]! : "  "; i += 2; continue; }
+        if (src[i] === "[") inClass = true;
+        else if (src[i] === "]") inClass = false;
+        else if (src[i] === "/" && !inClass) { out += "/"; i++; break; }
+        out += keepStrings ? src[i]! : " "; i++;
+      }
       continue;
     }
     if (allowRawStrings && c === "R" && d === '"' && isRawPrefix(src, i)) {
@@ -428,16 +448,14 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
 
 const MACRO_INCLUDE_RE = /^\s*(?:#|%:|\?\?=)\s*(?:include|include_next|import|embed)\s+(?![<"])\S/;
 const DL_RES: Array<[IncompleteReason, RegExp]> = [
-  ["DLOPEN", /\b(?:dlopen|dlmopen)\s*\(/g],
-  ["DLSYM", /\b(?:dlsym|dlvsym)\s*\(/g],
-  ["LOADLIBRARY", /\b(?:LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\s*\(/g],
+  ["DLOPEN", /\b(?:dlopen|dlmopen)\b/g],
+  ["DLSYM", /\b(?:dlsym|dlvsym)\b/g],
+  ["LOADLIBRARY", /\b(?:LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\b/g],
 ];
 
 function lineOfOffset(src: string, offset: number): number {
   let line = 1;
-  for (let i = 0; i < offset && i < src.length; i++) {
-    if (src[i] === "\n") line++;
-  }
+  for (let i = 0; i < offset && i < src.length; i++) if (src[i] === "\n") line++;
   return line;
 }
 
@@ -462,6 +480,7 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
   const findings: IncompleteFinding[] = [];
   const seen = new Set<string>();
   const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path);
+  const allowJsRegex = /\.[cm]?[jt]sx?$/i.test(path);
   const { normSrc, spliced, origLineAt } = splicePhase12(source, isCFamilyPath(path));
   const rawLines = normSrc.split("\n");
   const add = (reason: IncompleteReason, line: number, evidence: string) => {
@@ -469,8 +488,8 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
     if (!seen.has(k)) { seen.add(k); findings.push({ reason, file: path, line, evidence }); }
   };
   for (const allowRaw of rawStringModesFor(path)) {
-    const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw);
-    const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw);
+    const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw, allowJsRegex);
+    const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw, allowJsRegex);
     const wsLines = withStrings.split("\n");
     for (let i = 0, lineOff = 0; i < wsLines.length; lineOff += wsLines[i]!.length + 1, i++) {
       const line = wsLines[i]!;

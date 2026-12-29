@@ -1,11 +1,11 @@
 diff --git a/forge/truth1-static/closure-hash.ts b/forge/truth1-static/closure-hash.ts
 --- a/forge/truth1-static/closure-hash.ts
 +++ b/forge/truth1-static/closure-hash.ts
-@@ -355,7 +355,6 @@
+@@ -435,7 +435,6 @@
  
  const MACRO_INCLUDE_RE = /^\s*(?:#|%:|\?\?=)\s*(?:include|include_next|import|embed)\s+(?![<"])\S/;
  const DL_RES: Array<[IncompleteReason, RegExp]> = [
--  ["DLOPEN", /\b(?:dlopen|dlmopen)\s*\(/g],
-   ["DLSYM", /\b(?:dlsym|dlvsym)\s*\(/g],
-   ["LOADLIBRARY", /\b(?:LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\s*\(/g],
+-  ["DLOPEN", /\b(?:dlopen|dlmopen)\b/g],
+   ["DLSYM", /\b(?:dlsym|dlvsym)\b/g],
+   ["LOADLIBRARY", /\b(?:LoadLibrary(?:Ex)?[AW]?|GetProcAddress)\b/g],
  ];

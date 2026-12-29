@@ -11,7 +11,7 @@ import type { OverlayCursor } from "../../overlay/src/types.ts";
 import { serializePrefixSafeEnvelope, validateEnvelopeJson, type CanonicalEnvelope } from "../../query-plane/src/envelope.ts";
 import { clipUtf8 } from "../../query-plane/src/mcp.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
-import { ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock } from "./codebase-intake.ts";
+import { CPP_RE, SEAM_CODE_RE, ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock } from "./codebase-intake.ts";
 import {
   SQLITE_VERSION_FLOOR,
   SqliteVersionFloorError,
@@ -81,9 +81,9 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   for (const ex of repo.excluded) {
     if (ex.reason === "UNSAFE_PATH") {
       blocks.push(mkBlock("UNSAFE_REPO_PATH", `repo:${ex.path}`, `Rejected unsafe repository tree path "${ex.path}".`, "Remove path traversal or absolute path entries from the git tree before re-running `bp-ingest`."));
-    } else if (/\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs)$/i.test(ex.path)) {
-      blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", `repo:${ex.path}`, `Excluded source file "${ex.path}" (${ex.reason}) skipped seam scan.`, `Split, normalize, or remove "${ex.path}" (${ex.reason}) so it can be scanned completely.`));
-      if (/\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx)$/i.test(ex.path)) {
+    } else if (ex.reason === "SUBMODULE" || SEAM_CODE_RE.test(ex.path)) {
+      blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", `repo:${ex.path}`, `Excluded seam/source target "${ex.path}" (${ex.reason}) skipped scan.`, `Split, normalize, or inline "${ex.path}" (${ex.reason}) so it can be scanned completely.`));
+      if (CPP_RE.test(ex.path)) {
         blocks.push(mkBlock("CLOSURE_INCOMPLETE_UNVERIFIED", `repo:${ex.path}`, `Excluded C/C++ source "${ex.path}" (${ex.reason}) leaves closure unverified.`, `Split, normalize, or remove "${ex.path}" (${ex.reason}) so C/C++ closure can be hashed.`));
       }
     }
@@ -228,31 +228,19 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
 }
 
 function buildEnvelope(
-  sha: string,
-  repo: IngestedRepo,
-  nDb: number,
-  nMig: number,
-  blocks: IngestBlock[],
-  codes: string[],
-  cursor: OverlayCursor,
+  sha: string, repo: IngestedRepo, nDb: number, nMig: number, blocks: IngestBlock[], codes: string[], cursor: OverlayCursor,
 ): CanonicalEnvelope {
   const dupMig = codes.includes("MIGRATION_DUPLICATE_PREFIX");
   const summary = `bp-ingest ${repo.commit_sha.slice(0, 12)}: ${repo.files.length} files, ${repo.excluded.length} excluded, ${nDb} db, ${nMig} migration dir(s), ${blocks.length} block(s): ${codes.join(",")}`;
   return {
     _prefix: {
-      overlay_cursor: cursor,
-      contract_sha256: `sha256:${sha}`,
-      ir_schema_version: "1.0.0",
+      overlay_cursor: cursor, contract_sha256: `sha256:${sha}`, ir_schema_version: "1.0.0",
       freshness_state: codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED") ? "CLOSURE_INCOMPLETE_UNVERIFIED" : blocks.length ? "SUSPECTED" : "FRESH",
-      taint_flags: [],
-      non_omittable_risks: dupMig ? ["schema_drop"] : [],
-      drift_flags: codes.slice(0, 8),
-      omitted_sections_count: Math.max(0, codes.length - 8),
-      retrieval_precedence: "CONFIRMED_FIRST",
+      taint_flags: [], non_omittable_risks: dupMig ? ["schema_drop"] : [], drift_flags: codes.slice(0, 8),
+      omitted_sections_count: Math.max(0, codes.length - 8), retrieval_precedence: "CONFIRMED_FIRST",
       advisory_headers: [`X-Blueprint-Ingest: blocks=${blocks.length}`],
     },
-    summary: clipUtf8(summary, 900).text,
-    handles: { bundle: `bp://handle/ingest/${sha.slice(0, 16)}` },
+    summary: clipUtf8(summary, 900).text, handles: { bundle: `bp://handle/ingest/${sha.slice(0, 16)}` },
   };
 }
 
@@ -260,11 +248,7 @@ function parseArgs(argv: string[]) {
   const o = { repo: process.cwd(), pg: [] as string[], sqlite: [] as string[], migrations: [] as string[], overlayUrl: undefined as string | undefined, factUrl: undefined as string | undefined, json: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
-    const val = () => {
-      const v = argv[++i];
-      if (v === undefined) throw new Error(`${a} requires a value`);
-      return v;
-    };
+    const val = () => { const v = argv[++i]; if (v === undefined) throw new Error(`${a} requires a value`); return v; };
     if (a === "--repo") o.repo = val();
     else if (a === "--pg") o.pg.push(val());
     else if (a === "--sqlite") o.sqlite.push(val());
@@ -279,26 +263,14 @@ function parseArgs(argv: string[]) {
 
 export async function main(argv: string[]): Promise<number> {
   let args: ReturnType<typeof parseArgs>;
-  try {
-    args = parseArgs(argv);
-  } catch (e) {
+  try { args = parseArgs(argv); } catch (e) {
     console.error(`bp-ingest: ${(e as Error).message}\nusage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--json]`);
     return 2;
   }
   let bundle: IngestBundle;
   try {
-    bundle = await runBpIngest({
-      repoRoot: args.repo,
-      postgresUrls: args.pg,
-      sqlitePaths: args.sqlite,
-      migrationDirs: args.migrations,
-      overlayUrl: args.overlayUrl,
-      factUrl: args.factUrl,
-    });
-  } catch (e) {
-    console.error(`bp-ingest failed: ${(e as Error).message}`);
-    return 1;
-  }
+    bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations, overlayUrl: args.overlayUrl, factUrl: args.factUrl });
+  } catch (e) { console.error(`bp-ingest failed: ${(e as Error).message}`); return 1; }
   if (args.json) {
     const { files, ...repoRest } = bundle.repo;
     console.log(JSON.stringify({ ...bundle, repo: { ...repoRest, files_count: files.length } }));

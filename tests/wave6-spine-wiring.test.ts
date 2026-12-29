@@ -569,11 +569,15 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     expect(spawnSync("git", ["init", "-q"], { cwd: extRepo }).status).toBe(0);
     writeFileSync(join(extRepo, "dyn.tpp"), 'void f(){ dlopen("x.so", 0); }\n');
     writeFileSync(join(extRepo, "big.cpp"), `${" ".repeat(1_100_000)}\nvoid g(){ dlopen("y.so", 0); }\n`);
-    expect(spawnSync("git", ["add", "dyn.tpp", "big.cpp"], { cwd: extRepo }).status).toBe(0);
+    writeFileSync(join(extRepo, "openapi.json"), `{"openapi":"3.1.0","pad":"${"a".repeat(1_100_000)}"}\n`);
+    writeFileSync(join(extRepo, "schema.graphql"), "type Query { ping: String }\n");
+    expect(spawnSync("git", ["add", "dyn.tpp", "big.cpp", "openapi.json", "schema.graphql"], { cwd: extRepo }).status).toBe(0);
     expect(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], { cwd: extRepo }).status).toBe(0);
     const extBundle = await runBpIngest({ repoRoot: extRepo });
     expect(extBundle.codebase.seams.dynamic_count).toBeGreaterThan(0);
+    expect(extBundle.codebase.seams.kinds).toContain("GRAPHQL");
     expect(extBundle.blocks.some((b) => b.code === "SEAM_COVERAGE_INCOMPLETE" && b.scope === "repo:big.cpp")).toBe(true);
+    expect(extBundle.blocks.some((b) => b.code === "SEAM_COVERAGE_INCOMPLETE" && b.scope === "repo:openapi.json")).toBe(true);
     expect(extBundle.blocks.some((b) => b.code === "CLOSURE_INCOMPLETE_UNVERIFIED" && b.scope === "repo:big.cpp")).toBe(true);
 
     // 6. P2 guards: verifyOverrideToken JSON null payload, invalid session_id, and NaN alpha in stats gate

@@ -325,17 +325,26 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scanIncompleteClosure("tg.cpp", 'dl??/\nopen("x",0);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("raw.c", '#define R\nconst char* s = R"(x"; dlopen("a",0); const char* t = ")";\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("raw.h", '#define R\nconst char* s = R"(x"; dlopen("a",0); const char* t = ")";\n').some((f) => f.reason === "DLOPEN")).toBe(true);
-    // Critic B Round 10 P1 #2/#3/#4: .h dual C/C++ raw-string union, .m non-raw C mode, and XLR raw-string prefix boundary
+    // Critic B Round 10 & 11: uppercase .CPP/.HPP/.CC, .c++/.h++, .h dual C/C++ raw-string union, .m non-raw, ASCII/UTF-8 raw prefix, JS regex literal, and indirect dlopen
     expect(scanIncompleteClosure("cpp.h", 'const char* s = R"x(")x"; void f(){dlopen(p,0);}\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("up.CPP", 'dlo\\\npen("x",0);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("up2.CPP", 'const char*a=R"x(" )x"; void f(){dlopen("l",0);} const char*b=R"y(" )y";\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("objc.m", 'char*s=R"(a"; dlopen(p,0); //)"\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("xlr.cpp", '#define XLR\nconst char* s = XLR"x("; dlopen(p,0); /* )x" */\n').some((f) => f.reason === "DLOPEN")).toBe(true);
-    // Critic B Round 9 & 10: seam-extractor catches raw-string bypass in .c/.h/.m, XLR prefix, TS // \ non-splice, + multiline/spliced dynamic seams
+    expect(scanIncompleteClosure("utf.cpp", '#define éR\nconst char* s = éR"x("; dlopen(p,0); /* )x" */\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("re.ts", "const re=/'/; dlopen(x);\n").some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("ind.cpp", 'void*(*f)(const char*,int) = dlopen; (dlopen)("x",0);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    // Critic B Round 9-11: seam-extractor catches raw-string bypasses, uppercase .CPP, .c++, JS regex literals, TS // \ non-splice, + multiline/spliced dynamic seams
     for (const [path, content, want] of [
       ["a.c", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
       ["a.h", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
       ["cpp.h", 'const char* s = R"x(")x"; void f(){dlopen(p,0);}\n', "DLOPEN"],
+      ["up.CPP", 'const char*a=R"x(" )x"; void f(){dlopen("l",0);} const char*b=R"y(" )y";\n', "DLOPEN"],
+      ["alt.c++", 'void f(){ dlopen("x",0); }\n', "DLOPEN"],
       ["objc.m", 'char*s=R"(a"; dlopen(p,0); //)"\n', "DLOPEN"],
       ["xlr.cpp", '#define XLR\nconst char* s = XLR"x("; dlopen(p,0); /* )x" */\n', "DLOPEN"],
+      ["re1.ts", "const re=/'/; dlopen(x);\n", "DLOPEN"],
+      ["re2.ts", "/[/*]/; process.env[k]; /* */\n", "DYNAMIC_ENV_KEY"],
       ["ts_comment.ts", "// x \\\nprocess.env[k];\n", "DYNAMIC_ENV_KEY"],
       ["b.cpp", "char*q=getenv(\nk);\n", "DYNAMIC_ENV_KEY"],
       ["c.cpp", "char*q=get\\\nenv(k);\n", "DYNAMIC_ENV_KEY"],

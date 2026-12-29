@@ -42,9 +42,9 @@ export interface CodebaseIntake {
   codebase_sha256: string;
 }
 
-const CPP_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx)$/i;
-const CPP_SRC_RE = /\.(c|cc|cpp|cxx|mm|cu|cppm|ixx)$/i;
-const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl|m|mm|cu|cuh|cppm|ixx|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sql|proto|json|ya?ml|toml)$/i;
+export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|m|mm|cu|cuh|cppm|ixx)$/i;
+const CPP_SRC_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|mm|cu|cppm|ixx)$/i;
+export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|m|mm|cu|cuh|cppm|ixx|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml)$/i;
 
 async function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
   const r = await spawnIsolatedGroup(cmd, args, {
