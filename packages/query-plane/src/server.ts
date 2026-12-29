@@ -117,7 +117,7 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
       return respond(await errorResult(deps, 403, "FORBIDDEN_ORIGIN", "Origin header must be absent or a loopback origin"));
     }
     const notAllowed = async (allow: string) =>
-      respond(await errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${path}`), { Allow: allow });
+      respond(await errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${clipPath(path)}`), { Allow: allow });
 
     if (path === "/healthz") {
       if (method !== "GET") return notAllowed("GET");

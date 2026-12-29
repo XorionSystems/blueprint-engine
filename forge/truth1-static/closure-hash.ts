@@ -161,6 +161,7 @@ const VALUE_FLAGS = new Set([
   "-D",
   "-U",
   "-I",
+  "-F",
   "-isystem",
   "-iquote",
   "-idirafter",
@@ -168,6 +169,8 @@ const VALUE_FLAGS = new Set([
   "-imacros",
   "-isysroot",
   "--sysroot",
+  "-ivfsoverlay",
+  "-resource-dir",
   "-target",
   "-x",
   "-Xclang",
@@ -175,9 +178,10 @@ const VALUE_FLAGS = new Set([
 
 /** Flags that affect semantics/ABI (including -O* for __OPTIMIZE__ and -Wl,* symbol visibility). */
 function isRelevantJoined(a: string): boolean {
-  if (a.startsWith("-D") || a.startsWith("-U") || a.startsWith("-I")) return true;
+  if (a.startsWith("-D") || a.startsWith("-U") || a.startsWith("-I") || a.startsWith("-F")) return true;
   if (a.startsWith("-isystem") || a.startsWith("-iquote") || a.startsWith("-idirafter")) return true;
   if (a.startsWith("-std=") || a.startsWith("-stdlib=") || a.startsWith("-isysroot") || a.startsWith("--sysroot")) return true;
+  if (a.startsWith("-ivfsoverlay") || a.startsWith("-resource-dir")) return true;
   if (a.startsWith("--target=") || a.startsWith("-m") || a.startsWith("-x")) return true;
   if (/^-O([0123szg]|fast)?$/.test(a)) return true;
   if (a.startsWith("-Wl,") || a.startsWith("-Wp,-D") || a.startsWith("-Wp,-U")) return true;
@@ -210,6 +214,17 @@ export function normalizeArgv(expanded: readonly string[]): NormalizedArgv {
     if (a === "-include-pch" || a.startsWith("-include-pch=")) {
       const v = a === "-include-pch" ? (expanded[++i] ?? "") : a.slice("-include-pch=".length);
       problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `-include-pch ${v}`.trim() });
+      continue;
+    }
+    if (a === "-Xclang" && (expanded[i + 1] === "-include-pch" || expanded[i + 1]?.startsWith("-include-pch="))) {
+      const sub = expanded[++i]!;
+      const v =
+        sub === "-include-pch"
+          ? expanded[i + 1] === "-Xclang"
+            ? ((i += 2), expanded[i] ?? "")
+            : (expanded[++i] ?? "")
+          : sub.slice("-include-pch=".length);
+      problems.push({ reason: "PCH_FLAG_UNSUPPORTED", file: v, line: 0, evidence: `-Xclang ${sub} ${v}`.trim() });
       continue;
     }
     if (a === "-include" || a === "-imacros") {
@@ -361,7 +376,7 @@ export function stripCommentsAndStrings(src: string, keepStrings = false): strin
   return out;
 }
 
-const MACRO_INCLUDE_RE = /^\s*#\s*(?:include|include_next|import)\s+(?![<"])\S/;
+const MACRO_INCLUDE_RE = /^\s*(?:#|%:)\s*(?:include|include_next|import|embed)\s+(?![<"])\S/;
 const DL_RES: Array<[IncompleteReason, RegExp]> = [
   ["DLOPEN", /\b(?:dlopen|dlmopen)\s*\(/g],
   ["DLSYM", /\b(?:dlsym|dlvsym)\s*\(/g],

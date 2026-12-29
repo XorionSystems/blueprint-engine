@@ -409,7 +409,7 @@ export async function runScipClang(
     maxOutputBytes: MAX_SUBPROCESS_BUFFER_BYTES,
   });
   if (r.errorCode || r.timedOut || r.exitCode !== 0) {
-    const detail = (r.stderr || r.errorCode || (r.timedOut ? "TIMEOUT" : `exit ${r.exitCode}`)).slice(0, 500);
+    const detail = scrubClangStderr(r.stderr || r.errorCode || (r.timedOut ? "TIMEOUT" : `exit ${r.exitCode}`), root).slice(0, 500);
     return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail };
   }
   return { status: "SCIP_CLANG_OK", precision_tier: "COMPILER_EXACT", index_path: indexPath };
@@ -515,7 +515,7 @@ export function isAllowedClangBinary(bin: string): boolean {
 
 export const DEFAULT_ALLOWED_SYSROOTS: readonly string[] = [
   "/Library/Developer/CommandLineTools", "/Applications/Xcode.app", "/usr/include",
-  "/usr/local/include", "/opt/homebrew/include", "/usr/lib/clang", "/usr/lib/gcc", "/lib",
+  "/usr/local/include", "/opt/homebrew/include", "/opt/homebrew/Cellar", "/usr/lib/clang", "/usr/lib/gcc", "/lib",
 ];
 const clangMetaCache = new Map<string, Promise<{ version: string; sysroots: string[] }>>();
 
@@ -532,33 +532,42 @@ function getClangMeta(clang: string): Promise<{ version: string; sysroots: strin
   return p;
 }
 
-function safeRealpath(p: string): string {
-  let cur = resolve(p);
-  for (let hop = 0; hop < 16; hop++) {
-    try { return realpathSync(cur); } catch {
-      try { if (lstatSync(cur).isSymbolicLink()) { cur = resolve(dirname(cur), readlinkSync(cur)); continue; } } catch { /* missing leaf */ }
-      const tail: string[] = [];
-      for (let q = cur; q !== dirname(q); q = dirname(q)) {
-        tail.unshift(basename(q));
-        try { return resolve(realpathSync(dirname(q)), ...tail); } catch { /* walk up */ }
+/** POSIX left-to-right path resolution: expands symlinks BEFORE collapsing `..` (SUB-15). */
+function safeRealpath(p: string, cwd?: string): string {
+  if (p.includes("\0")) return `\0UNSAFE:${p}`;
+  const start = isAbsolute(p) ? "/" : cwd ? safeRealpath(cwd) : safeRealpath(process.cwd());
+  if (start.startsWith("\0")) return start;
+  const queue = p.split("/").filter((s) => s.length > 0 && s !== ".");
+  let cur = start, hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === "..") { cur = dirname(cur); continue; }
+    const next = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+    try {
+      if (lstatSync(next).isSymbolicLink()) {
+        if (++hops > 40) return `\0SYMLINK_LOOP:${next}`;
+        const target = readlinkSync(next);
+        if (isAbsolute(target)) cur = "/";
+        queue.unshift(...target.split("/").filter((s) => s.length > 0 && s !== "."));
+        continue;
       }
-      return cur;
-    }
+    } catch { /* missing leaf or unreadable dir: keep literal resolved prefix */ }
+    cur = next;
   }
   return cur;
 }
 
-const isInsideRoot = (c: string, r: string): boolean => c === r || c.startsWith(r.endsWith("/") ? r : `${r}/`);
+const isInsideRoot = (c: string, r: string): boolean => !c.startsWith("\0") && (c === r || c.startsWith(r.endsWith("/") ? r : `${r}/`));
 
 /** Post-clang realpath confinement (SUB-15): rejects paths escaping projectRoot and allowedSysroots. */
 export function confineResolvedPaths(
   paths: readonly string[], projectRoot: string, allowedSysroots: readonly string[] = DEFAULT_ALLOWED_SYSROOTS, cwd?: string,
 ): { ok: boolean; escaped: string[] } {
-  const realRoot = safeRealpath(projectRoot), realSys = allowedSysroots.map(safeRealpath), base = cwd ?? projectRoot;
+  const realRoot = safeRealpath(projectRoot), realSys = allowedSysroots.map((s) => safeRealpath(s)), base = cwd ?? projectRoot;
   const escaped = new Set<string>();
   for (const p of paths) {
     if (!p) continue;
-    const real = safeRealpath(isAbsolute(p) ? p : resolve(base, p));
+    const real = safeRealpath(p, base);
     if (!isInsideRoot(real, realRoot) && !realSys.some((s) => isInsideRoot(real, s))) escaped.add(real);
   }
   return { ok: escaped.size === 0, escaped: [...escaped] };
@@ -567,34 +576,45 @@ export function confineResolvedPaths(
 /** Scrub clang stderr (S17-05): strip source excerpts/carets and redact host paths outside projectRoot. */
 export function scrubClangStderr(stderr: string, projectRoot: string, allowedSysroots: readonly string[] = []): string {
   if (!stderr) return "";
-  const realRoot = safeRealpath(projectRoot), realSys = allowedSysroots.map(safeRealpath);
-  const okPath = (p: string) => { const r = safeRealpath(isAbsolute(p) ? p : resolve(projectRoot, p)); return isInsideRoot(r, realRoot) || realSys.some((s) => isInsideRoot(r, s)); };
+  const realRoot = safeRealpath(projectRoot), realSys = allowedSysroots.map((s) => safeRealpath(s));
+  const okPath = (p: string) => { const r = safeRealpath(p, projectRoot); return isInsideRoot(r, realRoot) || realSys.some((s) => isInsideRoot(r, s)); };
   const out: string[] = [];
   for (const line of stderr.split("\n")) {
     if (/^\s*\d*\s*\|.*$/.test(line) || /^\s*[\^~]+(?:\s*[\^~]*)*\s*$/.test(line)) continue;
-    const loc = /^([^\s:]+):\d+(?::\d+)?:\s/.exec(line);
+    const loc = /^(.+?):\d+(?::\d+)?:\s/.exec(line);
     if (loc && !okPath(loc[1]!)) { out.push("[REDACTED_HOST_PATH]: diagnostic redacted"); continue; }
-    out.push(line.replace(/(?<![A-Za-z0-9_.:/])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")));
+    out.push(line.replace(/(?<![A-Za-z0-9_./])\/[A-Za-z0-9_.+-][^\s:'"<>|()[\],;]*/g, (m) => (okPath(m) ? m : "[REDACTED_HOST_PATH]")));
   }
   return out.join("\n");
 }
 
-/** Parse `clang++ -MM` output (`a.o: a.cpp b.h \`) into the dependency list (excluding the TU itself). */
+/** Parse `clang++ -M/-MM` output, faithfully unescaping Clang Make sequences (`\ `, `\#`, `$$`, `\\`). */
 export function parseMakeDeps(out: string): string[] {
   const flat = out.replace(/\\\r?\n/g, " ");
-  const idx = flat.indexOf(": ");
-  const rhs = idx >= 0 ? flat.slice(idx + 2) : flat;
+  let colon = -1;
+  for (let i = 0; i < flat.length; i++) {
+    if (flat[i] === "\\") { i++; continue; }
+    if (flat[i] === ":" && (i + 1 === flat.length || /\s/.test(flat[i + 1]!))) { colon = i; break; }
+  }
+  const rhs = colon >= 0 ? flat.slice(colon + 1) : flat;
   const deps: string[] = [];
   let cur = "";
-  for (let i = 0; i < rhs.length; i++) {
+  for (let i = 0; i < rhs.length; ) {
     const c = rhs[i]!;
-    if (c === "\\" && rhs[i + 1] === " ") {
-      cur += " ";
-      i++;
+    if (c === "\\") {
+      let bs = 0;
+      while (rhs[i + bs] === "\\") bs++;
+      const after = rhs[i + bs];
+      if (after === " " || after === "#" || after === "\t") {
+        cur += "\\".repeat(Math.floor(bs / 2));
+        if (bs % 2 === 1) { cur += after; i += bs + 1; } else { i += bs; }
+      } else { cur += "\\".repeat(bs); i += bs; }
+    } else if (c === "$" && rhs[i + 1] === "$") {
+      cur += "$"; i += 2;
     } else if (/\s/.test(c)) {
       if (cur) deps.push(cur);
-      cur = "";
-    } else cur += c;
+      cur = ""; i++;
+    } else { cur += c; i++; }
   }
   if (cur) deps.push(cur);
   return deps.slice(1);
@@ -731,7 +751,6 @@ export function checkCacheLines(records: readonly ExtractedRecord[], targets: Ca
 export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtraction> {
   const clang = opts.clang ?? "clang++";
   const baseDir = opts.cwd ?? process.cwd();
-  const file = resolve(baseDir, opts.file);
   const projectRoot = resolve(opts.projectRoot ?? baseDir);
   const timeout = opts.timeoutMs ?? DEFAULT_SUBPROCESS_TIMEOUT_MS;
 
@@ -742,7 +761,8 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   });
 
   if (!isAllowedClangBinary(clang)) return failClosed(`DISALLOWED_COMPILER_BINARY: ${clang}`);
-  if (!confineResolvedPaths([file], projectRoot, [], baseDir).ok) return failClosed("UNSAFE_INCLUDE_OR_EMBED: source file escapes projectRoot");
+  if (!confineResolvedPaths([opts.file], projectRoot, [], baseDir).ok) return failClosed("UNSAFE_INCLUDE_OR_EMBED: source file escapes projectRoot");
+  const file = safeRealpath(opts.file, baseDir);
 
   const meta = await getClangMeta(clang);
   const sysroots = opts.allowedSysroots ?? [...DEFAULT_ALLOWED_SYSROOTS, ...meta.sysroots];
@@ -752,15 +772,17 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
 
   // Confinement preflight via compiler preprocessor (-M -MG -H) BEFORE running AST dump (SUB-15 + S17-05)
   const pre = await run(["-M", "-MG", "-H"]);
-  if (pre.errorCode || pre.timedOut) return failClosed(pre.errorCode ?? "M_TIMEOUT", pre.exitCode, meta.version);
+  if (pre.errorCode || pre.timedOut || pre.stdoutTruncated || pre.stderrTruncated) return failClosed(pre.stdoutTruncated || pre.stderrTruncated ? "M_OUTPUT_TRUNCATED" : (pre.errorCode ?? "M_TIMEOUT"), pre.exitCode, meta.version);
   const hPaths = [...pre.stderr.matchAll(/^\.+\s+(.+)$/gm)].map((m) => m[1]!.trim());
-  const missAbs = [...pre.stderr.matchAll(/^(?:(.+?):\d+:\d+:\s+)?fatal error:\s*'([^']+)'\s*file not found/gm)].map((m) =>
-    isAbsolute(m[2]!) ? m[2]! : resolve(m[1] ? dirname(resolve(baseDir, m[1])) : dirname(file), m[2]!),
-  );
+  const missAbs = [...pre.stderr.matchAll(/^(?:(.+?):\d+:\d+:\s+)?fatal error:\s*'([^']+)'\s*file not found/gm)].map((m) => {
+    const incDir = m[1] ? dirname(safeRealpath(m[1], baseDir)) : dirname(file);
+    return isAbsolute(m[2]!) ? m[2]! : `${incDir}/${m[2]!}`;
+  });
   const depCheck = confineResolvedPaths([...parseMakeDeps(pre.stdout), ...hPaths, ...missAbs], projectRoot, sysroots, baseDir);
   if (!depCheck.ok) return failClosed(`UNSAFE_INCLUDE_OR_EMBED: ${depCheck.escaped.length} path(s) escaped projectRoot/allowedSysroots`, pre.exitCode, meta.version);
 
   const [mm, ast, neg] = await Promise.all([run(["-MM"]), run(["-fsyntax-only", "-Xclang", "-ast-dump=json"]), run(["-fsyntax-only", "-H", "-v"])]);
+  if (mm.stdoutTruncated || ast.stdoutTruncated) return failClosed("CLANG_OUTPUT_TRUNCATED", ast.exitCode, meta.version);
   const mmDeps = !mm.errorCode && !mm.timedOut && mm.exitCode === 0 ? parseMakeDeps(mm.stdout) : [];
   if (!confineResolvedPaths(mmDeps, projectRoot, sysroots, baseDir).ok) return failClosed("UNSAFE_INCLUDE_OR_EMBED: dependency escaped projectRoot/allowedSysroots", mm.exitCode, meta.version);
 

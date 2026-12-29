@@ -167,7 +167,7 @@ export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: strin
   }
 }
 
-const UNSAFE_WAL_FS_RE = /^(virtiofs|nfs|nfs4|smbfs|cifs|9p|afpfs|fuse\.sshfs|webdav)$/i;
+const UNSAFE_WAL_FS_RE = /^(virtiofs|nfs|nfs4|smbfs|cifs|9p|afpfs|fuse(?:\.[^\s]+)?|webdav|vboxsf|fakeowner|prl_fs|vmhgfs|ceph)$/i;
 
 function detectFilesystemType(path: string): string {
   try {
@@ -194,10 +194,13 @@ export interface SqliteSafetyAudit {
 
 /** W3E-06: Readonly SQLite safety audit (bounded FK orphan check, WAL starvation, unsafe WAL FS). */
 export function auditSqliteSafety(
-  dbPath: string, opts: { maxFkOrphans?: number; maxWalBytes?: number; filesystemType?: string } = {},
+  dbPath: string, opts: { maxFkOrphans?: number; maxWalBytes?: number; maxFkScanBytes?: number; filesystemType?: string } = {},
 ): SqliteSafetyAudit {
   if (!existsSync(dbPath)) throw new Error(`SQLITE_NOT_FOUND: ${dbPath}`);
-  const maxOrphans = Math.max(0, opts.maxFkOrphans ?? 100), maxWalBytes = opts.maxWalBytes ?? 64 * 1024 * 1024;
+  const maxOrphans = Number.isFinite(opts.maxFkOrphans) ? Math.max(0, Math.floor(opts.maxFkOrphans!)) : 100;
+  const maxWalBytes = Number.isFinite(opts.maxWalBytes) ? Math.max(0, Math.floor(opts.maxWalBytes!)) : 64 * 1024 * 1024;
+  const maxFkScanBytes = Number.isFinite(opts.maxFkScanBytes) ? Math.max(0, Math.floor(opts.maxFkScanBytes!)) : 256 * 1024 * 1024;
+  const dbBytes = statSync(dbPath).size;
   const wal_bytes = existsSync(`${dbPath}-wal`) ? statSync(`${dbPath}-wal`).size : 0;
   const filesystem_type = (opts.filesystemType ?? detectFilesystemType(dbPath)).trim() || "unknown";
   const db = new Database(dbPath, { readonly: true });
@@ -206,12 +209,16 @@ export function auditSqliteSafety(
     const journal_mode = String((db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode);
     const fk_orphan_sample: SqliteSafetyAudit["fk_orphan_sample"] = [];
     let fk_orphans_found = 0, fk_orphans_truncated = false;
-    for (const r of db.query("PRAGMA foreign_key_check").iterate() as Iterable<{ table: string; rowid: number | null; parent: string; fkid: number }>) {
-      if (fk_orphans_found >= maxOrphans) { fk_orphans_truncated = true; break; }
-      fk_orphans_found++;
-      if (fk_orphan_sample.length < 20) fk_orphan_sample.push({ table: r.table, rowid: r.rowid ?? null, parent: r.parent, fkid: r.fkid });
+    const fkScanSkipped = dbBytes > maxFkScanBytes;
+    if (!fkScanSkipped) {
+      for (const r of db.query("PRAGMA foreign_key_check").iterate() as Iterable<{ table: string; rowid: number | null; parent: string; fkid: number }>) {
+        if (fk_orphans_found >= maxOrphans) { fk_orphans_truncated = true; break; }
+        fk_orphans_found++;
+        if (fk_orphan_sample.length < 20) fk_orphan_sample.push({ table: r.table, rowid: r.rowid ?? null, parent: r.parent, fkid: r.fkid });
+      }
     }
     const flags = [
+      ...(fkScanSkipped ? ["SQLITE_FK_CHECK_SKIPPED_OVERSIZED"] : []),
       ...(fk_orphans_found > 0 || fk_orphans_truncated ? ["SQLITE_FK_ORPHANS_FOUND"] : []),
       ...(wal_bytes > maxWalBytes ? ["WAL_CHECKPOINT_STARVATION"] : []),
       ...(journal_mode.toLowerCase() === "wal" && UNSAFE_WAL_FS_RE.test(filesystem_type) ? ["UNSAFE_SQLITE_WAL_FILESYSTEM"] : []),
@@ -236,16 +243,22 @@ export interface MigrationDirResult {
   duplicate_prefixes: Array<{ prefix: number; files: string[] }>;
   non_numeric: string[];
   gaps: number[];
+  gaps_truncated?: boolean;
   lexical_order_mismatch: boolean;
   flags: string[];
   migrations_sha256: string;
 }
 
+const MAX_MIGRATION_GAPS = 256;
+
 export function ingestMigrationDir(dirPath: string): MigrationDirResult {
-  const names = readdirSync(dirPath).filter((n) => n.endsWith(".sql"));
+  const entries = readdirSync(dirPath, { withFileTypes: true }).filter((e) => e.name.endsWith(".sql"));
+  const symlinked = entries.filter((e) => e.isSymbolicLink()).map((e) => e.name).sort(cmp);
+  const names = entries.filter((e) => !e.isSymbolicLink() && e.isFile()).map((e) => e.name);
   const parsed = names.map((file) => {
     const m = /^(\d+)(?:[_\-.]|$)/.exec(file);
-    return { file, prefix: m ? Number(m[1]) : null };
+    const n = m ? Number(m[1]) : Number.NaN;
+    return { file, prefix: Number.isSafeInteger(n) ? n : null };
   });
   const numeric = parsed.filter((p) => p.prefix !== null) as Array<{ file: string; prefix: number }>;
   numeric.sort((a, b) => a.prefix - b.prefix || cmp(a.file, b.file));
@@ -257,8 +270,18 @@ export function ingestMigrationDir(dirPath: string): MigrationDirResult {
   for (const p of numeric) byPrefix.set(p.prefix, [...(byPrefix.get(p.prefix) ?? []), p.file]);
   const duplicate_prefixes = [...byPrefix.entries()].filter(([, f]) => f.length > 1).map(([prefix, files]) => ({ prefix, files }));
   const gaps: number[] = [];
+  let gaps_truncated = false;
   const uniq = [...byPrefix.keys()];
-  for (let i = 1; i < uniq.length; i++) for (let n = uniq[i - 1]! + 1; n < uniq[i]!; n++) gaps.push(n);
+  for (let i = 1; i < uniq.length; i++) {
+    const prev = uniq[i - 1]!, next = uniq[i]!;
+    const rem = MAX_MIGRATION_GAPS - gaps.length;
+    if (next - prev - 1 > rem) {
+      for (let n = prev + 1; n < prev + 1 + rem; n++) gaps.push(n);
+      gaps_truncated = true;
+      break;
+    }
+    for (let n = prev + 1; n < next; n++) gaps.push(n);
+  }
 
   let chain = sha256Hex("bp-ingest-migrations/1");
   const files: MigrationFile[] = [];
@@ -272,8 +295,10 @@ export function ingestMigrationDir(dirPath: string): MigrationDirResult {
     ...(duplicate_prefixes.length ? ["MIGRATION_DUPLICATE_PREFIX"] : []),
     ...(non_numeric.length ? ["MIGRATION_NON_NUMERIC_PREFIX"] : []),
     ...(lexical_order_mismatch ? ["MIGRATION_LEXICAL_ORDER_MISMATCH"] : []),
+    ...(gaps_truncated ? ["MIGRATION_GAP_OVERFLOW"] : []),
+    ...(symlinked.length ? ["MIGRATION_SYMLINK_REJECTED"] : []),
   ];
   const dir_name = dirPath.replace(/\/+$/, "").split("/").pop() ?? dirPath;
   const body = { files, duplicate_prefixes, non_numeric, gaps, lexical_order_mismatch };
-  return { kind: "migrations", dir_name, ...body, flags, migrations_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-mig/1", ...body })) };
+  return { kind: "migrations", dir_name, ...body, ...(gaps_truncated ? { gaps_truncated } : {}), flags, migrations_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-mig/1", ...body })) };
 }

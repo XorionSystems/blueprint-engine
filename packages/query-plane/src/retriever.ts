@@ -52,6 +52,10 @@ export class VectorDimensionError extends Error {
   }
 }
 
+export class FactIndexSkewError extends Error {
+  readonly code = "FACT_INDEX_SKEW" as const;
+}
+
 export function cosine(a: ReadonlyArray<number>, b: ReadonlyArray<number>): number {
   if (a.length !== b.length) throw new VectorDimensionError(a.length, b.length);
   let ma = 0;
@@ -117,7 +121,7 @@ export interface BlastRadiusResult {
 
 export interface QueryRetrieverPort {
   readonly overlay: OverlayReaderAsync;
-  getDocument(nodeId: string): Promise<ContractDocument | undefined>;
+  getDocument(nodeId: string, opts?: { cursor?: OverlayCursor; liveSeq?: number }): Promise<ContractDocument | undefined>;
   search(query: string, opts?: SearchOptions): Promise<SearchResult | { ok: false; code: string; detail: string }>;
   blastRadius(rootId: string, opts?: { maxDepth?: number; pin?: OverlayCursor }): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }>;
 }
@@ -131,9 +135,17 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     this.factIndex = factIndex;
   }
 
-  async getDocument(nodeId: string): Promise<ContractDocument | undefined> {
+  async getDocument(nodeId: string, opts?: { cursor?: OverlayCursor; liveSeq?: number }): Promise<ContractDocument | undefined> {
+    const liveCur = opts?.cursor && opts.liveSeq !== undefined ? null : await this.overlay.getCursor();
+    const expectedCur = opts?.cursor ?? liveCur!;
+    const liveSeq = opts?.liveSeq ?? liveCur!.logical_seq;
+    const wm = await this.factIndex.verifyWatermark(expectedCur, undefined, { maxOverlaySeq: liveSeq });
+    if (!wm.ok) throw new FactIndexSkewError(wm.detail);
     const [fact, ov] = await Promise.all([this.factIndex.getNode(nodeId), this.overlay.getNode(nodeId)]);
     if (!fact) return undefined;
+    if (ov && ov.dep_closure_sha !== fact.dep_closure_sha) {
+      throw new FactIndexSkewError(`dep_closure_sha mismatch for ${nodeId}`);
+    }
     return {
       node_id: fact.logical_node_id,
       text: `${fact.symbol_name} ${fact.summary_text}`,

@@ -62,18 +62,30 @@ describe("Phase 5 Gauntlet — Security & Adversarial Corpus (Live PG16 + HMAC N
         "ingester",
       );
       const cur = await overlay.getCursor();
-      await factIdx.upsertNode(
-        { snapshot_id: `snap-${nodeId}`, repo_id: "r", git_commit_sha: "abc", tree_sha: "t1", overlay_cursor: cur },
-        {
-          logical_node_id: nodeId,
-          file_path: "src/pay.ts",
-          symbol_name: nodeId,
-          dep_closure_sha: "cl-abc",
-          ir_schema_version: "1.0.0",
-          canonical_sha256: `sha256:${"d".repeat(64)}`,
-          summary_text: "Sensitive payment module",
-          handles: { abi: "bp://handle/sec/abi" },
-        },
+      await factIdx.rebuildFromSnapshots(
+        [
+          {
+            snapshot_id: `snap-${nodeId}`,
+            repo_id: "r",
+            git_commit_sha: "abc",
+            tree_sha: "t1",
+            overlay_cursor: cur,
+            nodes: [
+              {
+                logical_node_id: nodeId,
+                file_path: "src/pay.ts",
+                symbol_name: nodeId,
+                dep_closure_sha: "cl-abc",
+                ir_schema_version: "1.0.0",
+                canonical_sha256: `sha256:${"d".repeat(64)}`,
+                summary_text: "Sensitive payment module",
+                handles: { abi: "bp://handle/sec/abi" },
+              },
+            ],
+            edges: [],
+          },
+        ],
+        { overlayCursor: cur },
       );
 
       const retriever = new PgQueryRetriever(overlay, factIdx);

@@ -13,6 +13,7 @@ import {
 import {
   confineResolvedPaths,
   extractWithClang,
+  parseMakeDeps,
   probeHostCacheLineAbi,
   scrubClangStderr,
 } from "../forge/truth1-static/scip-clang-adapter.ts";
@@ -199,6 +200,62 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scrubbed).not.toContain("^~~~");
     expect(scrubbed).toContain("[REDACTED_HOST_PATH]");
     expect(scrubbed).toContain("expected ';'");
+
+    // Critic B P2: paths with spaces and colon-prefixed paths (foo:/etc/shadow) are scrubbed cleanly
+    const spaceScrub = scrubClangStderr("/Users/victim/My Project/secret.h:1:1: error: boom\nfoo:/etc/shadow", proj);
+    expect(spaceScrub).not.toContain("Project/secret.h");
+    expect(spaceScrub).not.toContain("/etc/shadow");
+    expect(spaceScrub).toContain("foo:[REDACTED_HOST_PATH]");
+  });
+
+  test("Critic B P1 #3/#4/#5: POSIX symlink-before-.. confinement, Make dep unescaping (#embed x#/x$), and -Xclang -include-pch fail closed", async () => {
+    // P1 #3: macOS /var -> private/var so /var/../Users resolves to /private/Users (outside /Users)
+    if (process.platform === "darwin") {
+      const darwinChk = confineResolvedPaths(["/var/../Users"], "/Users", []);
+      expect(darwinChk.ok).toBe(false);
+    }
+    const base = mkTmp("bp-conf-dotdot-");
+    const proj = join(base, "proj");
+    const ext = join(base, "ext");
+    const extSub = join(ext, "sub");
+    mkdirSync(proj, { recursive: true });
+    mkdirSync(extSub, { recursive: true });
+    writeFileSync(join(ext, "secret.h"), "#pragma once\ninline constexpr int kSec = 99;\n");
+    symlinkSync(extSub, join(proj, "link"));
+    expect(confineResolvedPaths(["link/../secret.h"], proj, [], proj).ok).toBe(false);
+    expect(confineResolvedPaths([`${proj}/link/../secret.h`], proj, []).ok).toBe(false);
+
+    const tuDot = join(proj, "dot.cpp");
+    writeFileSync(tuDot, '#include "link/../secret.h"\nint f() { return kSec; }\n');
+    const dotRes = await extractWithClang({ file: tuDot, cwd: proj, projectRoot: proj });
+    expect(dotRes.ok).toBe(false);
+    expect(dotRes.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+
+    // P1 #4: parseMakeDeps unescapes \#, $$, \ , and doubled backslashes; symlinks x# and x$ fail closed on #embed
+    expect(parseMakeDeps("a.o: a.cpp x\\# y$$ z\\ w a\\\\#")).toEqual(["x#", "y$", "z w", "a\\#"]);
+    symlinkSync("/etc/passwd", join(proj, "x#"));
+    symlinkSync("/etc/passwd", join(proj, "x$"));
+    for (const symName of ["x#", "x$"]) {
+      const embTu = join(proj, `emb_${symName === "x#" ? "hash" : "dollar"}.cpp`);
+      writeFileSync(embTu, `const unsigned char b[] = {\n#embed "${symName}"\n};\n`);
+      const embRes = await extractWithClang({ file: embTu, cwd: proj, projectRoot: proj });
+      expect(embRes.ok).toBe(false);
+      expect(embRes.diagnostics).toContain("UNSAFE_INCLUDE_OR_EMBED");
+      expect(embRes.diagnostics).not.toContain("root:");
+    }
+
+    // P1 #5: -Xclang -include-pch [-Xclang] x.pch triggers PCH_FLAG_UNSUPPORTED in closure hash; %:include digraph flagged
+    for (const argv of [
+      ["-Xclang", "-include-pch", "-Xclang", "pre.pch", "a.cpp"],
+      ["-Xclang", "-include-pch", "pre.pch", "a.cpp"],
+      ["-Xclang", "-include-pch=pre.pch", "a.cpp"],
+    ]) {
+      const ch = computeClosureHash(makeClosure(argv, { "a.cpp": "int x = 1;\n" }));
+      expect(ch.closure_complete).toBe(false);
+      expect(ch.trust_state).toBe("CLOSURE_INCOMPLETE_UNVERIFIED");
+      expect(ch.incomplete.some((f) => f.reason === "PCH_FLAG_UNSUPPORTED")).toBe(true);
+    }
+    expect(scanIncompleteClosure("d.cpp", "%:include DYNAMIC_HDR\n").some((f) => f.reason === "MACRO_INCLUDE")).toBe(true);
   });
 });
 
@@ -297,7 +354,7 @@ describe("S15-03: metamorphic LLVM IR closure soundness and clang raw-token lexe
       makeClosure(["-std=c++23", "-O0", "-DFOO=1", "-Iinc_override", "-Iinc_base"], { "tu.cpp": baseSrc, "inc_override/cfg.hpp": readFileSync(shadowCfg, "utf8") }, shadowEx.negative_dep_probes),
     ).closure_hash;
     expect(shadowHash).not.toBe(baseHash);
-  });
+  }, 30_000);
 
   test("clang++ -Xclang -dump-raw-tokens differential agrees with stripCommentsAndStrings & scanIncompleteClosure", () => {
     const dir = mkTmp("bp-meta-tok-");

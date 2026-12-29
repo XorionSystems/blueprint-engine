@@ -25,8 +25,8 @@ describe("Live Postgres 16 Dual-Plane (PgOverlayStore + PgFactIndex)", () => {
 
   beforeAll(async () => {
     const adminOverlay = new SQL(OVERLAY_URL);
-    await adminOverlay`TRUNCATE TABLE decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
-    await adminOverlay`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid() WHERE id = 1`;
+    await adminOverlay`TRUNCATE TABLE bp_ledger, bp_ops_job, decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
+    await adminOverlay`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid(), pg_timeline_id = (SELECT timeline_id FROM pg_control_checkpoint()), db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) WHERE id = 1`;
     await adminOverlay.close();
 
     overlay = new PgOverlayStore({ connectionUrl: OVERLAY_URL });

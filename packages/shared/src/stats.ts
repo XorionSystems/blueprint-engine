@@ -115,11 +115,12 @@ export function evaluatePairedRegressionGate(params: {
   seed?: number;
 }): { status: "PASS" | "FAIL" | "INCONCLUSIVE"; p_value?: number; ratio?: number; ci95?: [number, number]; reason: string } {
   const iters = params.iterations ?? 2000;
-  if (!Number.isFinite(params.budget) || params.budget < 0) return { status: "INCONCLUSIVE", reason: "invalid budget (must be finite >= 0)" };
+  const alpha = params.alpha ?? 0.05;
+  if (!Number.isFinite(params.budget) || params.budget < 0 || params.budget > 100) return { status: "INCONCLUSIVE", reason: "invalid budget (must be finite in [0, 100])" };
+  if (!Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) return { status: "INCONCLUSIVE", reason: "invalid alpha (must be finite in (0, 1))" };
   if (!Number.isInteger(iters) || iters < 200) return { status: "INCONCLUSIVE", reason: "bootstrapIterations must be integer >= 200" };
   const okArr = (xs: readonly number[]) => xs.length >= 5 && xs.every((x) => Number.isFinite(x) && x > 0);
   if (!okArr(params.baseline) || !okArr(params.candidate)) return { status: "INCONCLUSIVE", reason: "need >=5 positive finite samples per side" };
-  const alpha = params.alpha ?? 0.05;
   const p_value = mannWhitneyGreater(params.candidate, params.baseline);
   const ratio = median(params.candidate) / median(params.baseline);
   const ci95 = bootstrapMedianRatioCI(params.candidate, params.baseline, iters, params.seed ?? 1);

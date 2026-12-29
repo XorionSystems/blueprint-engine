@@ -27,7 +27,7 @@ export interface RepoFileEntry {
 }
 export interface ExcludedFile {
   path: string;
-  reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE" | "SYMLINK" | "LFS_POINTER" | "BIDI_PATH" | "CASE_COLLISION";
+  reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE" | "SYMLINK" | "LFS_POINTER" | "BIDI_PATH" | "CASE_COLLISION" | "UNSAFE_PATH";
   size: number;
 }
 export interface LockfileEntry {
@@ -48,8 +48,9 @@ export interface IngestedRepo {
   repo_sha256: string;
 }
 
-const SECRET_PATH = /(^|\/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|id_rsa|id_ed25519|[^/]+\.(pem|key|p12|pfx))$/i;
+const SECRET_PATH = /(^|\/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|\.npmrc|\.netrc|id_rsa|id_ed25519|id_ecdsa|[^/]+\.(pem|key|p12|pfx|jks|p8))$/i;
 const LFS_POINTER_PREFIX = Buffer.from("version https://git-lfs.github.com/spec/v1\n");
+const isUnsafeTreePath = (p: string): boolean => !p || p.startsWith("/") || p.includes("\\") || p.includes("\0") || p.split("/").some((s) => s === "" || s === "." || s === "..");
 
 async function git(repoRoot: string, args: string[], input?: Buffer): Promise<Buffer> {
   const safeArgs = [
@@ -74,29 +75,37 @@ async function git(repoRoot: string, args: string[], input?: Buffer): Promise<Bu
       LC_ALL: "C",
     },
   });
-  if (r.errorCode || r.timedOut || r.exitCode !== 0) {
-    throw new Error(`git ${args[0]} failed in ${repoRoot}: ${(r.stderr || r.errorCode || "timeout").trim().slice(0, 300)}`);
+  if (r.errorCode || r.timedOut || r.exitCode !== 0 || r.stdoutTruncated) {
+    const why = r.stdoutTruncated ? "output truncated (exceeded cap)" : (r.stderr || r.errorCode || "timeout").trim().slice(0, 300);
+    throw new Error(`git ${args[0]} failed in ${repoRoot}: ${why}`);
   }
   return r.stdoutBuf;
 }
 
+const CAT_FILE_BATCH_SIZE = 256;
+
 async function readBlobs(repoRoot: string, shas: string[]): Promise<Map<string, Buffer>> {
   const out = new Map<string, Buffer>();
   const unique = [...new Set(shas)];
-  if (unique.length === 0) return out;
-  const buf = await git(repoRoot, ["cat-file", "--batch"], Buffer.from(unique.join("\n") + "\n"));
-  let pos = 0;
-  while (pos < buf.length) {
-    const nl = buf.indexOf(0x0a, pos);
-    if (nl < 0) break;
-    const [sha, type, sizeStr] = buf.subarray(pos, nl).toString("utf8").split(" ");
-    if (type === "missing") {
-      pos = nl + 1;
-      continue;
+  for (let start = 0; start < unique.length; start += CAT_FILE_BATCH_SIZE) {
+    const chunk = unique.slice(start, start + CAT_FILE_BATCH_SIZE);
+    const buf = await git(repoRoot, ["cat-file", "--batch"], Buffer.from(chunk.join("\n") + "\n"));
+    let pos = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      if (nl < 0) throw new Error("GIT_CAT_FILE_TRUNCATED: missing batch header newline");
+      const [sha, type, sizeStr] = buf.subarray(pos, nl).toString("utf8").split(" ");
+      if (type === "missing") {
+        pos = nl + 1;
+        continue;
+      }
+      const size = Number(sizeStr);
+      if (!Number.isSafeInteger(size) || size < 0 || nl + 1 + size > buf.length) {
+        throw new Error(`GIT_CAT_FILE_TRUNCATED: blob ${sha ?? "?"} incomplete`);
+      }
+      out.set(sha!, buf.subarray(nl + 1, nl + 1 + size));
+      pos = nl + 1 + size + 1;
     }
-    const size = Number(sizeStr);
-    out.set(sha!, buf.subarray(nl + 1, nl + 1 + size));
-    pos = nl + 1 + size + 1;
   }
   return out;
 }
@@ -142,6 +151,7 @@ export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = 
   for (const r of rows) {
     if (r.mode === "160000") excluded.push({ path: r.path, reason: "SUBMODULE", size: 0 });
     else if (r.mode === "120000") excluded.push({ path: r.path, reason: "SYMLINK", size: r.size });
+    else if (isUnsafeTreePath(r.path)) excluded.push({ path: r.path, reason: "UNSAFE_PATH", size: r.size });
     else if (hasBidiOrControl(r.path)) excluded.push({ path: r.path, reason: "BIDI_PATH", size: r.size });
     else if ((foldCounts.get(r.path.normalize("NFC").toLowerCase()) ?? 0) > 1) excluded.push({ path: r.path, reason: "CASE_COLLISION", size: r.size });
     else if (SECRET_PATH.test(r.path)) excluded.push({ path: r.path, reason: "SECRET_PATH", size: r.size });
@@ -154,7 +164,8 @@ export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = 
   const lockfiles: LockfileEntry[] = [];
   const cache = new Map<string, Buffer>();
   for (const c of candidates) {
-    const body = blobs.get(c.blob) ?? Buffer.alloc(0);
+    const body = blobs.get(c.blob);
+    if (body === undefined) throw new Error(`GIT_BLOB_MISSING: ${c.path} (${c.blob})`);
     if (body.subarray(0, 8000).includes(0)) {
       excluded.push({ path: c.path, reason: "BINARY", size: c.size });
       continue;

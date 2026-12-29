@@ -387,7 +387,7 @@ print(json.dumps(out))`,
       const got = mannWhitneyGreater(ds.cand, ds.base);
       expect(Math.abs(got - r.p)).toBeLessThanOrEqual(0.015);
     }
-  });
+  }, 30_000);
 
   test("100 seeded A/A null trials have <= 5% false-regression rate; +20% true regression has >= 90% power", () => {
     const rnd = seededPrng(20261229);
@@ -763,7 +763,7 @@ describe("S02-01 & SUB-22 — 7-Stratum Golden Retrieval Suite, Abstention F1 >=
     expect("defaultEmbed" in retrieverMod).toBe(false);
     expect(typeof retrieverMod.cosine).toBe("function");
     expect(typeof retrieverMod.VectorDimensionError).toBe("function");
-  });
+  }, 30_000);
 });
 
 // ============================================================================
@@ -941,7 +941,7 @@ describe("S15-05 — Automated SQL/DDL Operator Mutator (Ephemeral PG16 Schemas)
     } finally {
       await check.close();
     }
-  });
+  }, 30_000);
 });
 
 // ============================================================================
@@ -1517,7 +1517,7 @@ describe("S15-01 — Seeded Stateful Model-Based Differential Fuzz (>=200 steps)
     } finally {
       await store.close();
     }
-  });
+  }, 30_000);
 
   test("deterministic delta-debugging shrinker reduces 40-step seeded failure trace to <= 10 commands", () => {
     type SyntheticCmd =

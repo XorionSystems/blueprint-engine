@@ -3,7 +3,7 @@ import type { OverlayCursor, OverlayNode, TrustState } from "../../overlay/src/t
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
 import { canonicalJson, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { evaluateReadContract, serializePrefixSafeEnvelope, validateEnvelopeJson, type CanonicalEnvelope, type OverrideAuthorization } from "./envelope.ts";
-import { resolveSnapshot, type ContractDocument, type QueryRetrieverPort } from "./retriever.ts";
+import { FactIndexSkewError, resolveSnapshot, type ContractDocument, type QueryRetrieverPort } from "./retriever.ts";
 
 export interface OverrideAuditEvent {
   kind: "GRANTED" | "REJECTED";
@@ -102,6 +102,7 @@ export function verifyOverrideToken(
   } catch {
     return { ok: false, reason: "BAD_TOKEN_PAYLOAD" };
   }
+  if (!claims || typeof claims !== "object" || Array.isArray(claims)) return { ok: false, reason: "BAD_TOKEN_PAYLOAD" };
   if (typeof claims.key_id !== "string" || !Object.hasOwn(keys, claims.key_id) || typeof claims.actor_id !== "string" || !IDENT.test(claims.actor_id) || typeof claims.nonce !== "string" || !IDENT.test(claims.nonce)) {
     return { ok: false, reason: "UNKNOWN_KEY_OR_CLAIMS" };
   }
@@ -245,7 +246,15 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
   if (snap.pinned && node.overlay_seq > snap.cursor.logical_seq) {
     return { done: await errorResult(deps, 412, "SNAPSHOT_NODE_ADVANCED", `node ${safeId(nodeId)} changed after pinned seq`, snap.cursor), cursor: snap.cursor, taintReasons: ["SNAPSHOT_NODE_ADVANCED"] };
   }
-  const doc = await deps.retriever.getDocument(nodeId);
+  let doc: ContractDocument | undefined;
+  try {
+    doc = await deps.retriever.getDocument(nodeId, { cursor: snap.cursor, liveSeq: snap.live_seq });
+  } catch (e) {
+    if (e instanceof FactIndexSkewError) {
+      return { done: await errorResult(deps, 503, "FACT_INDEX_SKEW", e.message, snap.cursor), cursor: snap.cursor, taintReasons: ["FACT_INDEX_SKEW"] };
+    }
+    throw e;
+  }
   if (needDoc && !doc) return { done: await errorResult(deps, 404, "NO_CONTRACT_DOCUMENT", `no contract document for ${safeId(nodeId)}`, snap.cursor), cursor: snap.cursor, taintReasons: [] };
 
   let authorized: OverrideAuthorization | undefined;
@@ -276,7 +285,7 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
   if (override && (overrideApplied || overrideRejected)) {
     const ev: OverrideAuditEvent = {
       kind: overrideApplied ? "GRANTED" : "REJECTED", node_id: nodeId, state: node.state,
-      actor_id: claims?.actor_id ?? override.actor_id, reason_code: override.reason_code, expires_at_ms: override.expires_at_ms,
+      actor_id: claims?.actor_id ?? "UNAUTHENTICATED", reason_code: override.reason_code, expires_at_ms: override.expires_at_ms,
       ...(claims ? { nonce: claims.nonce, key_id: claims.key_id } : {}), at_ms: nowMs,
     };
     if (overrideApplied && claims) {
@@ -366,7 +375,7 @@ async function opSearch(deps: QueryPlaneDeps, args: Args, ctx: RequestContext): 
   const lines: string[] = [], shaInput: string[] = [];
   for (let i = 0; i < res.hits.length; i++) {
     const h = res.hits[i]!;
-    const doc = await deps.retriever.getDocument(h.node_id);
+    const doc = await deps.retriever.getDocument(h.node_id, { cursor: res.cursor });
     if (SEVERITY.indexOf(h.state) > SEVERITY.indexOf(worst)) worst = h.state;
     for (const f of taintFlagsFor(h.state, doc, h.node)) taint.add(f);
     for (const r of [...(doc?.non_omittable_risks ?? []), ...(h.node.non_omittable_risks ?? [])]) risks.add(r);
@@ -410,7 +419,7 @@ async function opBlastRadius(deps: QueryPlaneDeps, args: Args, ctx: RequestConte
   const lines = [`blast radius of ${safeId(nodeId)} (semantic edges only; ${res.ignored_lexical_edges} lexical-only edges ignored)`];
   let depFailClosed = false;
   for (const d of res.dependents) {
-    const doc = await deps.retriever.getDocument(d.node_id);
+    const doc = await deps.retriever.getDocument(d.node_id, { cursor: g.cursor });
     for (const r of doc?.non_omittable_risks ?? []) risks.add(r);
     for (const f of taintFlagsFor(d.state, doc)) taint.add(f);
     if (FAIL_CLOSED_STATES.has(d.state)) {
@@ -458,9 +467,11 @@ async function opGetHandle(deps: QueryPlaneDeps, args: Args, ctx: RequestContext
 export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unknown, ctx: RequestContext = {}): Promise<OperationResult> {
   const args = asArgs(rawArgs ?? {});
   if (!args) return errorResult(deps, 400, "INVALID_ARGUMENT", "arguments must be an object");
+  const rawSid = ctx.session_id ?? (typeof args.session_id === "string" ? args.session_id : undefined);
+  if (rawSid !== undefined && !IDENT.test(rawSid)) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid session_id");
   const reqCtx: RequestContext = {
     method: ctx.method ?? "MCP", path: ctx.path ?? "/mcp",
-    session_id: ctx.session_id ?? (typeof args.session_id === "string" ? args.session_id : undefined),
+    session_id: rawSid,
     ack_token: ctx.ack_token ?? (typeof args.ack_token === "string" ? args.ack_token : undefined),
   };
   try {
@@ -469,7 +480,8 @@ export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unkno
     if (name === "bp_blast_radius") return await opBlastRadius(deps, args, reqCtx);
     if (name === "bp_get_handle") return await opGetHandle(deps, args, reqCtx);
     return await errorResult(deps, 400, "UNKNOWN_TOOL", `unknown tool ${safeId(name)}`);
-  } catch {
+  } catch (e) {
+    if (e instanceof FactIndexSkewError) return errorResult(deps, 503, "FACT_INDEX_SKEW", e.message);
     return errorResult(deps, 500, "INTERNAL", "unexpected error; failing closed");
   }
 }

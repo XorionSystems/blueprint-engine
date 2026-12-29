@@ -21,6 +21,8 @@ export interface IsolatedSpawnResult {
   stdout: string;
   stdoutBuf: Buffer;
   stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
 }
 
 export async function spawnIsolatedGroup(
@@ -32,17 +34,25 @@ export async function spawnIsolatedGroup(
   return await new Promise((resolvePromise) => {
     let settled = false;
     let timedOut = false;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let outBytes = 0;
     let errBytes = 0;
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
 
-    const child = spawn(cmd, [...args], {
-      cwd: opts.cwd,
-      env: opts.env,
-      detached: true,
-      stdio: [opts.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd, [...args], {
+        cwd: opts.cwd,
+        env: opts.env,
+        detached: true,
+        stdio: [opts.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      resolvePromise({ exitCode: null, timedOut: false, errorCode: (err as NodeJS.ErrnoException)?.code ?? "SPAWN_ERROR", stdout: "", stdoutBuf: Buffer.alloc(0), stderr: "", stdoutTruncated: false, stderrTruncated: false });
+      return;
+    }
 
     const killGroup = () => {
       if (child.pid !== undefined) {
@@ -71,6 +81,8 @@ export async function spawnIsolatedGroup(
         stdout: stdoutBuf.toString("utf8"),
         stdoutBuf,
         stderr: Buffer.concat(errChunks).toString("utf8"),
+        stdoutTruncated,
+        stderrTruncated,
       });
     };
 
@@ -81,17 +93,21 @@ export async function spawnIsolatedGroup(
 
     child.stdout?.on("data", (d: Buffer) => {
       if (outBytes < maxBytes) {
-        const take = d.subarray(0, maxBytes - outBytes);
+        const rem = maxBytes - outBytes;
+        const take = d.length <= rem ? d : d.subarray(0, rem);
         outChunks.push(take);
         outBytes += take.length;
-      }
+        if (d.length > rem) stdoutTruncated = true;
+      } else if (d.length > 0) stdoutTruncated = true;
     });
     child.stderr?.on("data", (d: Buffer) => {
       if (errBytes < maxBytes) {
-        const take = d.subarray(0, maxBytes - errBytes);
+        const rem = maxBytes - errBytes;
+        const take = d.length <= rem ? d : d.subarray(0, rem);
         errChunks.push(take);
         errBytes += take.length;
-      }
+        if (d.length > rem) stderrTruncated = true;
+      } else if (d.length > 0) stderrTruncated = true;
     });
 
     const timer = setTimeout(() => {

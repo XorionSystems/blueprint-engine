@@ -4,7 +4,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
 import { detectScipClang, extractWithClang } from "../../../forge/truth1-static/scip-clang-adapter.ts";
 import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
@@ -57,6 +57,13 @@ async function run(cmd: string, args: string[], cwd: string, extraEnv?: Record<s
 }
 
 const hasFile = (repo: IngestedRepo, name: string) => repo.files.some((f) => f.path === name);
+function safeTmpDest(rootDir: string, relPath: string): string | null {
+  if (!relPath || isAbsolute(relPath) || relPath.includes("\0") || relPath.includes("\\")) return null;
+  if (relPath.split("/").some((s) => s === "" || s === "." || s === "..")) return null;
+  const dest = resolve(rootDir, relPath);
+  const rel = relative(rootDir, dest);
+  return rel && !rel.startsWith("..") && !isAbsolute(rel) ? dest : null;
+}
 
 export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Promise<CodebaseIntake> {
   const frontends: FrontendReport[] = [];
@@ -93,11 +100,18 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo): Prom
       const tmp = mkdtempSync(join(tmpdir(), "bp-ingest-"));
       try {
         let ok = 0;
-        const srcs = cppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, MAX_CLANG_FILES);
+        const safeCppFiles: typeof cppFiles = [];
         for (const f of cppFiles) {
-          mkdirSync(dirname(join(tmp, f.path)), { recursive: true });
-          writeFileSync(join(tmp, f.path), transitiveFiles[f.path]!);
+          const dest = safeTmpDest(tmp, f.path);
+          if (!dest) {
+            blocks.push(mkBlock("UNSAFE_REPO_PATH", `cpp:${f.path}`, `Rejected path-escaping repo entry "${f.path}".`, "Remove path traversal or absolute segments from repository tree entries before running `bp-ingest`."));
+            continue;
+          }
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, transitiveFiles[f.path]!);
+          safeCppFiles.push(f);
         }
+        const srcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, MAX_CLANG_FILES);
         for (const f of srcs) {
           const ex = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: FRONTEND_TIMEOUT_MS });
           if (ex.ok) ok++;

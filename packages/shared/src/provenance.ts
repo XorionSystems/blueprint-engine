@@ -12,10 +12,12 @@ export interface DisjointProvenanceResult {
   canonical_roots: Record<string, string>;
 }
 
-const SPLIT_SUFFIX_RE = /(?:[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[:@]\d+)$/;
+const SPLIT_SUFFIX_RE = /(?:[:@](?:part|shard|slice|chunk|split|rep)[-_a-z0-9]*|[-_/](?:part|shard|slice|chunk)\d+|[-_/](?:train|test|val|eval)|@[0-9a-f]{7,64}|\.git|[:@]\d+)$/;
 
 export function canonicalizeEvidenceRoot(raw: string): string {
-  let s = raw.trim().toLowerCase().replace(/[?#].*$/, "");
+  let s = raw.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+  try { s = decodeURIComponent(s); } catch { /* keep raw */ }
+  s = s.toLowerCase().replace(/[?#].*$/, "");
   for (let i = 0; i < 4; i++) {
     const next = s.replace(SPLIT_SUFFIX_RE, "");
     if (next === s) break;

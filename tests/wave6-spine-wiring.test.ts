@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SQL } from "bun";
@@ -11,9 +12,13 @@ import { sanitizeRawTraceRecord } from "../forge/truth2-traces/sanitizer.ts";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
 import { GovernanceLedger } from "../packages/governance/src/kernel.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
+import { ingestCodebase } from "../packages/ingest/src/codebase-intake.ts";
+import { auditSqliteSafety, ingestMigrationDir } from "../packages/ingest/src/db-intake.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
-import { handleMcpRequest, signOverrideToken } from "../packages/query-plane/src/mcp.ts";
+import { handleMcpRequest, signOverrideToken, verifyOverrideToken } from "../packages/query-plane/src/mcp.ts";
 import { PgQueryRetriever } from "../packages/query-plane/src/retriever.ts";
+import { spawnIsolatedGroup } from "../packages/shared/src/proc.ts";
+import { evaluatePairedRegressionGate } from "../packages/shared/src/stats.ts";
 
 const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
 const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_fact_index";
@@ -440,5 +445,111 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     expect(first._meta.http_status).toBe(200);
     expect(second._meta.http_status).toBe(409);
     expect(second.content[0].text).toContain("OVERRIDE_NONCE_REPLAYED");
+  });
+
+  test("Critic B regressions: contract/handle FACT_INDEX_SKEW, bounded migration gaps, proc truncation, SQLite W3E-06 in runBpIngest, traversal block & token/stats guards", async () => {
+    // 1. P1 #1: bp_get_contract & bp_get_handle fail closed with 503 FACT_INDEX_SKEW on watermark lag AND dep_closure_sha drift
+    const nid = `cb-skew-${crypto.randomUUID().slice(0, 8)}`;
+    await overlay.ingestNode(
+      { logical_node_id: nid, repo_id: "r", git_commit_sha: "c1", dep_closure_sha: "cl-match", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "a").slice(0, 64)}`, is_confirmed: true, source_time: "2026-12-29T00:00:00Z", deps: [], closure_complete: true },
+      "critic-b",
+    );
+    const cur = await overlay.getCursor();
+    await factIdx.rebuildFromSnapshots(
+      [{ snapshot_id: "cb-snap-1", repo_id: "r", git_commit_sha: "c1", tree_sha: "t1", overlay_cursor: cur, nodes: [{ logical_node_id: nid, file_path: "a.ts", symbol_name: nid, dep_closure_sha: "cl-match", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${"a".repeat(64)}`, summary_text: "matched summary", handles: {} }], edges: [] }],
+      { overlayCursor: cur },
+    );
+    const deps = { retriever: new PgQueryRetriever(overlay, factIdx) };
+    const callContract = (name: string, args: Record<string, unknown>) =>
+      handleMcpRequest(deps, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).then((r) => JSON.parse(r.body).result);
+    expect((await callContract("bp_get_contract", { node_id: nid }))._meta.http_status).toBe(200);
+    expect((await callContract("bp_get_handle", { handle: `bp://handle/contract/${nid}` }))._meta.http_status).toBe(200);
+
+    // dep_closure_sha mismatch while watermark matches -> 503 FACT_INDEX_SKEW
+    await factIdx.rebuildFromSnapshots(
+      [{ snapshot_id: "cb-snap-2", repo_id: "r", git_commit_sha: "c1", tree_sha: "t1", overlay_cursor: cur, nodes: [{ logical_node_id: nid, file_path: "a.ts", symbol_name: nid, dep_closure_sha: "cl-DRIFTED", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${"a".repeat(64)}`, summary_text: "stale summary", handles: {} }], edges: [] }],
+      { overlayCursor: cur },
+    );
+    const cDrift = await callContract("bp_get_contract", { node_id: nid });
+    const hDrift = await callContract("bp_get_handle", { handle: `bp://handle/contract/${nid}` });
+    expect(cDrift._meta.http_status).toBe(503);
+    expect(cDrift.content[0].text).toContain("FACT_INDEX_SKEW");
+    expect(hDrift._meta.http_status).toBe(503);
+    expect(hDrift.content[0].text).toContain("FACT_INDEX_SKEW");
+
+    // Advance overlay without syncing fact index -> watermark lag 503 FACT_INDEX_SKEW
+    await factIdx.rebuildFromSnapshots(
+      [{ snapshot_id: "cb-snap-3", repo_id: "r", git_commit_sha: "c1", tree_sha: "t1", overlay_cursor: cur, nodes: [{ logical_node_id: nid, file_path: "a.ts", symbol_name: nid, dep_closure_sha: "cl-match", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${"a".repeat(64)}`, summary_text: "lagging summary", handles: {} }], edges: [] }],
+      { overlayCursor: cur },
+    );
+    await overlay.ingestNode(
+      { logical_node_id: `cb-other-${crypto.randomUUID().slice(0, 8)}`, repo_id: "r", git_commit_sha: "c2", dep_closure_sha: "cl-2", ir_schema_version: "1.0.0", canonical_sha256: `sha256:${crypto.randomUUID().replace(/-/g, "").padEnd(64, "b").slice(0, 64)}`, is_confirmed: true, source_time: "2026-12-29T00:00:00Z", deps: [], closure_complete: true },
+      "critic-b",
+    );
+    const cLag = await callContract("bp_get_contract", { node_id: nid });
+    expect(cLag._meta.http_status).toBe(503);
+    expect(cLag.content[0].text).toContain("FACT_INDEX_SKEW");
+
+    // 2. P1 #6: Hostile migration dir (1_a.sql + 4000000000_b.sql + symlink) stays bounded in O(1) memory & rejects symlinks
+    const migDir = join(mkTmp(), "hostile-migs");
+    mkdirSync(migDir, { recursive: true });
+    writeFileSync(join(migDir, "1_a.sql"), "select 1;");
+    writeFileSync(join(migDir, "4000000000_b.sql"), "select 2;");
+    symlinkSync("/etc/hosts", join(migDir, "2_sym.sql"));
+    const mRes = ingestMigrationDir(migDir);
+    expect(mRes.gaps.length).toBe(256);
+    expect(mRes.gaps_truncated).toBe(true);
+    expect(mRes.flags).toContain("MIGRATION_GAP_OVERFLOW");
+    expect(mRes.flags).toContain("MIGRATION_SYMLINK_REJECTED");
+    expect(mRes.files.some((f) => f.file === "2_sym.sql")).toBe(false);
+
+    // 3. P1 #7: spawnIsolatedGroup exposes stdoutTruncated flag & handles NUL arg without sync throw
+    const trunc = await spawnIsolatedGroup("bun", ["-e", 'process.stdout.write("x".repeat(4096))'], { timeoutMs: 5_000, maxOutputBytes: 512 });
+    expect(trunc.stdoutTruncated).toBe(true);
+    expect(trunc.stdoutBuf.length).toBe(512);
+    const nulRes = await spawnIsolatedGroup("bun", ["\0bad"], { timeoutMs: 5_000 });
+    expect(nulRes.errorCode).not.toBeNull();
+
+    // 4. P1 #8: auditSqliteSafety guards NaN & maxFkScanBytes AND is wired into runBpIngest
+    const sqDir = mkTmp();
+    const sqPath = join(sqDir, "bad.db");
+    const sdb = new Database(sqPath);
+    sdb.run("PRAGMA journal_mode = WAL");
+    sdb.run("PRAGMA foreign_keys = OFF");
+    sdb.run("CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    sdb.run("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))");
+    for (let i = 1; i <= 4; i++) sdb.run("INSERT INTO c VALUES (?, ?)", [i, 999]);
+    sdb.close();
+    const nanAudit = auditSqliteSafety(sqPath, { maxFkOrphans: Number.NaN, maxWalBytes: Number.NaN, filesystemType: "vboxsf" });
+    expect(nanAudit.ok).toBe(false);
+    expect(nanAudit.flags).toContain("SQLITE_FK_ORPHANS_FOUND");
+    expect(nanAudit.flags).toContain("UNSAFE_SQLITE_WAL_FILESYSTEM");
+    const bigAudit = auditSqliteSafety(sqPath, { maxFkScanBytes: 1, filesystemType: "apfs" });
+    expect(bigAudit.flags).toContain("SQLITE_FK_CHECK_SKIPPED_OVERSIZED");
+
+    const repoDir = mkTmp();
+    expect(spawnSync("git", ["init", "-q"], { cwd: repoDir }).status).toBe(0);
+    writeFileSync(join(repoDir, "ok.ts"), "export const x = 1;\n");
+    expect(spawnSync("git", ["add", "ok.ts"], { cwd: repoDir }).status).toBe(0);
+    expect(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], { cwd: repoDir }).status).toBe(0);
+    const ingBundle = await runBpIngest({ repoRoot: repoDir, sqlitePaths: [sqPath], sqliteSafetyOpts: { filesystemType: "vboxsf" } });
+    expect(ingBundle.blocks.some((b) => b.code === "SQLITE_FK_ORPHANS_FOUND")).toBe(true);
+    expect(ingBundle.blocks.some((b) => b.code === "UNSAFE_SQLITE_WAL_FILESYSTEM")).toBe(true);
+
+    // 5. P1 #9: codebase-intake rejects '..' path traversal entries before writeFileSync
+    const travRes = await ingestCodebase(repoDir, {
+      repo_id: "git:fake", commit_sha: "abc", tree_sha: "def", max_file_bytes: 1024,
+      files: [{ path: "../escape.cpp", blob_sha: "1", size: 10 }], excluded: [], lockfiles: [], lockfile_manifest_sha256: "0", repo_sha256: "0",
+    });
+    expect(travRes.blocks.some((b) => b.code === "UNSAFE_REPO_PATH")).toBe(true);
+
+    // 6. P2 guards: verifyOverrideToken JSON null payload, invalid session_id, and NaN alpha in stats gate
+    const nullPayload = Buffer.from("null", "utf8").toString("base64url");
+    const nullCheck = verifyOverrideToken({ k1: "sec" }, `v1.${nullPayload}.deadbeef`, { method: "MCP", path: "/mcp", node_id: "n", overlay_epoch_uuid: "e", reason_code: "R", expires_at_ms: 999 }, 1, 1000);
+    expect(nullCheck.ok).toBe(false);
+    if (!nullCheck.ok) expect(nullCheck.reason).toBe("BAD_TOKEN_PAYLOAD");
+    expect((await callContract("bp_get_contract", { node_id: nid, session_id: "bad session!" }))._meta.http_status).toBe(400);
+    const nanGate = evaluatePairedRegressionGate({ baseline: [10, 10, 10, 10, 10], candidate: [20, 20, 20, 20, 20], budget: 0.05, alpha: Number.NaN });
+    expect(nanGate.status).toBe("INCONCLUSIVE");
   });
 });

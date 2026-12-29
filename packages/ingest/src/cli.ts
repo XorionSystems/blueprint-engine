@@ -15,6 +15,7 @@ import { ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock } from "
 import {
   SQLITE_VERSION_FLOOR,
   SqliteVersionFloorError,
+  auditSqliteSafety,
   ingestMigrationDir,
   ingestPostgresSchema,
   ingestSqliteSchema,
@@ -28,6 +29,7 @@ export interface RunBpIngestOptions {
   repoRoot: string;
   postgresUrls?: string[];
   sqlitePaths?: string[];
+  sqliteSafetyOpts?: { maxFkOrphans?: number; maxWalBytes?: number; maxFkScanBytes?: number; filesystemType?: string };
   migrationDirs?: string[];
   /** Optional live Postgres Overlay DB URL to bind cursor & ingest repo contract node. */
   overlayUrl?: string;
@@ -61,6 +63,15 @@ const MIGRATION_HINTS: Record<string, [string, string]> = {
   MIGRATION_DUPLICATE_PREFIX: ["two or more migrations share a numeric prefix", "Rename the later file(s) to the next free numeric prefix (e.g. 004_b.sql -> 005_b.sql) so every prefix is unique."],
   MIGRATION_NON_NUMERIC_PREFIX: ["a migration has no numeric prefix", "Rename the file to `NNN_name.sql` with the next free number so it has a defined apply order."],
   MIGRATION_LEXICAL_ORDER_MISMATCH: ["numeric and lexical order differ", "Zero-pad all migration prefixes to equal width (e.g. 9_x.sql -> 009_x.sql)."],
+  MIGRATION_GAP_OVERFLOW: ["migration numbering gap exceeds safe enumeration cap", "Use compact sequential prefixes (0001, 0002, ...) without massive numeric jumps."],
+  MIGRATION_SYMLINK_REJECTED: ["symlinked .sql migration file rejected", "Replace symlinked migration files with regular files committed inside the migrations directory."],
+};
+
+const SQLITE_SAFETY_HINTS: Record<string, [string, string]> = {
+  SQLITE_FK_ORPHANS_FOUND: ["foreign-key orphan rows detected by PRAGMA foreign_key_check", "Repair or remove orphaned child rows and enable PRAGMA foreign_keys = ON before re-running `bp-ingest`."],
+  SQLITE_FK_CHECK_SKIPPED_OVERSIZED: ["database exceeds safe synchronous foreign-key scan size", "Run `PRAGMA foreign_key_check` offline or pass a bounded copy to `bp-ingest`."],
+  WAL_CHECKPOINT_STARVATION: ["SQLite WAL file exceeds safe checkpoint threshold", "Run `PRAGMA wal_checkpoint(TRUNCATE)` after closing long-lived readers, then re-run `bp-ingest`."],
+  UNSAFE_SQLITE_WAL_FILESYSTEM: ["SQLite WAL mode detected on an unsafe network/shared filesystem", "Move the SQLite database to a local POSIX filesystem or switch `PRAGMA journal_mode = DELETE`."],
 };
 
 export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundle> {
@@ -81,16 +92,29 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   for (const p of opts.sqlitePaths ?? []) {
     const abs = resolve(p);
     const label = abs.split("/").pop()!;
+    let opened = true;
     try {
       databases.push(ingestSqliteSchema(abs));
     } catch (e) {
       const floor = e instanceof SqliteVersionFloorError;
+      opened = floor;
       databases.push({ kind: "sqlite", target: label, error: floor ? "SQLITE_VERSION_FLOOR" : (e as Error).message.split(":")[0]!, schema_sha256: null });
       blocks.push(
         floor
           ? mkBlock("SQLITE_VERSION_FLOOR", `sqlite:${label}`, (e as Error).message, `Upgrade the linked SQLite to >= ${SQLITE_VERSION_FLOOR} (and not the withdrawn 3.52.0), then re-run.`)
           : mkBlock("SQLITE_INTROSPECTION_FAILED", `sqlite:${label}`, `Could not open SQLite file "${label}" read-only.`, `Confirm the path exists and is a readable SQLite database, then pass it again via --sqlite.`),
       );
+    }
+    if (opened && existsSync(abs)) {
+      try {
+        const audit = auditSqliteSafety(abs, opts.sqliteSafetyOpts);
+        for (const flag of audit.flags) {
+          const [why, hint] = SQLITE_SAFETY_HINTS[flag]!;
+          blocks.push(mkBlock(flag, `sqlite:${label}`, `${label}: ${why} (fs=${audit.filesystem_type}, wal=${audit.wal_bytes}B, fk_orphans=${audit.fk_orphans_found}).`, hint));
+        }
+      } catch {
+        blocks.push(mkBlock("SQLITE_SAFETY_AUDIT_FAILED", `sqlite:${label}`, `Could not run W3E-06 safety audit on "${label}".`, `Verify read access to "${label}" and its -wal/-shm sidecars, then re-run.`));
+      }
     }
   }
 
@@ -132,7 +156,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
       const closureComplete = !blocks.some((b) => b.code === "CLOSURE_INCOMPLETE_UNVERIFIED");
       const nodeId = `repo:${repo.repo_id}`;
       const depClosureSha = codebase.closure.closure_hash ?? `sha256:${bundle_sha256}`;
-      await overlay.ingestNode(
+      const ingested = await overlay.ingestNode(
         {
           logical_node_id: nodeId,
           repo_id: repo.repo_id,
@@ -149,7 +173,8 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
         },
         "bp-ingest",
       );
-      cursor = await overlay.getCursor();
+      const liveCur = await overlay.getCursor();
+      cursor = { overlay_epoch_uuid: liveCur.overlay_epoch_uuid, logical_seq: ingested.overlay_seq };
       if (opts.factUrl) {
         const fact = new PgFactIndex(opts.factUrl);
         try {
@@ -240,14 +265,20 @@ export async function main(argv: string[]): Promise<number> {
     console.error(`bp-ingest: ${(e as Error).message}\nusage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--json]`);
     return 2;
   }
-  const bundle = await runBpIngest({
-    repoRoot: args.repo,
-    postgresUrls: args.pg,
-    sqlitePaths: args.sqlite,
-    migrationDirs: args.migrations,
-    overlayUrl: args.overlayUrl,
-    factUrl: args.factUrl,
-  });
+  let bundle: IngestBundle;
+  try {
+    bundle = await runBpIngest({
+      repoRoot: args.repo,
+      postgresUrls: args.pg,
+      sqlitePaths: args.sqlite,
+      migrationDirs: args.migrations,
+      overlayUrl: args.overlayUrl,
+      factUrl: args.factUrl,
+    });
+  } catch (e) {
+    console.error(`bp-ingest failed: ${(e as Error).message}`);
+    return 1;
+  }
   if (args.json) {
     const { files, ...repoRest } = bundle.repo;
     console.log(JSON.stringify({ ...bundle, repo: { ...repoRest, files_count: files.length } }));

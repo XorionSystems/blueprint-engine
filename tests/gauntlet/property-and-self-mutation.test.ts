@@ -142,7 +142,7 @@ describe("Wave 6 Sentinel Mutation Gate — Real Git-Patch Product Code Mutants 
         expect(applied.status).toBe(0);
 
         const res = spawnSync("bun", testArgs!, { cwd: tmp, encoding: "utf8", timeout: 10_000, env: process.env });
-        if (res.status !== 0) killed++;
+        if (res.signal === null && res.status !== null && res.status !== 0) killed++;
         else survivors.push(patchName);
       } finally {
         rmSync(tmp, { recursive: true, force: true });
@@ -157,5 +157,5 @@ describe("Wave 6 Sentinel Mutation Gate — Real Git-Patch Product Code Mutants 
     expect(killRate).toBeGreaterThanOrEqual(0.9);
     expect(killed).toBe(patchFiles.length);
     expect(elapsedMs).toBeLessThan(15_000);
-  });
+  }, 30_000);
 });

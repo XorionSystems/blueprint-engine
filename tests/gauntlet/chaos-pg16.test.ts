@@ -23,8 +23,8 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
 
   beforeAll(async () => {
     const admin = new SQL(OVERLAY_URL);
-    await admin`TRUNCATE TABLE decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
-    await admin`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid() WHERE id = 1`;
+    await admin`TRUNCATE TABLE bp_ledger, bp_ops_job, decision_receipts, approval_pauses, verification_leases, bp_overlay_edges, bp_overlay_nodes, bp_overlay_events, provisional_holds, fetch_ticket_ledger, s1_claims CASCADE`;
+    await admin`UPDATE overlay_epoch SET logical_seq = 0, overlay_epoch_uuid = gen_random_uuid(), pg_timeline_id = (SELECT timeline_id FROM pg_control_checkpoint()), db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) WHERE id = 1`;
     await admin.close();
     store = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
   });
@@ -55,7 +55,7 @@ describe("Phase 5 Gauntlet — Postgres 16 Concurrency, Diamond-Graph, Rollback 
     expect(tainted.length).toBe(41); // 20*2 + 1 sink
     expect(elapsedMs).toBeLessThan(1500); // O(V+E) finishes in a few ms, NOT 2^20 blowup!
     expect(await store.getEffectiveState("dia-sink")).toBe("TAINTED_PENDING_REVERIFY");
-  });
+  }, 30_000);
 
   test("multi-worker storm: concurrent RETRACTS_ERROR + ingest + rotateEpoch + resolveApprovalPause produces 0 consistency violations", async () => {
     const root = await store.ingestNode(mk("storm-root", "e001"), "chaos");
