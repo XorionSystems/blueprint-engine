@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -338,7 +339,32 @@ describe("Wave 5 Unified Governance, Assumption, Goal, Calibration, Telemetry & 
     expect(junit).toEqual({ total: 221, failures: 0, errors: 0, skipped: 0, passed: 221 });
     expect(parseExpectCallsFromStderr(" 99999 expect() calls\n 3067 expect() calls\n")).toBe(3067);
 
-    // Live 6-arm benchmark (zero hardcoded outcomes across all 6 strategies!)
+    // Live end-to-end bin/gate execution under macOS /bin/bash 3.2:
+    // verifies worktree cleanup trap (zero leaked worktrees) AND fail-closed rejection on pre-gate base commit!
+    const wtBefore = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout;
+    const gateRun = spawnSync("/bin/bash", ["bin/gate", "--no-tests"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: { ...process.env, BP_BASE: "HEAD" },
+    });
+    expect(gateRun.status).toBe(0);
+    expect(gateRun.stdout).toContain("PASS observed:");
+    const wtAfter = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout;
+    expect(wtAfter).toBe(wtBefore);
+
+    // Pre-gate base commit without governance/gate.ts MUST fail closed (no silent fallback to HEAD!)
+    const preGateBase = spawnSync("git", ["rev-list", "--max-parents=0", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim().split("\n")[0]!;
+    const badBaseRun = spawnSync("/bin/bash", ["bin/gate", "--no-tests"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: { ...process.env, BP_BASE: preGateBase },
+    });
+    expect(badBaseRun.status).not.toBe(0);
+    expect(badBaseRun.stderr).toContain("refusing silent fallback to HEAD");
+    const wtAfterFail = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout;
+    expect(wtAfterFail).toBe(wtBefore);
+
+    // Live 6-arm benchmark (real execution over shared corpus across all 6 strategies!)
     const bench = runQualityBenchmark();
     expect(bench.live_executed).toBe(true);
     expect(bench.v5_beats_all_baselines_on_quality).toBe(true);

@@ -58,5 +58,5 @@ else
 fi
 
 rc=0
-bun "$gate" --base-dir "$base_dir" --subject "$subj" "${pass_args[@]}" || rc=$?
+bun "$gate" --base-dir "$base_dir" --subject "$subj" ${pass_args[@]+"${pass_args[@]}"} || rc=$?
 exit "$rc"

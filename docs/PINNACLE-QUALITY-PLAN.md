@@ -143,7 +143,7 @@ flowchart LR
 | 6 | `S18-06`, `S18-01`, `S18-02` | SSRF CIDR parser (`::ffff:`, `0.0.0.0`, CGNAT, `localhost.`, unblocking `fdic.gov`/`fc2.com`), ICANN-only PSL Sybil defense, strict SemVer 2.0.0 | **SHIPPED (Wave 5)** | `0` false rejections on public HTTPS; `0` free-hosting subdomain Sybil DoS |
 | 7 | `S17-03`, `S18-05`, `V-05` | Loopback `Origin` allowlist + fatal UTF-8 `TextDecoder` + Bidi/ANSI stripping in Decision Cards + fix vacuous `security-adversarial.test.ts:125` | **SHIPPED (Wave 5)** | `< 1 ms` request overhead; legitimate UTF-8 preserved unmangled |
 | 8 | `S23-01`, `S23-09`, `S24-06` | `template1` + `PUBLIC` DB revoke + `auditNoPublicDatabaseGrants` + PG role quotas + tenant-keyed `FetchTicketLimiter` + `UNION` diamond `semanticBlastRadius` | **SHIPPED (Wave 5)** | `0` cross-tenant `CONNECT`/quota interference; 20-layer diamond `< 100 ms` |
-| 9 | `S25-01/02/03/06` | `VerifyingMemoKernel` + 135-case 9-class live head-to-head micro-spike (`ADOPT_S25_HYBRID_KERNEL`) | **SHIPPED (Wave 5)** | `0` false_fresh, `0` false_stale, `6.0x` fewer invalidation paths (`6->1`) |
+| 9 | `S25-01/02/03/06` | File-backed `VerifyingMemoKernel` + 135-case 9-class live head-to-head micro-spike (`ADOPT_S25_HYBRID_KERNEL`) | **SHIPPED (Wave 5)** | `0` false_fresh, `0` false_stale, `5.68x` smaller measured custom LOC (`1,714->302`), SQLite reopen hit |
 | 10 | `S04-01/03/13`, `S06-01`, `S22-01` | Unified 2-table `0003_governance_kernel.sql` (`bp_ledger` + `bp_ops_job`) with PG `CHECK` constraints, hash chain, host preflight, Wilson/rule-of-three | **SHIPPED (Wave 5)** | `<= 15` total SQL tables (`15` live: `12` overlay + `3` fact-index); `0` ungrounded `VERIFIED` or weak `GOAL` |
 | 11 | `S20-01/04`, `W3-D` | Base-ref `bin/gate` worktree runner (reads BASE `ratchet.json` + `migrations/RELEASED` SHA-256 ledger + JUnit XML anti-forgery) + tracked `.githooks/pre-push` (local; GitHub CI workflow deferred until `.github/` exists) | **SHIPPED_LOCAL (Wave 5)** | `0` skipped/todo tests; PR cannot weaken BASE `ratchet.json` or mutate released migrations |
 | 12 | `S10-01`, `S06-05`, `SUB-01` | Delete hardcoded fake benchmark constants; live-executed 4-arm + `null_empty`/`null_return_all` Goodhart benchmark | **SHIPPED (Wave 5)** | `live_executed: true`; `null_return_all` caught at `100%` FP vs v5 `0%` FP |
@@ -231,7 +231,7 @@ Ran **135 executable mutations** across all **9 labelled mutation classes** (`co
 
 ## 6. W3-D Complexity Budget, Collapse Architecture & Alert-Fatigue Lattice
 
-Enforced mechanically on every commit via `bin/gate` (which checks out merge-base in a clean worktree so a PR cannot weaken its own gate) and `governance/ratchet.json`:
+Enforced locally via tracked `.githooks/pre-push` calling `bin/gate` (installed via `scripts/install-hooks.sh`; checks out BASE ref in a clean temporary worktree and reads BASE `governance/ratchet.json` + `migrations/RELEASED`; remote CI workflow deferred until `.github/` exists):
 
 | Budget Dimension | Pre-W5 Baseline | Hard Pinnacle Cap | Wave 5 Live Observed (`bin/gate`) | Anti-Gaming Brake |
 | --- | ---: | ---: | --- | --- |

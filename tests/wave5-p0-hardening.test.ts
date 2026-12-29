@@ -578,6 +578,32 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     expect(cleaned).not.toContain("-B.");
     expect(cleaned).not.toContain("@/tmp/outside.rsp");
 
+    // 1b. In-repo @evil.rsp hiding -fplugin/-fpass-plugin/-B, symlink-escaping @link.rsp, and missing @missing.rsp ALL blocked!
+    const rspRoot = mkTmp();
+    const rspOutside = mkTmp();
+    writeFileSync(join(rspRoot, "evil.rsp"), "-fplugin=./evil.so -fpass-plugin=./p.so -Btools -std=c++23\n");
+    writeFileSync(join(rspOutside, "secret.rsp"), "-DSECRET=1\n");
+    symlinkSync(join(rspOutside, "secret.rsp"), join(rspRoot, "escape.rsp"));
+    const rspRes = stripPch(
+      [
+        {
+          directory: rspRoot,
+          file: "a.cpp",
+          arguments: ["clang++", "@evil.rsp", "@escape.rsp", "@missing.rsp", "-c", "a.cpp"],
+        },
+      ],
+      { projectRoot: rspRoot },
+    );
+    const rspOut = rspRes.entries[0]!.arguments!.join(" ");
+    expect(rspOut).not.toContain("evil.so");
+    expect(rspOut).not.toContain("p.so");
+    expect(rspOut).not.toContain("-Btools");
+    expect(rspOut).not.toContain("SECRET");
+    expect(rspOut).not.toContain("@");
+    expect(rspRes.report.problems.some((p) => p.includes("UNSAFE_COMPILER_FLAG"))).toBe(true);
+    expect(rspRes.report.problems.some((p) => p.includes("UNSAFE_RESPONSE_FILE_SYMLINK_ESCAPE"))).toBe(true);
+    expect(rspRes.report.problems.some((p) => p.includes("UNSAFE_RESPONSE_FILE_UNREADABLE"))).toBe(true);
+
     // 2. Escaped quotes inside quoted secrets scrubbed completely without leaking tail + URL password with '@'
     const esc = scrubLiteral('api_key: "x\\"y z" and "password" : "p\\"q r" and postgres://u:p@ss@db.local/app');
     expect(esc.value).not.toContain("y z");

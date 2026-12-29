@@ -7,7 +7,7 @@
  * - clang++ -MM / -Xclang -ast-dump=json extraction with cache-line (alignas) verification.
  */
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join, relative, resolve } from "node:path";
 import type { IsolationTier, PrecisionTier } from "../../packages/overlay/src/types.ts";
 import { tokenizeResponseFile } from "./closure-hash.ts";
@@ -135,7 +135,49 @@ export function stripPch(
   for (const e of entries) {
     const origDir = absolutize(e.directory, projectRoot);
     const origFileAbs = absolutize(e.file, origDir);
-    const args = argvOf(e);
+    const realProjectRoot = existsSync(projectRoot) ? realpathSync(projectRoot) : projectRoot;
+    const rawQueue = [...argvOf(e)];
+    const args: string[] = [];
+    let rspExpansions = 0;
+    const MAX_RSP_EXPANSIONS = 8;
+    const MAX_RSP_BYTES = 64 * 1024;
+    // Expand & confine all @response-files BEFORE header-order computation and unsafe-flag filtering,
+    // so NO unexpanded @file (or symlink escape) can ever smuggle -fplugin/-fpass-plugin/-B past stripPch!
+    for (let q = 0; q < rawQueue.length; q++) {
+      const tok = rawQueue[q]!;
+      if (tok.startsWith("@") && tok.length > 1) {
+        const rspAbs = absolutize(tok.slice(1), origDir);
+        const relRsp = relative(projectRoot, rspAbs);
+        if (relRsp.startsWith("..") || isAbsolute(relRsp)) {
+          removed.add("@rsp");
+          problems.push(`UNSAFE_RESPONSE_FILE rejected for ${e.file}: ${tok}`);
+          continue;
+        }
+        if (!existsSync(rspAbs)) {
+          removed.add("@rsp");
+          problems.push(`UNSAFE_RESPONSE_FILE_UNREADABLE rejected for ${e.file}: ${tok}`);
+          continue;
+        }
+        const realRsp = realpathSync(rspAbs);
+        const relReal = relative(realProjectRoot, realRsp);
+        if (relReal.startsWith("..") || isAbsolute(relReal)) {
+          removed.add("@rsp");
+          problems.push(`UNSAFE_RESPONSE_FILE_SYMLINK_ESCAPE rejected for ${e.file}: ${tok}`);
+          continue;
+        }
+        const st = statSync(realRsp);
+        if (!st.isFile() || st.size > MAX_RSP_BYTES || rspExpansions >= MAX_RSP_EXPANSIONS) {
+          removed.add("@rsp");
+          problems.push(`UNSAFE_RESPONSE_FILE_LIMIT rejected for ${e.file}: ${tok}`);
+          continue;
+        }
+        rspExpansions++;
+        const expandedTokens = tokenizeResponseFile(readFileSync(realRsp, "utf8"));
+        rawQueue.splice(q + 1, 0, ...expandedTokens);
+        continue;
+      }
+      args.push(tok);
+    }
     const expected = computePreStripExpectedOrder(args, origDir, opts.pchSourceHeaders);
     const out: string[] = [];
 
@@ -248,17 +290,6 @@ export function stripPch(
       }
       if (a.startsWith("--sysroot=")) {
         out.push(`--sysroot=${absolutize(a.slice("--sysroot=".length), origDir)}`);
-        continue;
-      }
-      if (a.startsWith("@") && a.length > 1) {
-        const rspAbs = absolutize(a.slice(1), origDir);
-        const relRsp = relative(projectRoot, rspAbs);
-        if (relRsp.startsWith("..") || isAbsolute(relRsp)) {
-          removed.add("@rsp");
-          problems.push(`UNSAFE_RESPONSE_FILE rejected for ${e.file}: ${a}`);
-        } else {
-          out.push(`@${rspAbs}`);
-        }
         continue;
       }
       if (PATH_VALUE_FLAGS.has(a)) {

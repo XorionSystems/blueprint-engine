@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evaluateNonPassReceipt } from "../packages/overlay/src/store.ts";
@@ -434,23 +434,33 @@ describe("seam extractor", () => {
     expect(dynChecks.dynamic.map((d) => d.reason)).toContain("MACRO_CONSTRUCTED_BINDING");
     expect(dynChecks.dynamic.map((d) => d.reason)).toContain("DLOPEN");
 
-    // stripPch rebases relative paths when moving directory to projectRoot
-    const rebased = stripPch(
-      [
-        {
-          directory: "/proj/build",
-          file: "../src/a.cpp",
-          arguments: ["clang++", "-include-pch", "all.pch", "-include../inc/pre.h", "@includes.rsp", "--sysroot=../sdk", "-c", "../src/a.cpp"],
-        },
-      ],
-      { projectRoot: "/proj", pchSourceHeaders: { "all.pch": "../inc/pch.h" } },
-    );
-    expect(rebased.report.header_order_preserved).toBe(true);
-    const outArgs = rebased.entries[0]!.arguments!;
-    expect(outArgs).toContain("/proj/inc/pre.h");
-    expect(outArgs).toContain("@/proj/build/includes.rsp");
-    expect(outArgs).toContain("--sysroot=/proj/sdk");
-    expect(outArgs).toContain("/proj/src/a.cpp");
+    // stripPch rebases relative paths and recursively expands/validates in-repo @rsp files inline (zero raw @ pass-through!)
+    const rspProj = mkdtempSync(join(tmpdir(), "bp-rsp-proj-"));
+    try {
+      mkdirSync(join(rspProj, "build"), { recursive: true });
+      writeFileSync(join(rspProj, "build/includes.rsp"), "-I ../extra_inc -DEXTRA=1\n");
+      const rebased = stripPch(
+        [
+          {
+            directory: join(rspProj, "build"),
+            file: "../src/a.cpp",
+            arguments: ["clang++", "-include-pch", "all.pch", "-include../inc/pre.h", "@includes.rsp", "--sysroot=../sdk", "-c", "../src/a.cpp"],
+          },
+        ],
+        { projectRoot: rspProj, pchSourceHeaders: { "all.pch": "../inc/pch.h" } },
+      );
+      expect(rebased.report.header_order_preserved).toBe(true);
+      expect(rebased.report.problems).toEqual([]);
+      const outArgs = rebased.entries[0]!.arguments!;
+      expect(outArgs).toContain(join(rspProj, "inc/pre.h"));
+      expect(outArgs).toContain(join(rspProj, "extra_inc"));
+      expect(outArgs).toContain("-DEXTRA=1");
+      expect(outArgs.some((a) => a.startsWith("@"))).toBe(false);
+      expect(outArgs).toContain(`--sysroot=${join(rspProj, "sdk")}`);
+      expect(outArgs).toContain(join(rspProj, "src/a.cpp"));
+    } finally {
+      rmSync(rspProj, { recursive: true, force: true });
+    }
 
     // extractWithClang blocks disallowed binaries & unsafe host path #include
     const badBin = extractWithClang({ file: "a.cpp", clang: "/bin/sh" });
