@@ -113,12 +113,12 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: { wo
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
     if (roleRows.length === 0) {
       await admin.unsafe(
-        `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 8 PASSWORD '${scramVerifier}'`,
+        `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`,
       );
       createdRole = true;
     } else {
       await admin.unsafe(
-        `ALTER ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 8 PASSWORD '${scramVerifier}'`,
+        `ALTER ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`,
       );
     }
     await admin.unsafe(`ALTER ROLE ${role} SET statement_timeout = '15s'`);

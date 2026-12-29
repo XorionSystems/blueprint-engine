@@ -12,6 +12,7 @@ import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
 import { renderDecisionCardHtml, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
 import { FetchTicketLimiter, evaluateProvisionalHoldTrigger, registrableDomain, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
+import { ProvisionalHold } from "../packages/grounding/src/provisional-holds.ts";
 import { S2QuarantineBroker } from "../packages/grounding/src/s2-exa-broker.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { checkSqliteVersionFloor, ingestPostgresSchema } from "../packages/ingest/src/db-intake.ts";
@@ -199,6 +200,16 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     // Re-ingest with new unverified dep_closure_sha MUST NOT launder back to FRESH!
     const reing = os.ingestNode({ ...nBase, dep_closure_sha: "cl-2" }, "a");
     expect(reing.state).toBe("LEASE_EXPIRED_UNVERIFIED");
+    // Attaching a fresh UNEXPIRED lease matching cl-2 MUST cleanly recover the node back to FRESH (not bricked!)
+    os.attachLease("exp-node", {
+      level: "STATIC_VERIFIED",
+      isolation: "TARGET_VM_ISOLATED",
+      toolchain_sha: "t",
+      env_hw_profile_sha: "h",
+      dep_closure_sha: "cl-2",
+      expires_at_ms: 5_000,
+    });
+    expect(os.getEffectiveState("exp-node")).toBe("FRESH");
   });
 
   test("Query Plane blocks non-loopback Origin / Origin: null (CSRF) and rejects invalid UTF-8 with 400", async () => {
@@ -401,7 +412,7 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     }
   });
 
-  test("PG16: tenant provisioning enforces CONNECTION LIMIT 8, statement_timeout, temp_file_limit, and zero PUBLIC DB grants", async () => {
+  test("PG16: tenant provisioning enforces CONNECTION LIMIT 24, statement_timeout, temp_file_limit, template1 revoke, and zero PUBLIC DB grants", async () => {
     const root = mkTmp();
     try {
       const t = await provisionTenant(ADMIN_URL, "w5_quota", { workspaceRoot: root });
@@ -411,9 +422,11 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
           rolconnlimit: number;
           rolconfig: string[] | null;
         }>;
-        expect(r!.rolconnlimit).toBe(8);
+        expect(r!.rolconnlimit).toBe(24);
         expect(r!.rolconfig ?? []).toContain("statement_timeout=15s");
         expect(r!.rolconfig ?? []).toContain("temp_file_limit=512MB");
+        const t1 = (await adm`SELECT has_database_privilege('public', 'template1', 'CONNECT') AS pub_conn`) as Array<{ pub_conn: boolean }>;
+        expect(t1[0]!.pub_conn).toBe(false);
       } finally {
         await adm.close();
       }
@@ -456,9 +469,163 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
       });
       await Bun.sleep(220);
       expect(await store.getEffectiveState("clock-test-node")).toBe("LEASE_EXPIRED_UNVERIFIED");
+
+      // Re-ingest with new closure MUST NOT launder back to FRESH in PG either...
+      await store.ingestNode(
+        {
+          logical_node_id: "clock-test-node",
+          repo_id: "r",
+          git_commit_sha: "c2",
+          dep_closure_sha: "cl-clock-2",
+          ir_schema_version: "1.0.0",
+          canonical_sha256: `sha256:${"e".repeat(64)}`,
+          is_confirmed: true,
+          source_time: "2026-12-29T00:01:00Z",
+          deps: [],
+          closure_complete: true,
+        },
+        "test",
+      );
+      expect(await store.getEffectiveState("clock-test-node")).toBe("LEASE_EXPIRED_UNVERIFIED");
+
+      // ...AND attaching a fresh unexpired lease matching cl-clock-2 MUST cleanly restore FRESH!
+      await store.attachLease("clock-test-node", {
+        level: "STATIC_VERIFIED",
+        isolation: "TARGET_VM_ISOLATED",
+        toolchain_sha: "t",
+        env_hw_profile_sha: "h",
+        dep_closure_sha: "cl-clock-2",
+        expires_at_iso: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(await store.getEffectiveState("clock-test-node")).toBe("FRESH");
+
+      // PG16 approval_pauses invalidation on ancestor contentChanged (W3-E W3E-04)
+      const childSha = `sha256:${"f".repeat(64)}`;
+      await store.ingestNode(
+        {
+          logical_node_id: "clock-child",
+          repo_id: "r",
+          git_commit_sha: "c2",
+          dep_closure_sha: "cl-child",
+          ir_schema_version: "1.0.0",
+          canonical_sha256: childSha,
+          is_confirmed: true,
+          source_time: "2026-12-29T00:01:00Z",
+          deps: [{ to_node_id: "clock-test-node", precision: "COMPILER_EXACT" }],
+          closure_complete: true,
+        },
+        "test",
+      );
+      await store.createApprovalPause({
+        decision_id: "dec-w5-content-change",
+        approved_ir_schema_version: "1.0.0",
+        approved_contract_sha256: childSha,
+        risk: "R2",
+        non_omittable_risks: ["abi_break"],
+      });
+      await store.ingestNode(
+        {
+          logical_node_id: "clock-test-node",
+          repo_id: "r",
+          git_commit_sha: "c3",
+          dep_closure_sha: "cl-clock-3",
+          ir_schema_version: "1.0.0",
+          canonical_sha256: `sha256:${"d".repeat(64)}`,
+          is_confirmed: true,
+          source_time: "2026-12-29T00:02:00Z",
+          deps: [],
+          closure_complete: true,
+        },
+        "test",
+      );
+      const pending = (await admin`
+        SELECT count(*)::int AS cnt FROM approval_pauses WHERE decision_id = 'dec-w5-content-change' AND status = 'PENDING'
+      `) as Array<{ cnt: number }>;
+      expect(pending[0]!.cnt).toBe(0);
     } finally {
       await admin.close();
       await store.close();
     }
+  });
+
+  test("Wave 5 Critic 1 regressions: compiler -fpass-plugin/-B/@rsp, escaped-quote scrub, ProvisionalHold allowlist, NAT64/IP-literal/JCS/-Wp,-D", () => {
+    // 1. Compiler flag bypasses rejected cleanly
+    const stripped = stripPch(
+      [
+        {
+          directory: "/proj/build",
+          file: "a.cpp",
+          arguments: [
+            "clang++",
+            "-fpass-plugin=/tmp/evil.so",
+            "-Xclang",
+            "-fpass-plugin=/tmp/evil2.so",
+            "-Btools",
+            "-B.",
+            "@/tmp/outside.rsp",
+            "-std=c++23",
+            "-c",
+            "a.cpp",
+          ],
+        },
+      ],
+      { projectRoot: "/proj" },
+    );
+    expect(stripped.report.problems.length).toBe(5);
+    const cleaned = stripped.entries[0]!.arguments!.join(" ");
+    expect(cleaned).not.toContain("evil.so");
+    expect(cleaned).not.toContain("-Btools");
+    expect(cleaned).not.toContain("-B.");
+    expect(cleaned).not.toContain("@/tmp/outside.rsp");
+
+    // 2. Escaped quotes inside quoted secrets scrubbed completely without leaking tail + URL password with '@'
+    const esc = scrubLiteral('api_key: "x\\"y z" and "password" : "p\\"q r" and postgres://u:p@ss@db.local/app');
+    expect(esc.value).not.toContain("y z");
+    expect(esc.value).not.toContain("q r");
+    expect(esc.value).not.toContain("p@ss");
+    expect(esc.value).not.toContain("ss@db.local");
+
+    // 3. ProvisionalHold strict allowlist rejects arbitrary/Cyrillic automation names while accepting registered "Ai-Lin"
+    const hDefault = new ProvisionalHold("h-allow", 1000, 100, () => 1050);
+    for (const bad of ["chatgpt", "dependabot", "jenkins", "grok", "renovate", "automation", "\u0430gent"]) {
+      expect(() => hDefault.dismiss(bad, "bypass")).toThrow(/HUMAN_ACTOR_REQUIRED/);
+    }
+    const hCustom = new ProvisionalHold("h-ailin", 1000, 100, () => 1050, new Set(["Ai-Lin"]));
+    hCustom.dismiss("Ai-Lin", "human review");
+    expect(hCustom.state).toBe("DISMISSED");
+
+    // 4. SSRF blocks NAT64, 6to4, IPv4-compat, 192.0.0.1, localtest.me; registrableDomain rejects IP literals
+    const broker = new S2QuarantineBroker();
+    const base = { verbatim_quote: "q", context_window: "q", dom_anchor: "#a", snapshot: "ok", redirect_chain: [] as string[], fetched_at: "2026-12-29T00:00:00Z" };
+    for (const bad of [
+      "https://[64:ff9b::a9fe:a9fe]/x",
+      "https://[2002:7f00:1::1]/x",
+      "https://[::7f00:1]/x",
+      "https://192.0.0.1/x",
+      "https://sub.localtest.me/x",
+    ]) {
+      expect(() => broker.ingest({ ...base, canonical_url: bad }), bad).toThrow(/S2_BAD_CANONICAL_URL/);
+    }
+    expect(registrableDomain("1.2.3.4")).toBeNull();
+    expect(registrableDomain("1.2.9.4")).toBeNull();
+
+    // 5. -Wp,-D... affects closure hash; canonicalJson handles Date/functions/Map/Set; zero-width & Unicode tags stripped
+    const c1 = computeClosureHash({
+      argv: ["-std=c++23", "-Wp,-DFOO=1", "-c"],
+      transitiveFiles: { "a.cpp": "int x;" },
+      compilerDigest: "c", sysrootDigest: "s", targetTriple: "t", indexerVersion: "i",
+      linkerDigest: "l", scopedDepClosureDigest: "d", scopedCodegenDigest: "g", scopedEnvHash: "e",
+    });
+    const c2 = computeClosureHash({
+      argv: ["-std=c++23", "-Wp,-DFOO=2", "-c"],
+      transitiveFiles: { "a.cpp": "int x;" },
+      compilerDigest: "c", sysrootDigest: "s", targetTriple: "t", indexerVersion: "i",
+      linkerDigest: "l", scopedDepClosureDigest: "d", scopedCodegenDigest: "g", scopedEnvHash: "e",
+    });
+    expect(c1.closure_hash).not.toBe(c2.closure_hash);
+    expect(canonicalJson({ d: new Date("2026-12-29T00:00:00.000Z"), fn: () => 1 })).toBe('{"d":"2026-12-29T00:00:00.000Z"}');
+    expect(() => canonicalJson(new Map())).toThrow(/UNSUPPORTED_JCS_TYPE/);
+    expect(() => canonicalJson(new Set())).toThrow(/UNSUPPORTED_JCS_TYPE/);
+    expect(stripControlAndBidi("ok\u200B\u{E0041}end")).toBe("okend");
   });
 });

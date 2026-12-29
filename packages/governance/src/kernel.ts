@@ -3,15 +3,11 @@
  * Zero external dependencies (Bun / Node stdlib + Postgres 16 only).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { arch, platform, release } from "node:os";
 import { SQL } from "bun";
-import type { PgOverlayStore } from "../../overlay/src/pg-store.ts";
-import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
-
-const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
-const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+import { FAIL_CLOSED_STATES, type TrustState } from "../../overlay/src/types.ts";
+import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 
 // ---------------------------------------------------------------------------
 // 1. Host Fingerprint & Capability Preflight (S04-03, S04-13: skip != pass)
@@ -66,9 +62,8 @@ export function probeHostFingerprint(): HostFingerprint {
   if (os === "linux") {
     try {
       const val = Number.parseInt(readFileSync("/proc/sys/kernel/perf_event_paranoid", "utf8").trim(), 10);
-      capabilities.perf = val >= 2
-        ? { status: "DENIED", detail: `perf_event_paranoid=${val}` }
-        : probeTool("perf", ["--version"]);
+      capabilities.perf =
+        val >= 2 ? { status: "DENIED", detail: `perf_event_paranoid=${val}` } : probeTool("perf", ["--version"]);
     } catch {
       capabilities.perf = { status: "ABSENT", detail: "no perf_event_paranoid" };
     }
@@ -77,12 +72,12 @@ export function probeHostFingerprint(): HostFingerprint {
   }
 
   const core = { os, arch: arch(), kernel_release: release(), pagesize_bytes: pagesize, cacheline_bytes: cacheline, bun_version: Bun.version };
-  const host_fp = `sha256:${sha256(JSON.stringify(core))}`;
+  const host_fp = `sha256:${sha256Hex(canonicalJson(core))}`;
   return { ...core, capabilities, host_fp };
 }
 
 // ---------------------------------------------------------------------------
-// 2. Hash-Chained Ledger & Fenced Job Helpers (Postgres 16)
+// 2. Tamper-Evident Hash-Chained Ledger & Fenced Job Helpers (Postgres 16)
 // ---------------------------------------------------------------------------
 export type LedgerKind =
   | "ASSUMPTION"
@@ -112,6 +107,41 @@ export interface AppendLedgerInput {
   expires_at_iso?: string | null;
 }
 
+interface LedgerHashFields {
+  prev_hash: string;
+  kind: string;
+  subject_id: string;
+  state: string;
+  proof_class: string | null;
+  abstain_reason: string | null;
+  host_fp: string | null;
+  probe_sha: string | null;
+  overlay_epoch_uuid: string | null;
+  overlay_seq: number | null;
+  actor_id: string;
+  payload_json: unknown;
+}
+
+/** Deterministic content hash over all stored ledger fields (recomputable by verifyChain to detect column edits!). */
+function computeLedgerEntryHash(f: LedgerHashFields): string {
+  return sha256Hex(
+    canonicalJson({
+      prev_hash: f.prev_hash,
+      kind: f.kind,
+      subject_id: f.subject_id,
+      state: f.state,
+      proof_class: f.proof_class,
+      abstain_reason: f.abstain_reason,
+      host_fp: f.host_fp,
+      probe_sha: f.probe_sha,
+      overlay_epoch_uuid: f.overlay_epoch_uuid,
+      overlay_seq: f.overlay_seq,
+      actor_id: f.actor_id,
+      payload_json: f.payload_json,
+    }),
+  );
+}
+
 export class GovernanceLedger {
   private readonly sql: SQL;
 
@@ -123,15 +153,28 @@ export class GovernanceLedger {
     await this.sql.close();
   }
 
-  /** Append one hash-chained row inside a serialized transaction (tamper-evident S07-16 / S24-14). */
+  /** Append one deterministic hash-chained row inside a serialized transaction (S07-16 / S24-14). */
   async append(inp: AppendLedgerInput): Promise<{ seq: number; entry_hash: string }> {
     return await this.sql.begin(async (tx) => {
-      // Advisory xact lock serializes hash chain heads without holding session-level locks (W3E-05!)
       await tx`SELECT pg_advisory_xact_lock(732003)`;
       const last = (await tx`SELECT entry_hash FROM bp_ledger ORDER BY seq DESC LIMIT 1`) as Array<{ entry_hash: string }>;
       const prevHash = last[0]?.entry_hash ?? "GENESIS";
-      const payloadStr = JSON.stringify(inp.payload ?? {});
-      const entryHash = sha256(`${prevHash}|${inp.kind}|${inp.subject_id}|${inp.state}|${inp.actor_id}|${payloadStr}|${crypto.randomUUID()}`);
+      const normalizedPayload = JSON.parse(canonicalJson(inp.payload ?? {}));
+      const entryHash = computeLedgerEntryHash({
+        prev_hash: prevHash,
+        kind: inp.kind,
+        subject_id: inp.subject_id,
+        state: inp.state,
+        proof_class: inp.proof_class ?? null,
+        abstain_reason: inp.abstain_reason ?? null,
+        host_fp: inp.host_fp ?? null,
+        probe_sha: inp.probe_sha ?? null,
+        overlay_epoch_uuid: inp.overlay_epoch_uuid ?? null,
+        overlay_seq: inp.overlay_seq ?? null,
+        actor_id: inp.actor_id,
+        payload_json: normalizedPayload,
+      });
+      const payloadStr = canonicalJson(normalizedPayload);
       const rows = (await tx`
         INSERT INTO bp_ledger (
           prev_hash, entry_hash, kind, subject_id, state, proof_class, abstain_reason,
@@ -149,79 +192,235 @@ export class GovernanceLedger {
     });
   }
 
-  /** Verify entire hash chain linkage (detects any silent row deletion or prev_hash tampering). */
-  async verifyChain(): Promise<{ ok: boolean; count: number; broken_at_seq: number | null }> {
-    const rows = (await this.sql`SELECT seq, prev_hash, entry_hash FROM bp_ledger ORDER BY seq ASC`) as Array<{
-      seq: string | number;
-      prev_hash: string;
-      entry_hash: string;
-    }>;
+  /**
+   * Recompute EVERY row's hash from stored DB columns and verify prev_hash linkage + optional expected head/count.
+   * Detects column edits, middle deletions, and tail truncation!
+   */
+  async verifyChain(expected?: {
+    minCount?: number;
+    expectedHeadHash?: string;
+  }): Promise<{ ok: boolean; count: number; head_hash: string; broken_at_seq: number | null; reason: string }> {
+    const rows = (await this.sql`
+      SELECT seq, prev_hash, entry_hash, kind::text AS kind, subject_id, state,
+             proof_class, abstain_reason, host_fp, probe_sha,
+             overlay_epoch_uuid::text AS overlay_epoch_uuid, overlay_seq, actor_id, payload_json
+      FROM bp_ledger
+      ORDER BY seq ASC
+    `) as Array<LedgerHashFields & { seq: string | number; entry_hash: string; overlay_seq: string | number | null }>;
+
     let expectedPrev = "GENESIS";
     for (const r of rows) {
-      if (r.prev_hash !== expectedPrev) return { ok: false, count: rows.length, broken_at_seq: Number(r.seq) };
+      const seq = Number(r.seq);
+      if (r.prev_hash !== expectedPrev) {
+        return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: seq, reason: "PREV_HASH_MISMATCH" };
+      }
+      const parsedPayload = typeof r.payload_json === "string" ? JSON.parse(r.payload_json) : r.payload_json;
+      const recomputed = computeLedgerEntryHash({
+        prev_hash: r.prev_hash,
+        kind: r.kind,
+        subject_id: r.subject_id,
+        state: r.state,
+        proof_class: r.proof_class ?? null,
+        abstain_reason: r.abstain_reason ?? null,
+        host_fp: r.host_fp ?? null,
+        probe_sha: r.probe_sha ?? null,
+        overlay_epoch_uuid: r.overlay_epoch_uuid ?? null,
+        overlay_seq: r.overlay_seq === null || r.overlay_seq === undefined ? null : Number(r.overlay_seq),
+        actor_id: r.actor_id,
+        payload_json: parsedPayload,
+      });
+      if (recomputed !== r.entry_hash) {
+        return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: seq, reason: "ROW_HASH_TAMPERED" };
+      }
       expectedPrev = r.entry_hash;
     }
-    return { ok: true, count: rows.length, broken_at_seq: null };
+    if (expected?.minCount !== undefined && rows.length < expected.minCount) {
+      return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: null, reason: "TAIL_TRUNCATED" };
+    }
+    if (expected?.expectedHeadHash !== undefined && expectedPrev !== expected.expectedHeadHash) {
+      return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: null, reason: "HEAD_HASH_MISMATCH" };
+    }
+    return { ok: true, count: rows.length, head_hash: expectedPrev, broken_at_seq: null, reason: "OK" };
   }
 
-  /** S04-02: Disproving an assumption records DISPROVED_ASSUMPTION and auto-taints dependent overlay nodes! */
+  /**
+   * S04-02: Atomically records DISPROVED_ASSUMPTION in bp_ledger AND reverse-transitively retracts/taints
+   * all dependent overlay nodes + invalidates affected pending approval_pauses in ONE ACID Postgres transaction!
+   */
   async disproveAssumptionAndTaint(
     assumptionId: string,
     dependentNodeIds: ReadonlyArray<string>,
-    overlay: PgOverlayStore,
     actorId: string,
     evidence: Record<string, unknown>,
   ): Promise<{ tainted_nodes: string[]; ledger_seq: number }> {
-    const cursor = await overlay.getCursor();
-    const rec = await this.append({
-      kind: "ASSUMPTION",
-      subject_id: assumptionId,
-      state: "DISPROVED_ASSUMPTION",
-      actor_id: actorId,
-      overlay_epoch_uuid: cursor.overlay_epoch_uuid,
-      overlay_seq: cursor.logical_seq,
-      payload: { ...evidence, dependents: [...dependentNodeIds].sort(cmp) },
+    return await this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(732003)`;
+      const epRows = (await tx`
+        UPDATE overlay_epoch
+        SET logical_seq = logical_seq + 1, updated_at = clock_timestamp()
+        WHERE id = 1
+        RETURNING overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq
+      `) as Array<{ overlay_epoch_uuid: string; logical_seq: string | number }>;
+      const epUuid = epRows[0]!.overlay_epoch_uuid;
+      const seq = Number(epRows[0]!.logical_seq);
+
+      const tainted = new Set<string>();
+      for (const rootId of dependentNodeIds) {
+        const revRows = (await tx`
+          WITH RECURSIVE rev_deps(node_id) AS (
+            SELECT ${rootId}::text
+            UNION
+            SELECT e.from_node_id
+            FROM bp_overlay_edges e
+            JOIN rev_deps r ON e.to_node_id = r.node_id
+            WHERE e.kind = 'DEPENDS_ON'
+          )
+          SELECT node_id FROM rev_deps
+        `) as Array<{ node_id: string }>;
+        for (const r of revRows) tainted.add(r.node_id);
+
+        await tx`
+          UPDATE bp_overlay_nodes
+          SET state = 'TAINTED_PENDING_REVERIFY'::trust_state,
+              replaced_by_node_id = ${`${rootId}@assumption-reverify`},
+              valid_to = clock_timestamp(),
+              overlay_seq = ${seq},
+              taint_flags = array_append(taint_flags, ${`ASSUMPTION_DISPROVED:${assumptionId}`})
+          WHERE logical_node_id = ${rootId} AND state <> 'RETRACTED_NO_REPLACEMENT'::trust_state
+        `;
+        const downstream = revRows.map((r) => r.node_id).filter((id) => id !== rootId);
+        for (const depId of downstream) {
+          await tx`
+            UPDATE bp_overlay_nodes
+            SET state = 'TAINTED_PENDING_REVERIFY'::trust_state,
+                overlay_seq = ${seq},
+                taint_flags = array_append(taint_flags, ${`ASSUMPTION_DISPROVED:${assumptionId}`})
+            WHERE logical_node_id = ${depId} AND state <> 'RETRACTED_NO_REPLACEMENT'::trust_state
+          `;
+        }
+        for (const id of revRows.map((r) => r.node_id)) {
+          await tx`
+            UPDATE approval_pauses
+            SET status = 'INVALIDATED_BY_TAINT', resolved_at = clock_timestamp()
+            WHERE status = 'PENDING'
+              AND approved_contract_sha256 IN (SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ${id})
+          `;
+        }
+      }
+
+      const sortedTainted = [...tainted].sort(cmpCodeUnit);
+      const last = (await tx`SELECT entry_hash FROM bp_ledger ORDER BY seq DESC LIMIT 1`) as Array<{ entry_hash: string }>;
+      const prevHash = last[0]?.entry_hash ?? "GENESIS";
+      const normalizedPayload = JSON.parse(canonicalJson({ ...evidence, dependents: [...dependentNodeIds].sort(cmpCodeUnit), tainted: sortedTainted }));
+      const entryHash = computeLedgerEntryHash({
+        prev_hash: prevHash,
+        kind: "ASSUMPTION",
+        subject_id: assumptionId,
+        state: "DISPROVED_ASSUMPTION",
+        proof_class: null,
+        abstain_reason: null,
+        host_fp: null,
+        probe_sha: null,
+        overlay_epoch_uuid: epUuid,
+        overlay_seq: seq,
+        actor_id: actorId,
+        payload_json: normalizedPayload,
+      });
+      const rec = (await tx`
+        INSERT INTO bp_ledger (
+          prev_hash, entry_hash, kind, subject_id, state, overlay_epoch_uuid, overlay_seq, actor_id, payload_json
+        )
+        VALUES (
+          ${prevHash}, ${entryHash}, 'ASSUMPTION'::bp_ledger_kind, ${assumptionId}, 'DISPROVED_ASSUMPTION',
+          ${epUuid}::uuid, ${seq}, ${actorId}, ${canonicalJson(normalizedPayload)}::jsonb
+        )
+        RETURNING seq
+      `) as Array<{ seq: string | number }>;
+      return { tainted_nodes: sortedTainted, ledger_seq: Number(rec[0]!.seq) };
     });
-    const tainted = new Set<string>();
-    for (const nodeId of dependentNodeIds) {
-      const cascade = await overlay.retractError(nodeId, actorId, `${nodeId}@assumption-reverify`);
-      tainted.add(nodeId);
-      for (const c of cascade) tainted.add(c);
-    }
-    return { tainted_nodes: [...tainted].sort(cmp), ledger_seq: rec.seq };
   }
 
-  /** S07-01: Enqueue, claim with monotonic fence + DB clock_timestamp(), and fenced-commit rejecting zombie workers. */
-  async enqueueJob(params: { kind: string; flight_key: string; input_hash: string; lane?: 0 | 1 | 2; cause_id?: number; depth?: number }): Promise<number> {
+  /** S07-01/04/09: Idempotent enqueue (handles ready duplicates cleanly; DB trigger derives depth from cause_id). */
+  async enqueueJob(params: {
+    kind: string;
+    flight_key: string;
+    input_hash: string;
+    lane?: 0 | 1 | 2;
+    max_attempts?: number;
+    cause_id?: number;
+    depth?: number;
+  }): Promise<number> {
     const rows = (await this.sql`
-      INSERT INTO bp_ops_job (kind, flight_key, input_hash, lane, cause_id, depth)
-      VALUES (${params.kind}, ${params.flight_key}, ${params.input_hash}, ${params.lane ?? 1}, ${params.cause_id ?? null}, ${params.depth ?? 0})
+      INSERT INTO bp_ops_job (kind, flight_key, input_hash, lane, max_attempts, cause_id, depth)
+      VALUES (
+        ${params.kind}, ${params.flight_key}, ${params.input_hash}, ${params.lane ?? 1},
+        ${params.max_attempts ?? 5}, ${params.cause_id ?? null}, ${params.depth ?? 0}
+      )
+      ON CONFLICT (flight_key) WHERE state = 'ready'
+      DO UPDATE SET input_hash = EXCLUDED.input_hash
       RETURNING job_id
     `) as Array<{ job_id: string | number }>;
     return Number(rows[0]!.job_id);
   }
 
-  async claimJob(lanes: number[] = [0, 1, 2], leaseSeconds = 60): Promise<{ job_id: number; fence: number; kind: string } | null> {
-    const rows = (await this.sql`
+  /** Reaps expired leased jobs back to 'ready' (if attempts < max_attempts) or 'dead' DLQ (S07-04). */
+  async reapExpiredLeases(backoffSeconds = 0): Promise<{ requeued: number; dead_lettered: number }> {
+    return await this.sql.begin(async (tx) => this.reapExpiredLeasesTx(tx, backoffSeconds));
+  }
+
+  private async reapExpiredLeasesTx(tx: SQL, backoffSeconds = 0): Promise<{ requeued: number; dead_lettered: number }> {
+    const dead = (await tx`
       UPDATE bp_ops_job
-      SET state = 'leased',
-          fence = nextval('bp_ops_fence_seq'),
-          attempts = attempts + 1,
-          lease_until = clock_timestamp() + make_interval(secs => ${leaseSeconds})
-      WHERE job_id = (
-        SELECT c.job_id FROM bp_ops_job c
-        WHERE c.state = 'ready'
-          AND c.run_after <= clock_timestamp()
-          AND c.lane = ANY(${lanes}::smallint[])
-          AND NOT EXISTS (SELECT 1 FROM bp_ops_job l WHERE l.flight_key = c.flight_key AND l.state = 'leased')
-        ORDER BY c.lane ASC, c.run_after ASC
-        FOR UPDATE SKIP LOCKED
-        LIMIT 1
-      )
-      RETURNING job_id, fence, kind
-    `) as Array<{ job_id: string | number; fence: string | number; kind: string }>;
-    if (rows.length === 0) return null;
-    return { job_id: Number(rows[0]!.job_id), fence: Number(rows[0]!.fence), kind: rows[0]!.kind };
+      SET state = 'dead', lease_until = NULL
+      WHERE state = 'leased' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
+      RETURNING job_id
+    `) as Array<{ job_id: string | number }>;
+
+    // If a newer 'ready' job already exists for the same flight_key, supersede the expired leased one instead of colliding with unique index!
+    await tx`
+      UPDATE bp_ops_job l
+      SET state = 'superseded', lease_until = NULL
+      WHERE l.state = 'leased' AND l.lease_until <= clock_timestamp() AND l.attempts < l.max_attempts
+        AND EXISTS (SELECT 1 FROM bp_ops_job r WHERE r.flight_key = l.flight_key AND r.state = 'ready')
+    `;
+
+    const requeued = (await tx`
+      UPDATE bp_ops_job
+      SET state = 'ready',
+          lease_until = NULL,
+          run_after = clock_timestamp() + make_interval(secs => ${backoffSeconds})
+      WHERE state = 'leased' AND lease_until <= clock_timestamp() AND attempts < max_attempts
+      RETURNING job_id
+    `) as Array<{ job_id: string | number }>;
+
+    return { requeued: requeued.length, dead_lettered: dead.length };
+  }
+
+  /** Reaps expired leases first, then claims highest-priority ready job with monotonic fence + DB clock_timestamp(). */
+  async claimJob(lanes: number[] = [0, 1, 2], leaseSeconds = 60): Promise<{ job_id: number; fence: number; kind: string; attempts: number } | null> {
+    return await this.sql.begin(async (tx) => {
+      await this.reapExpiredLeasesTx(tx, 0);
+      const rows = (await tx`
+        UPDATE bp_ops_job
+        SET state = 'leased',
+            fence = nextval('bp_ops_fence_seq'),
+            attempts = attempts + 1,
+            lease_until = clock_timestamp() + make_interval(secs => ${leaseSeconds})
+        WHERE job_id = (
+          SELECT c.job_id FROM bp_ops_job c
+          WHERE c.state = 'ready'
+            AND c.run_after <= clock_timestamp()
+            AND c.lane = ANY(${lanes}::smallint[])
+            AND NOT EXISTS (SELECT 1 FROM bp_ops_job l WHERE l.flight_key = c.flight_key AND l.state = 'leased')
+          ORDER BY c.lane ASC, c.run_after ASC
+          FOR UPDATE SKIP LOCKED
+          LIMIT 1
+        )
+        RETURNING job_id, fence, kind, attempts
+      `) as Array<{ job_id: string | number; fence: string | number; kind: string; attempts: number }>;
+      if (rows.length === 0) return null;
+      return { job_id: Number(rows[0]!.job_id), fence: Number(rows[0]!.fence), kind: rows[0]!.kind, attempts: Number(rows[0]!.attempts) };
+    });
   }
 
   async commitFencedJob(jobId: number, fence: number): Promise<boolean> {
@@ -233,6 +432,74 @@ export class GovernanceLedger {
         RETURNING job_id
       `) as Array<{ job_id: string | number }>;
       return ok.length === 1;
+    });
+  }
+
+  /**
+   * W3E-08: Atomic Verification-to-Execution TOCTOU Receipt Gate executed in ONE REPEATABLE READ READ ONLY transaction.
+   * Rejects dummy cursors, empty read sets, future read_seq, rotated epochs, expired/mutated/fail-closed nodes, and active PAUSE_CONSUMERS holds.
+   */
+  async verifyActuationReceipt(receipt: ActuationReceipt): Promise<{ ok: boolean; code: string; detail: string }> {
+    if (DUMMY_EPOCHS.has(receipt.overlay_epoch_uuid.trim())) {
+      return { ok: false, code: "DUMMY_OVERLAY_CURSOR", detail: "receipt uses an unbound/dummy overlay_epoch_uuid" };
+    }
+    if (!Number.isInteger(receipt.read_seq) || receipt.read_seq < 0) {
+      return { ok: false, code: "INVALID_READ_SEQ", detail: `invalid read_seq: ${receipt.read_seq}` };
+    }
+    if (receipt.read_set.length === 0) {
+      return { ok: false, code: "EMPTY_READ_SET", detail: "actuation receipt must bind >= 1 verified contract node" };
+    }
+    return await this.sql.begin(async (tx) => {
+      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const ep = (await tx`SELECT overlay_epoch_uuid::text AS ep, logical_seq FROM overlay_epoch WHERE id = 1`) as Array<{
+        ep: string;
+        logical_seq: string | number;
+      }>;
+      if (ep.length === 0 || ep[0]!.ep !== receipt.overlay_epoch_uuid) {
+        return { ok: false, code: "STALE_EPOCH", detail: "overlay epoch rotated since verification" };
+      }
+      const curSeq = Number(ep[0]!.logical_seq);
+      if (receipt.read_seq > curSeq) {
+        return { ok: false, code: "FUTURE_READ_SEQ", detail: `receipt seq ${receipt.read_seq} > live seq ${curSeq}` };
+      }
+      for (const item of receipt.read_set) {
+        const rows = (await tx`
+          SELECT state, canonical_sha256, dep_closure_sha,
+                 (SELECT count(*)::int FROM verification_leases l WHERE l.logical_node_id = n.logical_node_id) AS lease_cnt,
+                 EXISTS (
+                   SELECT 1 FROM verification_leases l
+                   WHERE l.logical_node_id = n.logical_node_id
+                     AND l.dep_closure_sha = n.dep_closure_sha
+                     AND clock_timestamp() < l.expires_at
+                 ) AS has_live_lease
+          FROM bp_overlay_nodes n
+          WHERE n.logical_node_id = ${item.logical_node_id}
+        `) as Array<{
+          state: TrustState;
+          canonical_sha256: string;
+          dep_closure_sha: string;
+          lease_cnt: number;
+          has_live_lease: boolean;
+        }>;
+        if (rows.length === 0) return { ok: false, code: "READ_SET_MISSING", detail: `node missing: ${item.logical_node_id}` };
+        const n = rows[0]!;
+        const eff: TrustState =
+          !FAIL_CLOSED_STATES.has(n.state) && n.lease_cnt > 0 && !n.has_live_lease ? "LEASE_EXPIRED_UNVERIFIED" : n.state;
+        if (FAIL_CLOSED_STATES.has(eff)) {
+          return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${eff}` };
+        }
+        if (n.canonical_sha256 !== item.canonical_sha256 || n.dep_closure_sha !== item.dep_closure_sha) {
+          return { ok: false, code: "READ_SET_MUTATED", detail: `${item.logical_node_id} changed since receipt` };
+        }
+      }
+      const holds = (await tx`
+        SELECT count(*)::int AS cnt FROM provisional_holds
+        WHERE mode = 'PAUSE_CONSUMERS' AND status IN ('ACTIVE', 'ESCALATED_EXPIRED')
+      `) as Array<{ cnt: number }>;
+      if ((holds[0]?.cnt ?? 0) > 0) {
+        return { ok: false, code: "ACTIVE_PROVISIONAL_HOLD", detail: `${holds[0]!.cnt} consumer-pausing hold(s) active` };
+      }
+      return { ok: true, code: "OK", detail: "receipt verified live in atomic REPEATABLE READ snapshot" };
     });
   }
 }
@@ -263,7 +530,9 @@ export function evaluateMilestoneGate(receipts: ReadonlyArray<MilestoneReceipt>)
 
 /** Wilson 95% confidence interval + exact Rule-of-Three upper bound when k == 0 (S22-02 / S13-06). */
 export function wilson95(k: number, n: number): { rate: number | null; lo: number | null; hi: number | null; rule_of_three_ub95: number | null } {
-  if (n <= 0 || k < 0 || k > n) return { rate: null, lo: null, hi: null, rule_of_three_ub95: null };
+  if (!Number.isInteger(k) || !Number.isInteger(n) || n <= 0 || k < 0 || k > n) {
+    return { rate: null, lo: null, hi: null, rule_of_three_ub95: null };
+  }
   const z = 1.959963984540054;
   const p = k / n;
   const denom = 1 + (z * z) / n;
@@ -294,7 +563,7 @@ export function verifyDirectiveConformance(params: {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Unified NDJSON Telemetry Emitter (`bp.event/1`) + Abandoned-Run Detector (S13-01/02)
+// 4. Unified NDJSON Telemetry Emitter (`bp.event/1`) + Abandoned-Run Detector (S13-01/02/03)
 // ---------------------------------------------------------------------------
 export interface TelemetryEvent {
   schema: "bp.event/1";
@@ -312,13 +581,18 @@ export function appendTelemetryEvent(filePath: string, ev: TelemetryEvent): void
   appendFileSync(filePath, JSON.stringify(ev) + "\n", { encoding: "utf8" });
 }
 
-export function summarizeTelemetryRuns(ndjsonText: string, nowMs: number, deadlineMs = 6 * 3600 * 1000): {
+export function summarizeTelemetryRuns(
+  ndjsonText: string,
+  nowMs: number,
+  deadlineMs = 6 * 3600 * 1000,
+): {
   total_started: number;
   passed: number;
   failed: number;
   abandoned: number;
   open: number;
   rejected_lines: number;
+  unmatched_finishes: number;
 } {
   const starts = new Map<string, number>();
   const finishes = new Map<string, "PASS" | "FAIL" | "UNKNOWN">();
@@ -328,18 +602,28 @@ export function summarizeTelemetryRuns(ndjsonText: string, nowMs: number, deadli
     if (!line) continue;
     try {
       const ev = JSON.parse(line) as TelemetryEvent;
-      if (ev.schema !== "bp.event/1" || !ev.run_id) {
+      const parsedTs = Date.parse(ev.ts_event);
+      if (
+        ev.schema !== "bp.event/1" ||
+        !ev.run_id ||
+        !Number.isFinite(parsedTs) ||
+        parsedTs > nowMs + 60_000
+      ) {
         rejected++;
         continue;
       }
       const key = `${ev.run_id}:${ev.attempt}`;
-      if (ev.event_type === "run.started" && !starts.has(key)) starts.set(key, Date.parse(ev.ts_event));
+      if (ev.event_type === "run.started" && !starts.has(key)) starts.set(key, parsedTs);
       if (ev.event_type === "run.finished" && ev.outcome) finishes.set(key, ev.outcome);
     } catch {
       rejected++;
     }
   }
-  let passed = 0, failed = 0, abandoned = 0, open = 0;
+  let passed = 0,
+    failed = 0,
+    abandoned = 0,
+    open = 0,
+    unmatched = 0;
   for (const [key, startMs] of starts.entries()) {
     const fin = finishes.get(key);
     if (fin === "PASS") passed++;
@@ -347,7 +631,18 @@ export function summarizeTelemetryRuns(ndjsonText: string, nowMs: number, deadli
     else if (nowMs - startMs >= deadlineMs) abandoned++;
     else open++;
   }
-  return { total_started: starts.size, passed, failed, abandoned, open, rejected_lines: rejected };
+  for (const key of finishes.keys()) {
+    if (!starts.has(key)) unmatched++;
+  }
+  return {
+    total_started: starts.size,
+    passed,
+    failed,
+    abandoned,
+    open,
+    rejected_lines: rejected,
+    unmatched_finishes: unmatched,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -361,57 +656,87 @@ export interface ActuationReceipt {
   read_set: ReadonlyArray<{ logical_node_id: string; canonical_sha256: string; dep_closure_sha: string }>;
 }
 
+/** Convenience wrapper executing the atomic REPEATABLE READ receipt check via a GovernanceLedger instance. */
 export async function verifyActuationReceipt(
   receipt: ActuationReceipt,
-  overlay: PgOverlayStore,
+  ledger: GovernanceLedger,
 ): Promise<{ ok: boolean; code: string; detail: string }> {
-  if (DUMMY_EPOCHS.has(receipt.overlay_epoch_uuid.trim())) {
-    return { ok: false, code: "DUMMY_OVERLAY_CURSOR", detail: "receipt uses an unbound/dummy overlay_epoch_uuid" };
-  }
-  const cur = await overlay.getCursor();
-  if (cur.overlay_epoch_uuid !== receipt.overlay_epoch_uuid) {
-    return { ok: false, code: "STALE_EPOCH", detail: "overlay epoch rotated since verification" };
-  }
-  for (const item of receipt.read_set) {
-    const live = await overlay.getNode(item.logical_node_id);
-    if (!live) return { ok: false, code: "READ_SET_MISSING", detail: `node missing: ${item.logical_node_id}` };
-    if (FAIL_CLOSED_STATES.has(live.state)) {
-      return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${live.state}` };
-    }
-    if (live.canonical_sha256 !== item.canonical_sha256 || live.dep_closure_sha !== item.dep_closure_sha) {
-      return { ok: false, code: "READ_SET_MUTATED", detail: `${item.logical_node_id} changed since receipt` };
-    }
-  }
-  return { ok: true, code: "OK", detail: "receipt verified live" };
+  return ledger.verifyActuationReceipt(receipt);
 }
 
-/** W3E-09: Spawns child in its own POSIX process group (`detached: true`) and reaps `-pgid` on timeout (zero orphan grandchildren). */
+/**
+ * W3E-09: Spawns child in its own POSIX process group (`detached: true`), settles cleanly on spawn error
+ * (never hangs on missing binary), caps output bytes, and reaps `-pgid` on BOTH timeout and normal exit.
+ */
 export async function spawnIsolatedGroup(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; timeoutMs: number },
-): Promise<{ exitCode: number | null; timedOut: boolean; stdout: string; stderr: string }> {
+  opts: { cwd?: string; timeoutMs: number; maxOutputBytes?: number },
+): Promise<{ exitCode: number | null; timedOut: boolean; errorCode: string | null; stdout: string; stderr: string }> {
+  const maxBytes = opts.maxOutputBytes ?? 4 * 1024 * 1024;
   return await new Promise((resolvePromise) => {
-    const child = spawn(cmd, args, { cwd: opts.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    let settled = false;
+    let timedOut = false;
+    let outBytes = 0;
+    let errBytes = 0;
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
-    child.stdout?.on("data", (d: Buffer) => outChunks.push(d));
-    child.stderr?.on("data", (d: Buffer) => errChunks.push(d));
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (child.pid) {
-        try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+
+    const child = spawn(cmd, args, { cwd: opts.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+
+    const killGroup = () => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // already dead
+          }
+        }
       }
-    }, opts.timeoutMs);
-    child.on("close", (code) => {
+    };
+
+    const finish = (exitCode: number | null, errorCode: string | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      killGroup(); // always reap any detached grandchild surviving normal exit or timeout
       resolvePromise({
-        exitCode: code,
+        exitCode,
         timedOut,
+        errorCode,
         stdout: Buffer.concat(outChunks).toString("utf8"),
         stderr: Buffer.concat(errChunks).toString("utf8"),
       });
+    };
+
+    child.stdout?.on("data", (d: Buffer) => {
+      if (outBytes < maxBytes) {
+        const take = d.subarray(0, maxBytes - outBytes);
+        outChunks.push(take);
+        outBytes += take.length;
+      }
+    });
+    child.stderr?.on("data", (d: Buffer) => {
+      if (errBytes < maxBytes) {
+        const take = d.subarray(0, maxBytes - errBytes);
+        errChunks.push(take);
+        errBytes += take.length;
+      }
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, opts.timeoutMs);
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      finish(null, err.code ?? "SPAWN_ERROR");
+    });
+    child.on("close", (code) => {
+      finish(code, null);
     });
   });
 }

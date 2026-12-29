@@ -1,18 +1,62 @@
 #!/usr/bin/env bash
-# S20-01: Base-ref governance gate (runs BASE ref's governance/gate.ts against HEAD tree).
+# S20-01: Base-ref governance gate (runs BASE ref's governance/gate.ts AND BASE ref's governance/ratchet.json against HEAD tree).
+# Never uses `exec` before cleanup so the temporary worktree is always removed.
 set -euo pipefail
+
 subj=$(git rev-parse --show-toplevel)
-if git -C "$subj" rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then
-  base=$(git -C "$subj" rev-parse HEAD^1)
+allow_bootstrap=0
+pass_args=()
+for arg in "$@"; do
+  if [ "$arg" = "--allow-bootstrap" ]; then
+    allow_bootstrap=1
+  else
+    pass_args+=("$arg")
+  fi
+done
+
+if [ -n "${BP_BASE:-}" ]; then
+  base=$(git -C "$subj" rev-parse --verify "${BP_BASE}^{commit}")
+  if ! git -C "$subj" merge-base --is-ancestor "$base" HEAD; then
+    echo "FAIL: BP_BASE ($BP_BASE) is not an ancestor of HEAD" >&2
+    exit 1
+  fi
 else
-  base=${BP_BASE:-$(git -C "$subj" merge-base HEAD main 2>/dev/null || git -C "$subj" rev-parse HEAD)}
+  branch=$(git -C "$subj" rev-parse --abbrev-ref HEAD)
+  if [ "$branch" = "main" ]; then
+    if git -C "$subj" rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
+      base=$(git -C "$subj" rev-parse HEAD^1)
+    else
+      echo "FAIL: cannot determine parent base commit on root commit; pass --allow-bootstrap" >&2
+      exit 1
+    fi
+  else
+    if ! git -C "$subj" rev-parse -q --verify main >/dev/null 2>&1; then
+      echo "FAIL: local 'main' ref missing; set BP_BASE=<commit> explicitly (never falls back to HEAD)" >&2
+      exit 1
+    fi
+    base=$(git -C "$subj" merge-base HEAD main)
+  fi
 fi
+
 tmp=$(mktemp -d)
-trap 'git -C "$subj" worktree remove --force "$tmp" >/dev/null 2>&1 || rm -rf "$tmp"' EXIT
+cleanup() {
+  git -C "$subj" worktree remove --force "$tmp" >/dev/null 2>&1 || rm -rf "$tmp"
+}
+trap cleanup EXIT
+
 git -C "$subj" worktree add --detach -q "$tmp" "$base"
-if [ -f "$tmp/governance/gate.ts" ]; then
+
+if [ -f "$tmp/governance/gate.ts" ] && [ -f "$tmp/governance/ratchet.json" ]; then
   gate="$tmp/governance/gate.ts"
-else
+  base_dir="$tmp"
+elif [ "$allow_bootstrap" -eq 1 ]; then
   gate="$subj/governance/gate.ts"
+  base_dir="$subj"
+else
+  echo "FAIL: BASE commit ($base) lacks governance/gate.ts or governance/ratchet.json; refusing silent fallback to HEAD (pass --allow-bootstrap only when introducing the gate)" >&2
+  exit 1
 fi
-exec bun "$gate" --subject "$subj" "$@"
+
+rc=0
+bun "$gate" --base-dir "$base_dir" --subject "$subj" "${pass_args[@]}" || rc=$?
+exit "$rc"

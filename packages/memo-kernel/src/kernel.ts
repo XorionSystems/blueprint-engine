@@ -2,23 +2,24 @@
  * S25 Clean-Sheet Verifying-Trace Memo Kernel + 3-Valued SQL Verdict View (P1 + P4).
  *
  * Implements:
- * - S25-01: Content-addressed verifying-trace memoization with early cutoff
+ * - S25-01: Content-addressed verifying-trace memoization with early cutoff (supports persistent SQLite DB file!)
  * - S25-02: Negative dependencies (records probed-and-absent paths along include search order)
  * - S25-03: Output-hash retraction table checked on EVERY cache hit (blocks revert resurrection)
- * - S25-04: Rule code + compiler + argv + env closure baked into every node key
+ * - S25-04: Rule code + full sorted env/compiler/argv closure baked into every node key
  * - S25-06: 3-valued relational verdict view (`FRESH | STALE | UNKNOWN | RETRACTED`)
  *
  * Zero external dependencies (`bun:sqlite` + `node:crypto` stdlib only).
  */
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { canonicalJson, cmpCodeUnit } from "../../shared/src/canonical.ts";
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 
 export type DepRecord =
   | readonly ["file", string, string] // [kind, path, hash | "ABSENT"]
   | readonly ["probe_absent", string, string] // negative dep: earlier search path absent -> "ABSENT"
-  | readonly ["rule", string, string, string] // [kind, ruleId, key, outputHash]
+  | readonly ["rule", string, string, string] // [kind, ruleId, key, outputHash | "UNKNOWN"]
   | readonly ["env", string, string]; // [kind, key, hash]
 
 export type MemoVerdictState = "FRESH" | "STALE" | "UNKNOWN" | "RETRACTED";
@@ -52,11 +53,13 @@ export class VerifyingMemoKernel {
   private readonly rules = new Map<string, MemoRule>();
   private readonly files = new Map<string, string>();
   private readonly env = new Map<string, string>();
+  readonly dbPath: string;
 
-  constructor() {
-    this.db = new Database(":memory:");
+  constructor(dbPath = ":memory:") {
+    this.dbPath = dbPath;
+    this.db = new Database(dbPath);
     this.db.run(`
-      CREATE TABLE trace (
+      CREATE TABLE IF NOT EXISTS trace (
         node TEXT NOT NULL,
         deps_json TEXT NOT NULL,
         out_hash TEXT,
@@ -64,24 +67,24 @@ export class VerifyingMemoKernel {
         state TEXT NOT NULL CHECK (state IN ('FRESH','UNKNOWN')),
         PRIMARY KEY (node, deps_json)
       );
-      CREATE TABLE retracted_outputs (
+      CREATE TABLE IF NOT EXISTS retracted_outputs (
         out_hash TEXT PRIMARY KEY,
         reason TEXT NOT NULL
       );
-      CREATE TABLE rel_edge (
+      CREATE TABLE IF NOT EXISTS rel_edge (
         src TEXT NOT NULL,
         dst TEXT NOT NULL,
         pinned TEXT NOT NULL,
         PRIMARY KEY (src, dst)
       );
-      CREATE TABLE rel_current (
+      CREATE TABLE IF NOT EXISTS rel_current (
         id TEXT PRIMARY KEY,
         hash TEXT
       );
-      CREATE TABLE rel_retracted (
+      CREATE TABLE IF NOT EXISTS rel_retracted (
         id TEXT PRIMARY KEY
       );
-      CREATE VIEW rel_verdict AS
+      CREATE VIEW IF NOT EXISTS rel_verdict AS
       WITH RECURSIVE taint(id, why, root) AS (
         SELECT id, 'RETRACTED', id FROM rel_retracted
         UNION
@@ -117,16 +120,33 @@ export class VerifyingMemoKernel {
     this.db.run("INSERT OR REPLACE INTO retracted_outputs VALUES (?, ?)", [outHash, reason]);
   }
 
-  /** S25-06: 3-valued relational verdict query over explicit dependency facts. */
+  /** Export live recorded rule->file/rule dependency edges from the trace table for relational verification. */
+  exportTraceEdges(): Array<{ src: string; dst: string; pinned: string }> {
+    const rows = this.db.query("SELECT node, deps_json FROM trace ORDER BY node").all() as Array<{ node: string; deps_json: string }>;
+    const seen = new Map<string, { src: string; dst: string; pinned: string }>();
+    for (const r of rows) {
+      const deps = JSON.parse(r.deps_json) as DepRecord[];
+      for (const d of deps) {
+        if (d[0] === "file" || d[0] === "probe_absent") {
+          seen.set(`${r.node}\0file:${d[1]}`, { src: r.node, dst: `file:${d[1]}`, pinned: d[2] });
+        } else if (d[0] === "rule") {
+          seen.set(`${r.node}\0rule:${d[1]}:${d[2]}`, { src: r.node, dst: `rule:${d[1]}:${d[2]}`, pinned: d[3] });
+        }
+      }
+    }
+    return [...seen.values()];
+  }
+
+  /** S25-06: 3-valued relational verdict query over dependency facts. */
   evaluateRelationalVerdict(
     edges: ReadonlyArray<{ src: string; dst: string; pinned: string }>,
     current: Readonly<Record<string, string | null>>,
     retractedIds: ReadonlyArray<string>,
   ): Array<{ id: string; why: string; root: string }> {
     this.db.run("DELETE FROM rel_edge; DELETE FROM rel_current; DELETE FROM rel_retracted;");
-    for (const e of edges) this.db.run("INSERT INTO rel_edge VALUES (?, ?, ?)", [e.src, e.dst, e.pinned]);
+    for (const e of edges) this.db.run("INSERT OR REPLACE INTO rel_edge VALUES (?, ?, ?)", [e.src, e.dst, e.pinned]);
     for (const [id, h] of Object.entries(current)) {
-      if (h !== null) this.db.run("INSERT INTO rel_current VALUES (?, ?)", [id, h]);
+      if (h !== null) this.db.run("INSERT OR REPLACE INTO rel_current VALUES (?, ?)", [id, h]);
     }
     for (const id of retractedIds) this.db.run("INSERT OR IGNORE INTO rel_retracted VALUES (?)", [id]);
     return this.db.query("SELECT id, why, root FROM rel_verdict ORDER BY id, why, root").all() as Array<{
@@ -145,6 +165,15 @@ export class VerifyingMemoKernel {
     return sha256("E\0" + (this.env.get(name) ?? ""));
   }
 
+  /** S25-04: Global compiler/argv/env closure digest baked into every derived node key. */
+  private globalEnvClosureHash(): string {
+    const obj: Record<string, string> = {};
+    for (const k of [...this.env.keys()].sort(cmpCodeUnit)) {
+      obj[k] = this.env.get(k)!;
+    }
+    return sha256(canonicalJson(obj)).slice(0, 16);
+  }
+
   private isRetracted(outHash: string | null): boolean {
     if (!outHash) return false;
     return this.db.query("SELECT 1 FROM retracted_outputs WHERE out_hash = ?").get(outHash) !== null;
@@ -154,19 +183,23 @@ export class VerifyingMemoKernel {
     const recomputed: string[] = [];
     const stack = new Set<string>();
     const memo = new Map<string, MemoResult>();
+    const envHash = this.globalEnvClosureHash();
 
     const run = (rName: string, k: string): MemoResult => {
       const rule = this.rules.get(rName);
       if (!rule) {
         return { node: `${rName}:${k}`, state: "UNKNOWN", value: null, output_hash: null, cache_hit: false, recomputed_rules: recomputed, reason: "RULE_MISSING" };
       }
-      const node = `${rName}@${rule.code_digest}:${k}`;
+      // S25-04: node identity binds rule name, rule code_digest, compiler/argv/env closure hash, and key!
+      const node = `${rName}@${rule.code_digest}@env:${envHash}:${k}`;
       const hit = memo.get(node);
       if (hit) return hit;
-      if (stack.has(node)) throw new Error(`MEMO_CYCLE: ${node}`);
+      if (stack.has(node)) {
+        // Fail closed to UNKNOWN on dependency cycle (never throw uncaught exception)
+        return { node, state: "UNKNOWN", value: null, output_hash: null, cache_hit: false, recomputed_rules: recomputed, reason: `MEMO_CYCLE:${node}` };
+      }
       stack.add(node);
 
-      // Try verifying existing trace entries against LIVE inputs (including negative ABSENT deps!).
       const rows = this.db
         .query("SELECT deps_json, out_hash, out_val, state FROM trace WHERE node = ?")
         .all(node) as Array<{ deps_json: string; out_hash: string | null; out_val: string | null; state: "FRESH" | "UNKNOWN" }>;
@@ -185,11 +218,8 @@ export class VerifyingMemoKernel {
               resolved = { node, state: "RETRACTED", value: null, output_hash: null, cache_hit: false, recomputed_rules: recomputed, reason: `ANCESTOR_RETRACTED:${dep[1]}` };
               break outer;
             }
-            if (sub.state === "UNKNOWN") {
-              resolved = { node, state: "UNKNOWN", value: null, output_hash: null, cache_hit: false, recomputed_rules: recomputed, reason: `ANCESTOR_UNKNOWN:${dep[1]}` };
-              break outer;
-            }
-            if (sub.output_hash !== dep[3]) continue outer;
+            const subMarker = sub.state === "UNKNOWN" ? "UNKNOWN" : (sub.output_hash ?? "UNKNOWN");
+            if (subMarker !== dep[3]) continue outer;
           }
         }
         // Trace matched! Check S25-03 retraction table BEFORE returning cached output!
@@ -236,9 +266,9 @@ export class VerifyingMemoKernel {
               depReason = `ANCESTOR_RETRACTED:${subRule}`;
             } else if (sub.state === "UNKNOWN" && depState !== "RETRACTED") {
               depState = "UNKNOWN";
-              depReason = `ANCESTOR_UNKNOWN:${subRule}`;
+              depReason = sub.reason.startsWith("MEMO_CYCLE:") ? sub.reason : `ANCESTOR_UNKNOWN:${subRule}`;
             }
-            recorded.push(["rule", subRule, subKey, sub.output_hash ?? "NONE"]);
+            recorded.push(["rule", subRule, subKey, sub.state === "UNKNOWN" ? "UNKNOWN" : (sub.output_hash ?? "UNKNOWN")]);
             return { state: sub.state, value: sub.value, output_hash: sub.output_hash };
           },
         };
@@ -248,7 +278,8 @@ export class VerifyingMemoKernel {
           resolved = { node, state: "RETRACTED", value: null, output_hash: null, cache_hit: false, recomputed_rules: recomputed, reason: depReason };
         } else if (depState === "UNKNOWN" || outVal === null) {
           this.db.run("INSERT OR REPLACE INTO trace VALUES (?, ?, NULL, NULL, 'UNKNOWN')", [node, JSON.stringify(recorded)]);
-          resolved = { node, state: "UNKNOWN", value: null, output_hash: null, cache_hit: false, recomputed_rules: recomputed, reason: outVal === null ? "EXTRACTOR_OUTPUT_ABSENT" : depReason };
+          const finalReason = depState === "UNKNOWN" ? depReason : "EXTRACTOR_OUTPUT_ABSENT";
+          resolved = { node, state: "UNKNOWN", value: null, output_hash: null, cache_hit: false, recomputed_rules: recomputed, reason: finalReason };
         } else {
           const outHash = sha256(`${node}\0${outVal}`);
           if (this.isRetracted(outHash)) {

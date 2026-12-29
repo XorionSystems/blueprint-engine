@@ -145,7 +145,7 @@ flowchart LR
 | 8 | `S23-01`, `S23-09`, `S24-06` | `template1` + `PUBLIC` DB revoke + `auditNoPublicDatabaseGrants` + PG role quotas + tenant-keyed `FetchTicketLimiter` + `UNION` diamond `semanticBlastRadius` | **SHIPPED (Wave 5)** | `0` cross-tenant `CONNECT`/quota interference; 20-layer diamond `< 100 ms` |
 | 9 | `S25-01/02/03/06` | `VerifyingMemoKernel` + 135-case 9-class live head-to-head micro-spike (`ADOPT_S25_HYBRID_KERNEL`) | **SHIPPED (Wave 5)** | `0` false_fresh, `0` false_stale, `6.0x` fewer invalidation paths (`6->1`) |
 | 10 | `S04-01/03/13`, `S06-01`, `S22-01` | Unified 2-table `0003_governance_kernel.sql` (`bp_ledger` + `bp_ops_job`) with PG `CHECK` constraints, hash chain, host preflight, Wilson/rule-of-three | **SHIPPED (Wave 5)** | `<= 15` total SQL tables (`15` live: `12` overlay + `3` fact-index); `0` ungrounded `VERIFIED` or weak `GOAL` |
-| 11 | `S20-01/04`, `W3-D` | Base-ref `bin/gate` worktree runner + `governance/ratchet.json` Complexity Budget (`<= 10,500` LOC, `0` runtime deps, `<= 4,000` B `AGENTS.md`) | **SHIPPED (Wave 5)** | `0` skipped/todo tests; PR cannot weaken its own base-ref gate |
+| 11 | `S20-01/04`, `W3-D` | Base-ref `bin/gate` worktree runner (reads BASE `ratchet.json` + `migrations/RELEASED` SHA-256 ledger + JUnit XML anti-forgery) + tracked `.githooks/pre-push` (local; GitHub CI workflow deferred until `.github/` exists) | **SHIPPED_LOCAL (Wave 5)** | `0` skipped/todo tests; PR cannot weaken BASE `ratchet.json` or mutate released migrations |
 | 12 | `S10-01`, `S06-05`, `SUB-01` | Delete hardcoded fake benchmark constants; live-executed 4-arm + `null_empty`/`null_return_all` Goodhart benchmark | **SHIPPED (Wave 5)** | `live_executed: true`; `null_return_all` caught at `100%` FP vs v5 `0%` FP |
 | 13 | `S13-01/02/03` | `bp.event/1` NDJSON `O_APPEND` telemetry + `ABANDONED` crash-run denominator + torn-line loss accounting | **SHIPPED (Wave 5)** | `100%` started runs reach terminal or `ABANDONED`; `0` hot-DB analytics load |
 | 14 | `W3E-08`, `W3E-09` | Atomic `verifyActuationReceipt` (rejects dummy `bp-ingest`/zero cursors & stale epochs) + `spawnIsolatedGroup` (`kill(-pgid, SIGKILL)` grandchild reaper) | **SHIPPED (Wave 5)** | `0` surviving grandchild PIDs (`ESRCH` live-verified); `0` dummy cursors accepted |
@@ -177,10 +177,10 @@ Wave 5 **deleted** the hardcoded zero-execution `DEFAULT_BENCHMARK_TASKS` table 
 | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | **`null_empty`** (Goodhart Null 1) | YES | `0.00` | `0.00` | `0.00` | `1` | `0.00` | `0.00` | Fails recall & holdouts |
 | **`null_return_all`** (Goodhart Null 2) | YES | `1.00` | **`1.00`** | **`1.00`** | `1` | `0.00` | `0.00` | Caught by paired FP & stale gates |
-| **`raw_repo`** (Unindexed full-file read) | YES | `0.25` | `0.00` | `0.50` | `2,940` | `0.25` | `0.25` | High token cost + 50% stale cites |
-| **`treesitter_rag`** (Syntactic chunks + RAG) | YES | `0.25` | `0.00` | `0.75` | `1,280` | `0.25` | `0.25` | No overlay taint -> 75% stale cites |
-| **`static_scip_only`** (Static symbols only) | YES | `0.50` | `0.00` | `0.25` | `640` | `0.50` | `0.50` | Misses runtime drift & retractions |
-| **`blueprint_forge_v5`** (4-Truth + Overlay) | **YES** | **`1.00`** | **`0.00`** | **`0.00`** | **`128`** | **`1.00`** | **`1.00`** | **PASS — beats all baselines & nulls** |
+| **`raw_repo`** (Unindexed full-file read) | YES | `0.25` | `0.00` | `0.25` | `2,885` | `0.25` | `0.25` | High token cost + 25% stale cites |
+| **`treesitter_rag`** (Top-K lexical chunks) | YES | `0.25` | `0.00` | `1.00` | `786` | `0.25` | `0.25` | No overlay taint -> 100% stale cites |
+| **`static_scip_only`** (Static symbols/seams only) | YES | `0.25` | `0.00` | `0.25` | `1,258` | `0.25` | `0.25` | Misses runtime drift, overlay & SemVer |
+| **`blueprint_forge_v5`** (4-Truth + Overlay + Cards) | **YES** | **`1.00`** | **`0.00`** | **`0.00`** | **`128`** | **`1.00`** | **`1.00`** | **PASS — beats all baselines & nulls** |
 
 ### 4.2 Live-Executed S25 Clean-Sheet Paradigm vs v5 Head-to-Head Tie-Breaker (`benchmarks/paradigm_head_to_head.ts`)
 Ran **135 executable mutations** across all **9 labelled mutation classes** (`comment_only`, `semantic_memory_order_weaken`, `include_shadow_negative_dep`, `flag_change`, `compiler_upgrade`, `checker_rule_change`, `delete_dependency`, `revert_after_retract`, `extractor_output_dropped`):
@@ -190,9 +190,8 @@ Ran **135 executable mutations** across all **9 labelled mutation classes** (`co
 | **`false_fresh` (Soundness failures)** | **HARD GATE (`== 0`)** | `45/135` pre-W5 -> **`30/135` post-W5** (`flag_change` closed `15->0`; `15` include-shadow + `15` revert-after-retract remain) | **`0 / 135`** | **S25 PASS** |
 | **`clean_vs_incremental_mismatch`** | **HARD GATE (`== 0`)** | `15 / 135` | **`0 / 135`** | **S25 PASS** |
 | **`false_stale_rate` (`comment_only`)** | **PAIRED GATE (`<= v5`)** | `1.00` (`15/15` over-invalidated) | **`0.00`** (`0/15`, early-cutoff!) | **S25 PASS** |
-| **`invalidation_code_paths`** | **ADOPTION GATE (`>= 5x` drop)** | `6` | **`1`** (`6.0x` reduction) | **S25 PASS** |
-| **`custom_loc`** | **COMPLEXITY BUDGET** | `1,638` pre-W5 -> **`1,699` post-W5** LOC | **`271` LOC** (`6.3x` smaller) | **S25 PASS** |
-| **`persistent_stores`** | **HARD GATE (`<= 1`)** | `2` | **`1`** | **S25 PASS** |
+| **`persisted_across_reopen`** | **HARD GATE (`true`)** | `false` (`OverlayStore` in-memory) | **`true`** (file-backed SQLite reopen hit) | **S25 PASS** |
+| **`custom_loc`** | **COMPLEXITY GATE (`>= 3x` drop)** | `1,638` pre-W5 -> **`1,714` post-W5** LOC | **`302` LOC** (**`5.68x`** smaller) | **S25 PASS** |
 | **Binding Decision** | — | — | — | **`ADOPT_S25_HYBRID_KERNEL`** |
 
 **Architectural Binding Outcome:** Adopt S25's **verifying-trace memo + negative-dependency probes (`S25-02`) + output-hash retraction table (`S25-03`) + 3-valued relational SQL verdict view (`S25-06`)** *inside* `blueprint-forge`'s hardened multi-tenant Postgres 16 Overlay (preserving Postgres ACID leases, `approval_pauses`, PITR epoch rotation, and DB-per-tenant isolation that pure Git+SQLite `S25-12` cannot satisfy). **P2 Unified Executable IR remains permanently rejected** due to common-mode failure.
@@ -236,7 +235,7 @@ Enforced mechanically on every commit via `bin/gate` (which checks out merge-bas
 
 | Budget Dimension | Pre-W5 Baseline | Hard Pinnacle Cap | Wave 5 Live Observed (`bin/gate`) | Anti-Gaming Brake |
 | --- | ---: | ---: | --- | --- |
-| **Total Product Kernel LOC** (`packages/`, `forge/`, `migrations/`) | `7,658` | **`<= 10,500`** | **`8,695` (`PASS`, `bin/gate` integrated)** | Exceeding cap requires `>= 1:1` deletion; blocks passthrough file sharding |
+| **Total Product Kernel LOC** (`packages/`, `forge/`, `migrations/`, `governance/`, `bin/`, `scripts/`) | `7,658` | **`<= 10,500`** | **`9,742` (`PASS`, `bin/gate` all 6 dirs)** | Exceeding cap requires `>= 1:1` deletion; blocks passthrough file sharding |
 | **Runtime Dependencies (`package.json` `dependencies`)** | `0` | **`0` (Hard Zero)** | **`0` (`PASS`)** | Checked mechanically by `checkComplexityBudget()` |
 | **Total SQL Tables (`bp_overlay` + `bp_fact_index`)** | `13` (`10 + 3`) | **`<= 15`** | **`15` (`12` overlay + `3` fact-index, `PASS`)** | Collapsed 19+ Wave 2 tables into **2** (`bp_ledger`, `bp_ops_job`) |
 | **Persistent Stateful Services / New Daemons** | `1` (Postgres 16) | **`<= 1` service / `0` new daemons** | **`1` / `0` (`PASS`)** | No Redis, Kafka, Temporal, OTel Collector, Grafana, or DuckDB ETL |

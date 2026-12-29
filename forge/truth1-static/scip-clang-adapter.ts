@@ -8,7 +8,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, isAbsolute, join, relative, resolve } from "node:path";
 import type { IsolationTier, PrecisionTier } from "../../packages/overlay/src/types.ts";
 import { tokenizeResponseFile } from "./closure-hash.ts";
 
@@ -141,20 +141,36 @@ export function stripPch(
 
     for (let i = 0; i < args.length; i++) {
       const a = args[i]!;
-      // Reject code-execution compiler flags from untrusted compile_commands.json (W3-C V-01 / S17-05)
+      // Reject code-execution & untrusted-search compiler flags from untrusted compile_commands.json (W3-C V-01 / S17-05)
+      const nextArg = args[i + 1] ?? "";
+      const isUnsafeXclang =
+        a === "-Xclang" &&
+        (nextArg === "-load" ||
+          nextArg === "-plugin" ||
+          nextArg === "-add-plugin" ||
+          nextArg === "-fplugin" ||
+          nextArg.startsWith("-fplugin=") ||
+          nextArg === "-fpass-plugin" ||
+          nextArg.startsWith("-fpass-plugin=") ||
+          nextArg.startsWith("-plugin-arg-"));
       if (
         a === "-fplugin" ||
         a.startsWith("-fplugin=") ||
+        a === "-fpass-plugin" ||
+        a.startsWith("-fpass-plugin=") ||
         a === "--config" ||
         a.startsWith("--config=") ||
         a === "-B" ||
-        a.startsWith("-B/") ||
-        (a === "-Xclang" && (args[i + 1] === "-load" || args[i + 1] === "-plugin" || args[i + 1] === "-add-plugin"))
+        (a.startsWith("-B") && a.length > 2) ||
+        isUnsafeXclang
       ) {
         removed.add(a);
-        problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}`);
-        if (a === "-fplugin" || a === "--config" || a === "-B") i++;
-        else if (a === "-Xclang") i += 2;
+        problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}${isUnsafeXclang ? ` ${nextArg}` : ""}`);
+        if (a === "-fplugin" || a === "-fpass-plugin" || a === "--config" || a === "-B") i++;
+        else if (isUnsafeXclang) {
+          // Consume -Xclang <subflag> and its value if -load/-plugin/-add-plugin takes a separate argument
+          i += nextArg.includes("=") ? 1 : 2;
+        }
         continue;
       }
       if (a === "-include-pch" || a.startsWith("-include-pch=")) {
@@ -235,7 +251,14 @@ export function stripPch(
         continue;
       }
       if (a.startsWith("@") && a.length > 1) {
-        out.push(`@${absolutize(a.slice(1), origDir)}`);
+        const rspAbs = absolutize(a.slice(1), origDir);
+        const relRsp = relative(projectRoot, rspAbs);
+        if (relRsp.startsWith("..") || isAbsolute(relRsp)) {
+          removed.add("@rsp");
+          problems.push(`UNSAFE_RESPONSE_FILE rejected for ${e.file}: ${a}`);
+        } else {
+          out.push(`@${rspAbs}`);
+        }
         continue;
       }
       if (PATH_VALUE_FLAGS.has(a)) {

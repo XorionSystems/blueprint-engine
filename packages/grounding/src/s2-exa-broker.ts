@@ -85,8 +85,12 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
     (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT RFC 6598
     (a === 169 && b === 254) || // 169.254.0.0/16 link-local / cloud metadata
     (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC 1918
+    (a === 192 && b === 0 && q[2] === 0) || // 192.0.0.0/24 IETF protocol assignments
+    (a === 192 && b === 0 && q[2] === 2) || // 192.0.2.0/24 TEST-NET-1
     (a === 192 && b === 168) || // 192.168.0.0/16 RFC 1918
     (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmark
+    (a === 198 && b === 51 && q[2] === 100) || // 198.51.100.0/24 TEST-NET-2
+    (a === 203 && b === 0 && q[2] === 113) || // 203.0.113.0/24 TEST-NET-3
     a >= 224 // multicast + reserved
   );
 }
@@ -99,9 +103,15 @@ function isPrivateOrReservedIpv6(host: string): boolean {
   if (/^f[cd][0-9a-f]{2}:/.test(h)) return true;
   // Link-local fe80::/10 (fe80..febf)
   if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
-  // IPv4-mapped IPv6 (::ffff:127.0.0.1 or normalized ::ffff:7f00:1)
-  if (h.startsWith("::ffff:")) {
-    const tail = h.slice("::ffff:".length);
+  // Multicast ff00::/8
+  if (/^ff[0-9a-f]{2}:/.test(h)) return true;
+  // NAT64 well-known & local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
+  if (/^64:ff9b:/.test(h)) return true;
+  // 6to4 (2002::/16) and Teredo (2001::/32) transition ranges (embed arbitrary IPv4!)
+  if (/^2002:/.test(h) || /^2001:0?:/.test(h) || h.startsWith("2001::")) return true;
+  // Deprecated IPv4-compatible IPv6 (::7f00:1, ::127.0.0.1) & IPv4-mapped IPv6 (::ffff:...)
+  if (h.startsWith("::") && h !== "::1") {
+    const tail = h.startsWith("::ffff:") ? h.slice("::ffff:".length) : h.slice(2);
     if (tail.includes(".")) return isPrivateOrReservedIpv4(tail);
     const hexParts = tail.split(":");
     if (hexParts.length === 2) {
@@ -112,10 +122,12 @@ function isPrivateOrReservedIpv6(host: string): boolean {
         return isPrivateOrReservedIpv4(ipv4);
       }
     }
-    return true; // fail closed on unparseable v4-mapped IPv6
+    return true; // fail closed on any unparseable ::* transition address
   }
   return false;
 }
+
+const LOOPBACK_REBIND_SUFFIXES = ["localtest.me", "lvh.me", "nip.io", "sslip.io", "xip.io"];
 
 function isSafePublicHttpsUrl(u: string): boolean {
   try {
@@ -126,7 +138,13 @@ function isSafePublicHttpsUrl(u: string): boolean {
     const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
     const host = rawHost.replace(/\.+$/, ""); // strip trailing root dot (e.g. localhost.)
     if (!host) return false;
-    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    if (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      LOOPBACK_REBIND_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))
+    ) {
       return false;
     }
     if (isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) {

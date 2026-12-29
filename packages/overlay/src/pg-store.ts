@@ -200,8 +200,8 @@ export class PgOverlayStore {
       `) as EpochRow[];
       const seq = Number(epRows[0]!.logical_seq);
       const exists = (await tx`
-        SELECT logical_node_id, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR SHARE
-      `) as Array<{ logical_node_id: string; dep_closure_sha: string }>;
+        SELECT logical_node_id, dep_closure_sha, state FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE
+      `) as Array<{ logical_node_id: string; dep_closure_sha: string; state: TrustState }>;
       if (exists.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
       if (exists[0]!.dep_closure_sha !== lease.dep_closure_sha) {
         throw new Error(
@@ -222,6 +222,15 @@ export class PgOverlayStore {
                   expires_at, (clock_timestamp() >= expires_at) AS is_expired, created_seq
       `) as LeaseRow[];
       const r = rows[0]!;
+      // Attaching a fresh, unexpired lease matching the node's current dep_closure_sha restores LEASE_EXPIRED_UNVERIFIED -> FRESH
+      // (never overrides DISPUTED, PROVISIONAL_HOLD, TAINTED_PENDING_REVERIFY, or RETRACTED_NO_REPLACEMENT).
+      if (exists[0]!.state === "LEASE_EXPIRED_UNVERIFIED" && !r.is_expired) {
+        await tx`
+          UPDATE bp_overlay_nodes
+          SET state = 'FRESH'::trust_state, overlay_seq = ${seq}
+          WHERE logical_node_id = ${logicalNodeId} AND state = 'LEASE_EXPIRED_UNVERIFIED'::trust_state
+        `;
+      }
       return {
         lease_id: r.lease_id,
         logical_node_id: r.logical_node_id,

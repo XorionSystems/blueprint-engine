@@ -8,32 +8,43 @@ export interface HoldAuditEntry {
 }
 
 const MAX_TTL_MS = 30 * 24 * 3600 * 1000;
-// Reject automation & LLM principals separated by _, -, :, [, space, digits, or suffixed with [bot]/-bot/_bot.
-const NON_HUMAN_ACTOR_RE = /(?:^(?:system|auto|agent|bot|cron|scheduler|llm|ai|ci|svc|service|worker|daemon|claude|gemini|gpt|openai|anthropic|deepseek|llama|qwen|mistral|copilot|cursor|devin)(?:$|[^a-z])|\[bot\]$|[-_.]bot$)/i;
 
-function assertHuman(actor: string): void {
+/**
+ * Default registered human operator allowlist (fail-closed: never relies on a bypassable automation denylist).
+ * Callers in multi-operator environments MUST pass their authenticated human principal set via `allowedHumanActors`.
+ */
+export const DEFAULT_ALLOWED_HUMAN_ACTORS: ReadonlySet<string> = new Set(["carter"]);
+
+function assertAuthorizedHuman(actor: string, allowlist: ReadonlySet<string>): string {
   const clean = actor.trim();
-  if (!clean || NON_HUMAN_ACTOR_RE.test(clean)) throw new Error("HUMAN_ACTOR_REQUIRED");
+  // Exact codepoint match (no NFKC/case folding or substring heuristics — blocks Cyrillic homoglyphs & unknown agents)
+  if (!clean || !allowlist.has(clean)) {
+    throw new Error("HUMAN_ACTOR_REQUIRED");
+  }
+  return clean;
 }
 
 /**
  * PROVISIONAL_HOLD lifecycle. Expiry NEVER unpauses consumers: ACTIVE -> ESCALATED_EXPIRED,
- * which stays paused until a human renews or dismisses it, or an S1 resolution arrives.
+ * which stays paused until an explicitly allowlisted human renews or dismisses it, or an S1 resolution arrives.
  */
 export class ProvisionalHold {
   private _state: HoldState = "ACTIVE";
   private _expiresAtMs: number;
   private readonly _audit: HoldAuditEntry[] = [];
+  private readonly allowedHumans: ReadonlySet<string>;
 
   constructor(
     readonly holdId: string,
     createdAtMs: number,
     ttlMs: number,
     private readonly clock: () => number = Date.now,
+    allowedHumanActors: ReadonlySet<string> = DEFAULT_ALLOWED_HUMAN_ACTORS,
   ) {
     if (!Number.isFinite(createdAtMs) || !Number.isFinite(ttlMs) || !(ttlMs > 0) || ttlMs > MAX_TTL_MS) {
       throw new Error("INVALID_TTL");
     }
+    this.allowedHumans = new Set(allowedHumanActors);
     this._expiresAtMs = createdAtMs + ttlMs;
     this._audit.push({ at_ms: createdAtMs, action: "CREATE", actor: "system", detail: `ttl_ms=${ttlMs}` });
   }
@@ -79,23 +90,23 @@ export class ProvisionalHold {
   }
 
   renew(actor: string, ttlMs: number): void {
-    assertHuman(actor);
+    const cleanActor = assertAuthorizedHuman(actor, this.allowedHumans);
     const nowMs = this.clock();
     this.tick(nowMs);
     if (!this.consumersPaused) throw new Error(`INVALID_TRANSITION_FROM_${this._state}`);
     if (!Number.isFinite(ttlMs) || !(ttlMs > 0) || ttlMs > MAX_TTL_MS) throw new Error("INVALID_TTL");
     this._state = "ACTIVE";
     this._expiresAtMs = nowMs + ttlMs;
-    this._audit.push({ at_ms: nowMs, action: "RENEW", actor: actor.trim(), detail: `ttl_ms=${ttlMs}` });
+    this._audit.push({ at_ms: nowMs, action: "RENEW", actor: cleanActor, detail: `ttl_ms=${ttlMs}` });
   }
 
   dismiss(actor: string, reason: string): void {
-    assertHuman(actor);
+    const cleanActor = assertAuthorizedHuman(actor, this.allowedHumans);
     const nowMs = this.clock();
     if (!reason.trim()) throw new Error("DISMISS_REASON_REQUIRED");
     this.tick(nowMs);
     if (!this.consumersPaused) throw new Error(`INVALID_TRANSITION_FROM_${this._state}`);
     this._state = "DISMISSED";
-    this._audit.push({ at_ms: nowMs, action: "DISMISS", actor: actor.trim(), detail: reason.trim() });
+    this._audit.push({ at_ms: nowMs, action: "DISMISS", actor: cleanActor, detail: reason.trim() });
   }
 }

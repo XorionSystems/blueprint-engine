@@ -126,7 +126,7 @@ export class PgFactIndex {
   /**
    * Semantic blast-radius traversal.
    * Structurally FORBIDS falling back to quarantined LEXICAL_CANDIDATE edges, and uses
-   * set-deduplicated UNION (visited-set per hop — O(V+E), immune to 2^N diamond blowup).
+   * set-deduplicated UNION over (node_id, depth) — O(V * maxDepth) bounded, immune to O(2^D) diamond blowup.
    */
   async semanticBlastRadius(targetNodeId: string, maxDepth = 5): Promise<string[]> {
     const safeMaxDepth = Math.max(1, Math.min(64, Math.floor(maxDepth)));

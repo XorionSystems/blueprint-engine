@@ -177,7 +177,7 @@ function isRelevantJoined(a: string): boolean {
   if (a.startsWith("-std=") || a.startsWith("-stdlib=") || a.startsWith("-isysroot") || a.startsWith("--sysroot")) return true;
   if (a.startsWith("--target=") || a.startsWith("-m") || a.startsWith("-x")) return true;
   if (/^-O([0123szg]|fast)?$/.test(a)) return true;
-  if (a.startsWith("-Wl,")) return true;
+  if (a.startsWith("-Wl,") || a.startsWith("-Wp,-D") || a.startsWith("-Wp,-U")) return true;
   if (a === "-nostdinc" || a === "-nostdinc++" || a === "-pthread" || a === "-undef") return true;
   if (a.startsWith("-f") && !/^-f(color-diagnostics|no-color-diagnostics|diagnostics-|message-length|caret-diagnostics|no-caret-diagnostics)/.test(a)) return true;
   return false;

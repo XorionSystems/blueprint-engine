@@ -53,8 +53,8 @@ const SECRET_AND_PII_PATTERNS: ReadonlyArray<RegExp> = [
   /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g,
   /\b(?:Bearer|Basic)(?:\s+|%20)[A-Za-z0-9._~+/=%-]{6,}/gi,
   /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?/g,
-  // Handles both unquoted (password=foo) and quoted/JSON ("secret": "bar", password='baz')
-  /(?<![A-Za-z0-9])["']?(?:api[_-]?key|password|passwd|secret|token|authorization)["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;'"}\]]+)/gi,
+  // Handles unquoted (password=foo), quoted/JSON ("secret": "bar", password='baz'), and escaped quotes ("x\"y z")
+  /(?<![A-Za-z0-9])["']?(?:api[_-]?key|password|passwd|secret|token|authorization)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,;'"}\]]+)/gi,
   // Emails (raw and %40 URL-encoded), SSNs, US/intl phone numbers, credit-card-like digit runs
   /[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi,
   /\b\d{3}-\d{2}-\d{4}\b/g,
@@ -66,8 +66,8 @@ const SECRET_AND_PII_PATTERNS: ReadonlyArray<RegExp> = [
 export function scrubLiteral(raw: string): { value: string; scrubbed: number } {
   let out = raw;
   let count = 0;
-  // Strip URL userinfo credentials (`scheme://user:pass@host`) even on TLD-less hosts/IPs!
-  const nextUrl = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, (_m, scheme: string) => {
+  // Strip URL userinfo credentials (`scheme://user:p@ss@host`) greedily to last `@` before authority terminator!
+  const nextUrl = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s]+)@/gi, (_m, scheme: string) => {
     count += 1;
     return `${scheme}[REDACTED]@`;
   });

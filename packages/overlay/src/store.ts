@@ -114,6 +114,12 @@ export class OverlayStore {
     const list = this.leases.get(logicalNodeId) ?? [];
     list.push(record);
     this.leases.set(logicalNodeId, list);
+    // Restores LEASE_EXPIRED_UNVERIFIED -> FRESH when a valid unexpired lease matches current closure
+    // (never overrides DISPUTED, PROVISIONAL_HOLD, TAINTED_PENDING_REVERIFY, or RETRACTED_NO_REPLACEMENT).
+    if (existing.state === "LEASE_EXPIRED_UNVERIFIED" && this.clockFn() < lease.expires_at_ms) {
+      existing.state = "FRESH";
+      existing.overlay_seq = this.logicalSeq;
+    }
     return record;
   }
 

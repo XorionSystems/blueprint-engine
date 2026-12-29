@@ -166,6 +166,8 @@ export function registrableDomain(raw: string): string | null {
   if (parts.length < 2 || parts.some((p) => !p || !/^[a-z0-9-]+$/.test(p))) return null;
 
   const tld = parts[parts.length - 1]!;
+  // Reject IPv4 literals (e.g. 1.2.3.4) and non-DNS numeric TLDs so raw IPs cannot forge multi-origin Sybil quorums
+  if (!/^(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$/.test(tld)) return null;
   const tail2 = `${parts[parts.length - 2]!}.${tld}`;
   if (PSL_EXCEPTIONS.has(tail2)) return tail2;
   const tail3 = parts.length >= 3 ? `${parts[parts.length - 3]!}.${tail2}` : null;

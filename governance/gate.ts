@@ -1,15 +1,28 @@
 /**
  * Base-Ref Monotone Governance Gate (S20-01/02/04 + W3-D Complexity Budget).
- * Runs from the BASE ref via `bin/gate` so a PR cannot silently weaken its own gate.
+ * Always reads `governance/ratchet.json` and `migrations/RELEASED` from `--base-dir` (BASE ref),
+ * never from `--subject` (HEAD), so a PR cannot weaken its own caps or rewrite released migrations.
+ * Parses authoritative Bun JUnit XML for pass/fail/skip counts (immune to stdout console.log forgery).
  * Zero external dependencies.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
 
-interface RatchetConfig {
-  complexity_budget: { max_product_loc: number; max_runtime_dependencies: number; max_total_sql_tables: number; max_instruction_bytes: number };
-  profiles: Record<string, { min_pass: number; max_skip: number; max_todo: number; min_expect: number; requires_tools: string[] }>;
+export interface RatchetConfig {
+  complexity_budget: {
+    max_product_loc: number;
+    max_runtime_dependencies: number;
+    max_total_sql_tables: number;
+    max_instruction_bytes: number;
+  };
+  profiles: Record<
+    string,
+    { min_pass: number; max_skip: number; max_todo: number; min_expect: number; requires_tools: string[] }
+  >;
+  migrations_head?: Record<string, string>;
 }
 
 function argVal(flag: string): string | undefined {
@@ -17,14 +30,64 @@ function argVal(flag: string): string | undefined {
   return idx >= 0 ? process.argv[idx + 1] : undefined;
 }
 
-export function checkMigrationsIntegrity(root: string): string[] {
+function sha256File(absPath: string): string {
+  return createHash("sha256").update(readFileSync(absPath)).digest("hex");
+}
+
+function parseReleasedLedger(ledgerPath: string): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!existsSync(ledgerPath)) return map;
+  for (const raw of readFileSync(ledgerPath, "utf8").split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = /^([0-9a-f]{64})\s+(.+)$/.exec(line);
+    if (m) map.set(m[2]!.trim(), m[1]!);
+  }
+  return map;
+}
+
+export function checkMigrationsIntegrity(
+  subjectRoot: string,
+  baseDir: string = subjectRoot,
+  baseMigrationsHead?: Record<string, string>,
+): string[] {
   const errs: string[] = [];
-  const migRoot = join(root, "migrations");
+  const migRoot = join(subjectRoot, "migrations");
   if (!existsSync(migRoot)) return ["MISSING migrations/"];
-  for (const ns of readdirSync(migRoot).sort()) {
+
+  const baseLedger = parseReleasedLedger(join(baseDir, "migrations/RELEASED"));
+  const subjLedgerPath = join(subjectRoot, "migrations/RELEASED");
+  if (!existsSync(subjLedgerPath)) {
+    errs.push("MISSING_MIGRATIONS_RELEASED_LEDGER: migrations/RELEASED");
+  }
+  const subjLedger = parseReleasedLedger(subjLedgerPath);
+
+  // 1. Every migration released in BASE must remain byte-identical in SUBJECT & SUBJECT ledger
+  for (const [relPath, expectedSha] of baseLedger.entries()) {
+    const abs = join(subjectRoot, relPath);
+    if (!existsSync(abs)) {
+      errs.push(`DELETED_RELEASED_MIGRATION: ${relPath}`);
+      continue;
+    }
+    const actualSha = sha256File(abs);
+    if (actualSha !== expectedSha) {
+      errs.push(`MUTATED_RELEASED_MIGRATION: ${relPath} expected=${expectedSha.slice(0, 12)} actual=${actualSha.slice(0, 12)}`);
+    }
+    if (subjLedger.get(relPath) !== expectedSha) {
+      errs.push(`TAMPERED_RELEASED_LEDGER: ${relPath}`);
+    }
+  }
+
+  // 2. Gapless sequential numbering + all SQL files registered in migrations/RELEASED + migrations_head non-regression
+  for (const entry of readdirSync(migRoot, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    if (!entry.isDirectory()) continue;
+    const ns = entry.name;
     const dir = join(migRoot, ns);
-    const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+    const files = readdirSync(dir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
     let expected = 1;
+    let maxSeen = 0;
     for (const f of files) {
       const m = /^(\d{4})_[a-z0-9_]+\.sql$/.exec(f);
       if (!m) {
@@ -33,99 +96,219 @@ export function checkMigrationsIntegrity(root: string): string[] {
       }
       const num = Number.parseInt(m[1]!, 10);
       if (num !== expected) errs.push(`GAP_OR_DUP_MIGRATION: migrations/${ns}/${f} expected ${String(expected).padStart(4, "0")}`);
+      maxSeen = Math.max(maxSeen, num);
       expected++;
+
+      const rel = `migrations/${ns}/${f}`;
+      const sha = sha256File(join(dir, f));
+      const recorded = subjLedger.get(rel);
+      if (!recorded) errs.push(`UNREGISTERED_MIGRATION: ${rel} missing from migrations/RELEASED`);
+      else if (recorded !== sha) errs.push(`MIGRATION_LEDGER_SHA_MISMATCH: ${rel}`);
+    }
+    if (baseMigrationsHead && baseMigrationsHead[ns]) {
+      const minHead = Number.parseInt(baseMigrationsHead[ns]!, 10);
+      if (maxSeen < minHead) {
+        errs.push(`MIGRATIONS_HEAD_REGRESSED: migrations/${ns} max=${maxSeen} < base=${minHead}`);
+      }
     }
   }
   return errs;
 }
 
-export function checkComplexityBudget(root: string, budget: RatchetConfig["complexity_budget"]): { errs: string[]; productLoc: number; runtimeDeps: number; totalSqlTables: number } {
+function stripSqlComments(sql: string): string {
+  return sql.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
+}
+
+export function checkComplexityBudget(
+  root: string,
+  budget: RatchetConfig["complexity_budget"],
+): { errs: string[]; productLoc: number; runtimeDeps: number; totalSqlTables: number; instructionBytes: number } {
   const errs: string[] = [];
-  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { dependencies?: Record<string, string> };
-  const runtimeDeps = Object.keys(pkg.dependencies ?? {}).length;
-  if (runtimeDeps > budget.max_runtime_dependencies) {
-    errs.push(`RUNTIME_DEPS_EXCEEDED: ${runtimeDeps} > ${budget.max_runtime_dependencies}`);
-  }
+
+  // Count dependencies + optionalDependencies + peerDependencies across root + nested package.json manifests
+  let runtimeDeps = 0;
+  const countPkgDeps = (pkgPath: string) => {
+    if (!existsSync(pkgPath)) return;
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+      dependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+    };
+    runtimeDeps += Object.keys(pkg.dependencies ?? {}).length;
+    runtimeDeps += Object.keys(pkg.optionalDependencies ?? {}).length;
+    runtimeDeps += Object.keys(pkg.peerDependencies ?? {}).length;
+  };
+  countPkgDeps(join(root, "package.json"));
+
   let productLoc = 0;
   let totalSqlTables = 0;
-  const walk = (d: string, countTables = false) => {
+  const productDirs = ["packages", "forge", "migrations", "governance", "bin", "scripts", "src"];
+  const walk = (d: string, inMigrations: boolean, inBin: boolean) => {
     if (!existsSync(d)) return;
     for (const entry of readdirSync(d, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git") continue;
       const full = join(d, entry.name);
-      if (entry.isDirectory()) walk(full, countTables);
-      else if (/\.(ts|sql)$/.test(entry.name)) {
+      if (entry.isDirectory()) {
+        walk(full, inMigrations, inBin);
+      } else {
+        if (entry.name === "package.json") {
+          countPkgDeps(full);
+          continue;
+        }
+        const isCode = /\.(ts|tsx|js|mjs|cjs|py|sh|sql)$/.test(entry.name) || (inBin && !entry.name.includes("."));
+        if (!isCode) continue;
         const text = readFileSync(full, "utf8");
         productLoc += text.split("\n").length;
-        if (countTables && entry.name.endsWith(".sql")) {
-          const matches = text.match(/\bCREATE\s+TABLE\b/gi);
+        if (inMigrations && entry.name.endsWith(".sql")) {
+          const clean = stripSqlComments(text);
+          const matches = clean.match(/\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?|UNLOGGED|VIRTUAL\s+)?TABLE\b/gi);
           totalSqlTables += matches ? matches.length : 0;
         }
       }
     }
   };
-  walk(join(root, "packages"));
-  walk(join(root, "forge"));
-  walk(join(root, "migrations"), true);
+  for (const dir of productDirs) {
+    walk(join(root, dir), dir === "migrations", dir === "bin");
+  }
+
+  if (runtimeDeps > budget.max_runtime_dependencies) {
+    errs.push(`RUNTIME_DEPS_EXCEEDED: ${runtimeDeps} > ${budget.max_runtime_dependencies}`);
+  }
   if (productLoc > budget.max_product_loc) {
     errs.push(`PRODUCT_LOC_EXCEEDED: ${productLoc} > ${budget.max_product_loc}`);
   }
   if (totalSqlTables > budget.max_total_sql_tables) {
     errs.push(`SQL_TABLES_EXCEEDED: ${totalSqlTables} > ${budget.max_total_sql_tables}`);
   }
-  const agentsBytes = existsSync(join(root, "AGENTS.md")) ? Buffer.byteLength(readFileSync(join(root, "AGENTS.md"), "utf8"), "utf8") : 0;
-  if (agentsBytes > budget.max_instruction_bytes) {
-    errs.push(`INSTRUCTION_BUDGET_EXCEEDED: AGENTS.md ${agentsBytes}B > ${budget.max_instruction_bytes}B`);
+
+  let instructionBytes = 0;
+  for (const instFile of ["AGENTS.md", "CLAUDE.md", ".cursorrules"]) {
+    const p = join(root, instFile);
+    if (existsSync(p)) instructionBytes += Buffer.byteLength(readFileSync(p, "utf8"), "utf8");
   }
-  return { errs, productLoc, runtimeDeps, totalSqlTables };
+  if (instructionBytes > budget.max_instruction_bytes) {
+    errs.push(`INSTRUCTION_BUDGET_EXCEEDED: ${instructionBytes}B > ${budget.max_instruction_bytes}B`);
+  }
+  return { errs, productLoc, runtimeDeps, totalSqlTables, instructionBytes };
 }
 
-export function runGate(subjectRoot: string, profileName: string, skipTests = false): { ok: boolean; fails: string[]; observed: Record<string, unknown> } {
+/** Parse authoritative Bun JUnit XML root attributes (immune to console.log forgery inside tests). */
+export function parseJunitSummary(xml: string): { total: number; failures: number; errors: number; skipped: number; passed: number } | null {
+  const m = /<testsuites\b([^>]*)>/.exec(xml);
+  if (!m) return null;
+  const attrs = m[1]!;
+  const attr = (name: string) => {
+    const am = new RegExp(`\\b${name}="(\\d+)"`).exec(attrs);
+    return am ? Number.parseInt(am[1]!, 10) : 0;
+  };
+  const total = attr("tests");
+  const failures = attr("failures");
+  const errors = attr("errors");
+  const skipped = attr("skipped");
+  return { total, failures, errors, skipped, passed: Math.max(0, total - failures - errors - skipped) };
+}
+
+/** Parse the LAST `expect() calls` summary line from Bun stderr only (never stdout). */
+export function parseExpectCallsFromStderr(stderr: string): number {
+  const matches = [...stderr.matchAll(/^\s*(\d+)\s+expect\(\)\s+calls\s*$/gm)];
+  if (matches.length === 0) return Number.NaN;
+  return Number.parseInt(matches[matches.length - 1]![1]!, 10);
+}
+
+export function runGate(
+  subjectRoot: string,
+  profileName: string,
+  skipTests = false,
+  baseDir: string = resolve(import.meta.dir, ".."),
+): { ok: boolean; fails: string[]; observed: Record<string, unknown> } {
   const root = resolve(subjectRoot);
-  const ratchet = JSON.parse(readFileSync(join(root, "governance/ratchet.json"), "utf8")) as RatchetConfig;
+  const trustedBase = resolve(baseDir);
+  const ratchetPath = join(trustedBase, "governance/ratchet.json");
+  if (!existsSync(ratchetPath)) {
+    return { ok: false, fails: [`MISSING_BASE_RATCHET: ${relative(trustedBase, ratchetPath)}`], observed: {} };
+  }
+  // CRITICAL: Always read ratchet limits from trusted BASE ref, NEVER from PR subject!
+  const ratchet = JSON.parse(readFileSync(ratchetPath, "utf8")) as RatchetConfig;
   const fails: string[] = [];
-  fails.push(...checkMigrationsIntegrity(root));
+  fails.push(...checkMigrationsIntegrity(root, trustedBase, ratchet.migrations_head));
   const comp = checkComplexityBudget(root, ratchet.complexity_budget);
   fails.push(...comp.errs);
 
   const profile = ratchet.profiles[profileName];
   if (!profile) {
     fails.push(`UNKNOWN_PROFILE: ${profileName}`);
-    return { ok: false, fails, observed: { productLoc: comp.productLoc, runtimeDeps: comp.runtimeDeps, totalSqlTables: comp.totalSqlTables } };
+    return {
+      ok: false,
+      fails,
+      observed: {
+        productLoc: comp.productLoc,
+        runtimeDeps: comp.runtimeDeps,
+        totalSqlTables: comp.totalSqlTables,
+        instructionBytes: comp.instructionBytes,
+      },
+    };
   }
   for (const tool of profile.requires_tools) {
     if (!Bun.which(tool)) fails.push(`MISSING_REQUIRED_TOOL: ${tool}`);
   }
   let testMetrics: Record<string, number> = {};
   if (!skipTests) {
-    const r = spawnSync("bun", ["test"], { cwd: root, encoding: "utf8", timeout: 120_000 });
-    const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
-    const num = (re: RegExp, def = Number.NaN) => {
-      const m = re.exec(out);
-      return m ? Number(m[1]) : def;
-    };
-    const pass = num(/(\d+) pass/);
-    const fail = num(/(\d+) fail/);
-    const skip = num(/(\d+) skip/, 0);
-    const todo = num(/(\d+) todo/, 0);
-    const expects = num(/(\d+) expect\(\) calls/);
-    testMetrics = { pass, fail, skip, todo, expects };
-    if (r.status !== 0 || fail !== 0) fails.push(`TEST_FAIL: exit=${r.status} fail=${fail}`);
-    if (!(pass >= profile.min_pass)) fails.push(`PASS_RATCHET: ${pass} < ${profile.min_pass}`);
-    if (!(expects >= profile.min_expect)) fails.push(`EXPECT_RATCHET: ${expects} < ${profile.min_expect}`);
-    if (skip > profile.max_skip || todo > profile.max_todo) fails.push(`SKIP_TODO_BAN: skip=${skip} todo=${todo}`);
+    const tmpDir = mkdtempSync(join(tmpdir(), "bp-gate-junit-"));
+    const xmlPath = join(tmpDir, "junit.xml");
+    try {
+      const r = spawnSync("bun", ["test", "--reporter=junit", `--reporter-outfile=${xmlPath}`], {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 120_000,
+      });
+      const stderr = r.stderr ?? "";
+      const junit = existsSync(xmlPath) ? parseJunitSummary(readFileSync(xmlPath, "utf8")) : null;
+      if (!junit) {
+        fails.push(`JUNIT_SUMMARY_MISSING: exit=${r.status}`);
+      } else {
+        const expects = parseExpectCallsFromStderr(stderr);
+        const todoMatches = [...stderr.matchAll(/^\s*(\d+)\s+todo\s*$/gm)];
+        const todo = todoMatches.length > 0 ? Number.parseInt(todoMatches[todoMatches.length - 1]![1]!, 10) : 0;
+        const failTotal = junit.failures + junit.errors;
+        testMetrics = {
+          pass: junit.passed,
+          fail: failTotal,
+          skip: junit.skipped,
+          todo,
+          expects: Number.isFinite(expects) ? expects : -1,
+        };
+        if (r.status !== 0 || failTotal !== 0) fails.push(`TEST_FAIL: exit=${r.status} fail=${failTotal}`);
+        if (!(junit.passed >= profile.min_pass)) fails.push(`PASS_RATCHET: ${junit.passed} < ${profile.min_pass}`);
+        if (!(expects >= profile.min_expect)) fails.push(`EXPECT_RATCHET: ${expects} < ${profile.min_expect}`);
+        if (junit.skipped > profile.max_skip || todo > profile.max_todo) {
+          fails.push(`SKIP_TODO_BAN: skip=${junit.skipped} todo=${todo}`);
+        }
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
   return {
     ok: fails.length === 0,
     fails,
-    observed: { profile: profileName, productLoc: comp.productLoc, runtimeDeps: comp.runtimeDeps, totalSqlTables: comp.totalSqlTables, ...testMetrics },
+    observed: {
+      profile: profileName,
+      baseDir: trustedBase,
+      productLoc: comp.productLoc,
+      runtimeDeps: comp.runtimeDeps,
+      totalSqlTables: comp.totalSqlTables,
+      instructionBytes: comp.instructionBytes,
+      ...testMetrics,
+    },
   };
 }
 
 if (import.meta.main) {
   const subj = argVal("--subject") ?? process.cwd();
+  const baseDir = argVal("--base-dir") ?? resolve(import.meta.dir, "..");
   const prof = process.env.BP_HOST_PROFILE ?? "macbook";
   const skipTests = process.argv.includes("--no-tests");
-  const res = runGate(subj, prof, skipTests);
+  const res = runGate(subj, prof, skipTests, baseDir);
   console.log(`${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res.observed)}`);
   if (!res.ok) {
     for (const f of res.fails) console.error(`- ${f}`);
