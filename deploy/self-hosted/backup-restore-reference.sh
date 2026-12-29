@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # blueprint-forge encrypted PG16 backup & restore reference with mandatory overlay_epoch re-fencing.
-# Usage:
+#
+# Recommended authenticated encryption alternative (preferred when `age` is installed):
+#   pg_dump --format=custom --no-owner --no-privileges "$BP_OVERLAY_URL" \
+#     | age --encrypt --recipient "$BP_BACKUP_AGE_RECIPIENT" --output /path/to/overlay.dump.age
+#   age --decrypt --identity "$BP_BACKUP_AGE_KEY_FILE" /path/to/overlay.dump.age \
+#     | pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"
+#
+# Default OpenSSL AES-256-CBC + mandatory SHA-256 integrity manifest usage:
 #   BP_OVERLAY_URL="postgres://..." BP_BACKUP_PASSPHRASE="..." ./backup-restore-reference.sh backup /path/to/overlay.dump.enc
 #   BP_OVERLAY_URL="postgres://..." BP_BACKUP_PASSPHRASE="..." ./backup-restore-reference.sh restore /path/to/overlay.dump.enc
 set -euo pipefail
@@ -41,11 +48,13 @@ case "$cmd" in
     require_tool pg_restore
     require_tool psql
     require_tool openssl
+    require_tool sha256sum
     [ -f "$archive" ] || { echo "ERROR: archive not found: $archive" >&2; exit 1; }
-    if [ -f "${archive}.sha256" ]; then
-      require_tool sha256sum
-      sha256sum -c "${archive}.sha256"
+    if [ ! -f "${archive}.sha256" ]; then
+      echo "ERROR: mandatory integrity manifest missing: ${archive}.sha256 (fail closed)" >&2
+      exit 1
     fi
+    sha256sum -c "${archive}.sha256"
     openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BP_BACKUP_PASSPHRASE -in "$archive" \
       | pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"
 
