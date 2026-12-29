@@ -18,6 +18,7 @@ import {
   scrubClangStderr,
   stripPch,
 } from "../forge/truth1-static/scip-clang-adapter.ts";
+import { extractSeams } from "../forge/truth1-static/seam-extractor.ts";
 import { auditSqliteSafety } from "../packages/ingest/src/db-intake.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -323,6 +324,20 @@ describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing"
     expect(scanIncompleteClosure("ws.cpp", 'dl\\ \nopen("x",0);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("tg.cpp", 'dl??/\nopen("x",0);\n').some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("raw.c", '#define R\nconst char* s = R"(x"; dlopen("a",0); const char* t = ")";\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    expect(scanIncompleteClosure("raw.h", '#define R\nconst char* s = R"(x"; dlopen("a",0); const char* t = ")";\n').some((f) => f.reason === "DLOPEN")).toBe(true);
+    // Critic B Round 9 P1 #1: seam-extractor catches raw-string bypass in .c/.h + multiline/spliced getenv/dlopen/process.env
+    for (const [path, content, want] of [
+      ["a.c", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
+      ["a.h", '#define R const char *p =\nR"(" ; const char*q = getenv(k); const char *s = ")";\n', "DYNAMIC_ENV_KEY"],
+      ["b.cpp", "char*q=getenv(\nk);\n", "DYNAMIC_ENV_KEY"],
+      ["c.cpp", "char*q=get\\\nenv(k);\n", "DYNAMIC_ENV_KEY"],
+      ["d.ts", "const v = process.env\n[k];\n", "DYNAMIC_ENV_KEY"],
+      ["e.cpp", 'void* h = dl\\\nopen("x.so", 0);\n', "DLOPEN"],
+    ] as const) {
+      const se = extractSeams([{ path, content }]);
+      expect(se.receipt_state).toBe("SEAM_COVERAGE_INCOMPLETE");
+      expect(se.dynamic.some((d) => d.reason === want)).toBe(true);
+    }
     expect(scanIncompleteClosure("sw.cpp", "void f(int x){switch(x){case'a': dlopen(\"x\",0);}}").some((f) => f.reason === "DLOPEN")).toBe(true);
     expect(scanIncompleteClosure("bt.cpp", "#if 0\n`\n#endif\nvoid g(){dlopen(\"x\",0);}").some((f) => f.reason === "DLOPEN")).toBe(true);
     const spLines = scanIncompleteClosure("ln.cpp", "int a = 1 + \\\n2;\n#include DYN\ndlopen(\"x\",0);\n");

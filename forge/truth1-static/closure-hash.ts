@@ -435,11 +435,7 @@ function lineOfOffset(src: string, offset: number): number {
   return line;
 }
 
-export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
-  const findings: IncompleteFinding[] = [];
-  const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path);
-  const allowRaw = !allowBacktick && !/\.c$/i.test(path);
-  // ISO C++ Phase 1 (CR/CRLF -> LF) + Phase 2 backslash/trigraph (`??/`) + trailing whitespace splice.
+export function splicePhase12(source: string): { normSrc: string; spliced: string; origLineAt: (off: number) => number } {
   const normSrc = source.replace(/\r\n|\r/g, "\n");
   const splicePos: number[] = [];
   let spliced = "";
@@ -452,11 +448,17 @@ export function scanIncompleteClosure(path: string, source: string): IncompleteF
     }
     spliced += normSrc[i++];
   }
-  const origLineAt = (off: number) => {
-    let ln = lineOfOffset(spliced, off);
-    for (const sp of splicePos) if (sp <= off) ln++; else break;
-    return ln;
+  return {
+    normSrc, spliced,
+    origLineAt: (off: number) => { let ln = lineOfOffset(spliced, off); for (const sp of splicePos) if (sp <= off) ln++; else break; return ln; },
   };
+}
+
+export function scanIncompleteClosure(path: string, source: string): IncompleteFinding[] {
+  const findings: IncompleteFinding[] = [];
+  const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(path);
+  const allowRaw = !allowBacktick && !/\.(?:c|h)$/.test(path);
+  const { normSrc, spliced, origLineAt } = splicePhase12(source);
   const withStrings = stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw);
   const noStrings = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw);
 

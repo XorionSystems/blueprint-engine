@@ -5,7 +5,7 @@
  * (computed routes, dynamic env keys, dlopen, reflection macros, macro-built bindings) raises
  * `SEAM_COVERAGE_INCOMPLETE`, which maps to BLOCK in the receipt truth table.
  */
-import { stripCommentsAndStrings } from "./closure-hash.ts";
+import { splicePhase12, stripCommentsAndStrings } from "./closure-hash.ts";
 
 export type SeamKind =
   | "OPENAPI"
@@ -148,18 +148,14 @@ const DYNAMIC_RULES: DynRule[] = [
 
 const BINDING_WORDS = /\.def\s*\(|napi_(?:create_function|define_properties)|extern\s+"C"|PYBIND11_|NAPI_|__attribute__\s*\(\(\s*(?:visibility|export)|__declspec\s*\(\s*dllexport|EXPORT_|BIND_|REGISTER_/;
 
-function macroBindingFindings(path: string, stripped: string): DynamicSeam[] {
+function macroBindingFindings(path: string, stripped: string, origLineAt: (off: number) => number): DynamicSeam[] {
   const out: DynamicSeam[] = [];
   const lines = stripped.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^\s*#\s*define\b/.test(lines[i]!)) continue;
-    const start = i;
-    let body = lines[i]!;
-    while (body.trimEnd().endsWith("\\") && i + 1 < lines.length) body += "\n" + lines[++i]!;
-    const hasPaste = /##/.test(body);
-    const isFnMacro = /^\s*#\s*define\s+\w+\s*\(/.test(body);
-    if (BINDING_WORDS.test(body) && (hasPaste || isFnMacro)) {
-      out.push({ reason: "MACRO_CONSTRUCTED_BINDING", file: path, line: start + 1, evidence: body.split("\n")[0]!.trim() });
+  for (let i = 0, off = 0; i < lines.length; off += lines[i]!.length + 1, i++) {
+    const body = lines[i]!;
+    if (!/^\s*(?:#|%:|\?\?=)\s*define\b/.test(body)) continue;
+    if (BINDING_WORDS.test(body) && (/##/.test(body) || /^\s*(?:#|%:|\?\?=)\s*define\s+\w+\s*\(/.test(body))) {
+      out.push({ reason: "MACRO_CONSTRUCTED_BINDING", file: path, line: origLineAt(off), evidence: body.trim() });
     }
   }
   return out;
@@ -173,48 +169,44 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
   for (const f of files) {
     const code = isCodeFile(f.path);
     const allowBacktick = /\.(?:[cm]?[jt]sx?|go)$/i.test(f.path);
-    const text = code ? stripCommentsAndStrings(f.content, true, allowBacktick) : f.content;
+    const allowRaw = !allowBacktick && !/\.(?:c|h)$/.test(f.path);
+    const { normSrc, spliced, origLineAt } = code ? splicePhase12(f.content) : { normSrc: f.content, spliced: f.content, origLineAt: (o: number) => f.content.slice(0, o).split("\n").length };
+    const text = code ? stripCommentsAndStrings(spliced, true, allowBacktick, false, allowRaw) : f.content;
     const lines = text.split("\n");
-    const rawLines = f.content.split("\n");
+    const rawLines = normSrc.split("\n");
 
     for (const rule of RULES) {
       if (rule.paths && !rule.paths.test(f.path)) continue;
-      const flags = rule.re.flags.includes("g") ? rule.re.flags : `${rule.re.flags}g`;
-      const globalRe = new RegExp(rule.re.source, flags);
-      for (let i = 0; i < lines.length; i++) {
+      const globalRe = new RegExp(rule.re.source, rule.re.flags.includes("g") ? rule.re.flags : `${rule.re.flags}g`);
+      for (let i = 0, off = 0; i < lines.length; off += lines[i]!.length + 1, i++) {
         globalRe.lastIndex = 0;
         let m: RegExpExecArray | null;
         while ((m = globalRe.exec(lines[i]!)) !== null) {
-          const key = `${rule.kind}|${f.path}|${i}|${m.index}|${m[0]}`;
+          const ln = code ? origLineAt(off + m.index) : i + 1;
+          const key = `${rule.kind}|${f.path}|${ln}|${m.index}|${m[0]}`;
           if (seen.has(key)) continue;
           seen.add(key);
           const name = nameFromMatch(m, rule);
-          seams.push({
-            kind: rule.kind,
-            file: f.path,
-            line: i + 1,
-            evidence: (rawLines[i] ?? "").trim().slice(0, 200),
-            ...(name !== undefined ? { name } : {}),
-            precision_tier: rule.tier ?? "LEXICAL_CANDIDATE",
-          });
+          seams.push({ kind: rule.kind, file: f.path, line: ln, evidence: (rawLines[ln - 1] ?? "").trim().slice(0, 200), ...(name !== undefined ? { name } : {}), precision_tier: rule.tier ?? "LEXICAL_CANDIDATE" });
           if (m[0].length === 0) break;
         }
       }
     }
 
-    // Dynamic oracle only runs on code files (JSON/YAML/SQL cannot compute routes).
+    // Whole-buffer spliced dynamic oracle (catches multiline, line-spliced, trigraph, and C/header raw-string bypasses).
     if (code) {
-      const noStr = stripCommentsAndStrings(f.content, false, allowBacktick).split("\n");
+      const noStr = stripCommentsAndStrings(spliced, false, allowBacktick, false, allowRaw);
       for (const dr of DYNAMIC_RULES) {
-        const src = dr.keepStrings ? lines : noStr;
-        for (let i = 0; i < src.length; i++) {
-          if (dr.re.test(src[i]!)) {
-            dynamic.push({ reason: dr.reason, file: f.path, line: i + 1, evidence: (rawLines[i] ?? "").trim().slice(0, 200) });
-          }
+        const src = dr.keepStrings ? text : noStr;
+        const gRe = new RegExp(dr.re.source, dr.re.flags.includes("g") ? dr.re.flags : `${dr.re.flags}g`);
+        let m: RegExpExecArray | null;
+        while ((m = gRe.exec(src)) !== null) {
+          const ln = origLineAt(m.index);
+          dynamic.push({ reason: dr.reason, file: f.path, line: ln, evidence: (rawLines[ln - 1] ?? m[0]).trim().slice(0, 200) });
+          if (m[0].length === 0) break;
         }
       }
-      // Keep string literals when checking macro definitions so `extern "C"` inside `#define` is preserved!
-      dynamic.push(...macroBindingFindings(f.path, text));
+      dynamic.push(...macroBindingFindings(f.path, stripCommentsAndStrings(spliced, true, allowBacktick, true, allowRaw), origLineAt));
     }
   }
 

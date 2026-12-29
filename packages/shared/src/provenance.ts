@@ -27,7 +27,7 @@ function collapseDotSegments(p: string): string {
 const UTF8_PCT_RE = /%[0-7][0-9a-fA-F]|%[cCdD][0-9a-fA-F]%[89abAB][0-9a-fA-F]|%[eE][0-9a-fA-F](?:%[89abAB][0-9a-fA-F]){2}|%[fF][0-4][0-9a-fA-F](?:%[89abAB][0-9a-fA-F]){3}/g;
 const stripAuth = (v: string) =>
   v
-    .replace(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#]*@)?/i, "")
+    .replace(/^(?:[a-z][a-z0-9+.-]*:)?\/\/(?:[^/?#]*@)?/i, "")
     .replace(/^(?:git|ssh):(?=\S+[/:])/i, "")
     .replace(/^[^/?#]*@(?=[^/:?#]+(?::\d+)?\/)/, "")
     .replace(/^[^/?#]*@([^/:?#]+):/, "$1/")

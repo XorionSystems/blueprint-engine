@@ -241,6 +241,7 @@ describe("S25-10 — Disjoint Evidence-Root Provenance across Truths 1-4", () =>
       "u!x@github.com:org/repo",
       "https://u:p@ss@github.com/org/repo",
       "https://u%2F@github.com/org/repo",
+      "//u%2F@github.com/org/repo",
       "https://u%23@github.com/org/repo",
       "https://u%3F@github.com/org/repo",
       "https://a:b%2Fc@github.com/org/repo",
