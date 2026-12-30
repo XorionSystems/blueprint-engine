@@ -1,11 +1,51 @@
 # blueprint-engine self-hosted query-plane & ingest runtime (non-root, multi-stage)
-FROM oven/bun:1-debian@sha256:5093ee12bc622d7a9bff71ead39a6f248e68d4161646ed6a208daa9464464709 AS base
+# Enforces SHA-256-verified upstream Git >= 2.50.1 (CVE-2025-48384 / GIT-G1 floor).
+FROM oven/bun:1-debian@sha256:5093ee12bc622d7a9bff71ead39a6f248e68d4161646ed6a208daa9464464709 AS git-builder
+
+ARG GIT_VERSION=2.50.1
+ARG GIT_TARBALL_SHA256=7e3e6c36decbd8f1eedd14d42db6674be03671c2204864befa2a41756c5c8fc4
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      libcurl4-gnutls-dev \
+      libexpat1-dev \
+      libssl-dev \
+      xz-utils \
+      zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/git.tar.xz "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" \
+    && echo "${GIT_TARBALL_SHA256}  /tmp/git.tar.xz" | sha256sum -c - \
+    && mkdir -p /tmp/git-src \
+    && tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1 \
+    && make -C /tmp/git-src -j"$(nproc)" prefix=/usr/local NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 install \
+    && /usr/local/bin/git --version \
+    && rm -rf /tmp/git.tar.xz /tmp/git-src
+
+FROM oven/bun:1-debian@sha256:5093ee12bc622d7a9bff71ead39a6f248e68d4161646ed6a208daa9464464709 AS runtime
 WORKDIR /app
 
-FROM base AS runtime
+COPY --from=git-builder /usr/local/bin/git* /usr/local/bin/
+COPY --from=git-builder /usr/local/libexec/git-core /usr/local/libexec/git-core
+COPY --from=git-builder /usr/local/share/git-core /usr/local/share/git-core
+
+# Runtime libraries for upstream Git 2.50.1 + Clang + psql (never Debian apt git < 2.50.1)
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends clang git ca-certificates postgresql-client \
+  && apt-get install -y --no-install-recommends \
+       clang \
+       ca-certificates \
+       libcurl3t64-gnutls \
+       libexpat1 \
+       postgresql-client \
+       zlib1g \
   && rm -rf /var/lib/apt/lists/* \
+  && git --version | grep -E '^git version (2\.50\.[1-9][0-9]*|2\.(5[1-9]|[6-9][0-9])\.|[3-9]\.)' \
+  && git config --system core.hooksPath /dev/null \
+  && git config --system protocol.file.allow never \
+  && git config --system credential.helper "" \
   && git config --system safe.directory '*' \
   && groupadd --gid 10001 bpforge \
   && useradd --uid 10001 --gid 10001 --home-dir /home/bpforge --create-home --shell /usr/sbin/nologin bpforge
@@ -22,7 +62,7 @@ USER bpforge
 ENV NODE_ENV=production \
     BP_PORT=4319 \
     BP_BIND_HOST=0.0.0.0 \
-    PATH="/app/bin:${PATH}"
+    PATH="/app/bin:/usr/local/bin:/usr/bin:/bin"
 
 EXPOSE 4319
 
