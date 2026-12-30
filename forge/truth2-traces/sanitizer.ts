@@ -6,6 +6,9 @@
  * Capture operates strictly on a structural allowlist (operation name, span kind,
  * normalized route/table shape, status category, syscall name, timing/count metrics).
  */
+import { clipUntrusted, scrubLiteral } from "../../packages/shared/src/redact.ts";
+
+export { scrubLiteral };
 
 export type TraceEdgeKind =
   | "HTTP_CALL"
@@ -33,55 +36,7 @@ export interface RedactionReport {
   secret_patterns_scrubbed: number;
 }
 
-export const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
-  "HTTP_CALL",
-  "SQL_QUERY",
-  "SYSCALL_IO",
-  "SYSCALL_NET",
-  "DLOPEN_LOAD",
-  "FUNCTION_CALL",
-  "SANITIZER_FINDING",
-]);
-
-const SECRET_AND_PII_PATTERNS: ReadonlyArray<RegExp> = [
-  // API keys (Stripe, OpenAI, Anthropic, GitHub, AWS AKIA/ASIA, Resend, Slack, Google, Bearer/Basic, JWT, PEM)
-  /(?<![A-Za-z0-9])(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g,
-  /(?<![A-Za-z0-9])sk-(?:proj|ant|live|test)-[A-Za-z0-9_-]{8,}\b/gi,
-  /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g,
-  /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /(?<![A-Za-z0-9])(?:re_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b/g,
-  /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g,
-  /\b(?:Bearer|Basic)(?:\s+|%20)[A-Za-z0-9._~+/=%-]{6,}/gi,
-  /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?/g,
-  // Handles unquoted (password=foo), quoted/JSON ("secret": "bar", password='baz'), and escaped quotes ("x\"y z")
-  /(?<![A-Za-z0-9])["']?(?:api[_-]?key|password|passwd|secret|token|authorization)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,;'"}\]]+)/gi,
-  // Emails (raw and %40 URL-encoded), SSNs, US/intl phone numbers, credit-card-like digit runs
-  /[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi,
-  /\b\d{3}-\d{2}-\d{4}\b/g,
-  /(?<!\d)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/g,
-  /(?<!\d)(?:\d[ -]*?){13,19}(?!\d)/g,
-];
-
-/** Scrub any accidental secret/PII literal from structural labels (belt-and-suspenders). */
-export function scrubLiteral(raw: string): { value: string; scrubbed: number } {
-  let out = raw;
-  let count = 0;
-  // Strip URL userinfo credentials (`scheme://user:p@ss@host`) greedily to last `@` before authority terminator!
-  const nextUrl = out.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s]+)@/gi, (_m, scheme: string) => {
-    count += 1;
-    return `${scheme}[REDACTED]@`;
-  });
-  out = nextUrl;
-  for (const re of SECRET_AND_PII_PATTERNS) {
-    re.lastIndex = 0;
-    const next = out.replace(re, () => {
-      count += 1;
-      return "[REDACTED]";
-    });
-    out = next;
-  }
-  return { value: out, scrubbed: count };
-}
+export const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set(["HTTP_CALL", "SQL_QUERY", "SYSCALL_IO", "SYSCALL_NET", "DLOPEN_LOAD", "FUNCTION_CALL", "SANITIZER_FINDING"]);
 
 /** Normalize dynamic URLs/paths to structural route shapes (strips query strings, userinfo, UUIDs, numbers). */
 export function normalizeTargetShape(raw: string): { shape: string; scrubbed: number } {
@@ -97,7 +52,7 @@ export function normalizeTargetShape(raw: string): { shape: string; scrubbed: nu
 
 /** Normalize SQL to structural `(VERB TABLE)` shape — strips all literal values and bind params. */
 export function normalizeSqlShape(sql: string): { shape: string; scrubbed: number } {
-  const stripped = sql
+  const stripped = clipUntrusted(sql)
     .replace(/\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/g, "?") // PostgreSQL dollar-quoted literals $$...$$
     .replace(/'(?:''|[^'])*'/g, "?")
     .replace(/\b\d+(?:\.\d+)?\b/g, "?")
@@ -127,16 +82,7 @@ export function normalizeSqlShape(sql: string): { shape: string; scrubbed: numbe
   return { shape: `${simple ? simple[1]!.toUpperCase() : "SQL"} unknown_table`, scrubbed: scrubbed.scrubbed };
 }
 
-const ALLOWED_META_KEYS = new Set([
-  "http_method",
-  "http_status_group",
-  "db_system",
-  "plan_has_seq_scan",
-  "plan_rows_bucket",
-  "syscall_name",
-  "sanitizer",
-  "duration_ms_bucket",
-]);
+const ALLOWED_META_KEYS = new Set(["http_method", "http_status_group", "db_system", "plan_has_seq_scan", "plan_rows_bucket", "syscall_name", "sanitizer", "duration_ms_bucket"]);
 
 export function sanitizeRawTraceRecord(raw: Record<string, unknown>): {
   edge: SanitizedTraceEdge;
@@ -170,16 +116,7 @@ export function sanitizeRawTraceRecord(raw: Record<string, unknown>): {
   const metadata_shape: Record<string, string | number | boolean> = {};
 
   // Explicitly count top-level unallowed payload/header/body fields as dropped!
-  const TOP_LEVEL_ALLOW = new Set([
-    "edge_kind",
-    "source_component",
-    "target_shape",
-    "target",
-    "operation",
-    "status_class",
-    "observation_count",
-    "metadata",
-  ]);
+  const TOP_LEVEL_ALLOW = new Set(["edge_kind", "source_component", "target_shape", "target", "operation", "status_class", "observation_count", "metadata"]);
   for (const k of Object.keys(raw)) {
     if (!TOP_LEVEL_ALLOW.has(k)) droppedFields += 1;
   }

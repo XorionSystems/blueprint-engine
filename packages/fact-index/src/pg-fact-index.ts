@@ -24,30 +24,9 @@ export interface FactSnapshotInput {
   edges: ReadonlyArray<{ from_node_id: string; to_node_id: string; edge_kind: string; precision_tier: PrecisionTier }>;
 }
 
-export interface FactNodeRecord {
-  logical_node_id: string;
-  snapshot_id: string;
-  repo_id: string;
-  git_commit_sha: string;
-  file_path: string;
-  symbol_name: string;
-  dep_closure_sha: string;
-  ir_schema_version: string;
-  canonical_sha256: string;
-  summary_text: string;
-  handles: Record<string, string>;
-  embedding: number[] | null;
-}
+export type FactNodeRecord = Omit<FactSnapshotInput["nodes"][number], "embedding"> & { snapshot_id: string; repo_id: string; git_commit_sha: string; embedding: number[] | null };
 
-export interface FactSearchHit {
-  logical_node_id: string;
-  symbol_name: string;
-  file_path: string;
-  canonical_sha256: string;
-  summary_text: string;
-  handles: Record<string, string>;
-  rank_score: number;
-}
+export type FactSearchHit = Pick<FactNodeRecord, "logical_node_id" | "symbol_name" | "file_path" | "canonical_sha256" | "summary_text" | "handles"> & { rank_score: number };
 
 export interface FactBlastDependent {
   node_id: string;
@@ -75,6 +54,54 @@ const sanHandles = (h: Record<string, string>) => {
   for (const [k, v] of Object.entries(h)) out[sanMeta(k)] = sanSummary(v);
   return out;
 };
+
+type SnapshotRef = Omit<FactSnapshotInput, "nodes" | "edges">;
+type SqlRunner = Pick<SQL, "unsafe">;
+const NODE_COLS = ["logical_node_id", "file_path", "symbol_name", "dep_closure_sha", "ir_schema_version", "canonical_sha256", "summary_text", "handles_json", "embedding", "snapshot_id", "repo_id", "git_commit_sha"];
+const NODE_UPSERT = `ON CONFLICT (logical_node_id) DO UPDATE SET ${NODE_COLS.slice(1).map((c) => `${c} = EXCLUDED.${c}`).join(", ")}`;
+
+/** Single bulk node writer: one unnest() round trip. jsonb / array cells travel as text and are cast server-side. */
+async function writeNodes(q: SqlRunner, table: string, snap: SnapshotRef, nodes: FactSnapshotInput["nodes"], onConflict = ""): Promise<void> {
+  if (nodes.length === 0) return;
+  const cols = [
+    nodes.map((n) => n.logical_node_id), nodes.map((n) => sanMeta(n.file_path)), nodes.map((n) => sanMeta(n.symbol_name)),
+    nodes.map((n) => n.dep_closure_sha), nodes.map((n) => n.ir_schema_version), nodes.map((n) => n.canonical_sha256),
+    nodes.map((n) => sanSummary(n.summary_text)), nodes.map((n) => JSON.stringify(sanHandles(n.handles))),
+    nodes.map((n) => (n.embedding ? `{${n.embedding.join(",")}}` : null)),
+  ];
+  await q.unsafe(
+    `INSERT INTO ${table} (${NODE_COLS.join(", ")})
+     SELECT a, b, c, d, e, f, g, h::jsonb, i::double precision[], $10, $11, $12
+     FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[]) AS t(a, b, c, d, e, f, g, h, i) ${onConflict}`,
+    [...cols, snap.snapshot_id, snap.repo_id, snap.git_commit_sha],
+  );
+}
+
+/** Single bulk edge writer; returns the number of edges actually inserted. */
+async function writeEdges(q: SqlRunner, table: string, edges: FactSnapshotInput["edges"]): Promise<number> {
+  if (edges.length === 0) return 0;
+  const rows = (await q.unsafe(
+    `INSERT INTO ${table} (from_node_id, to_node_id, edge_kind, precision_tier)
+     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) ON CONFLICT DO NOTHING RETURNING from_node_id`,
+    [edges.map((e) => e.from_node_id), edges.map((e) => e.to_node_id), edges.map((e) => e.edge_kind), edges.map((e) => e.precision_tier)],
+  )) as unknown[];
+  return rows.length;
+}
+
+async function upsertSnapshot(tx: SQL, snap: SnapshotRef): Promise<void> {
+  await tx`
+    INSERT INTO fact_snapshots (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq)
+    VALUES (${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${snap.tree_sha},
+            ${snap.overlay_cursor?.overlay_epoch_uuid ?? null}::uuid, ${snap.overlay_cursor?.logical_seq ?? 0})
+    ON CONFLICT (snapshot_id) DO UPDATE SET
+      overlay_epoch_uuid = COALESCE(EXCLUDED.overlay_epoch_uuid, fact_snapshots.overlay_epoch_uuid),
+      synced_logical_seq = CASE
+        WHEN EXCLUDED.overlay_epoch_uuid IS NOT NULL AND fact_snapshots.overlay_epoch_uuid IS DISTINCT FROM EXCLUDED.overlay_epoch_uuid
+          THEN EXCLUDED.synced_logical_seq
+        ELSE GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq)
+      END
+  `;
+}
 
 export class PgFactIndex {
   readonly sql: SQL;
@@ -131,33 +158,21 @@ export class PgFactIndex {
           `INSERT INTO ${sSnap} (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq) VALUES ($1,$2,$3,$4,$5::uuid,$6)`,
           [snap.snapshot_id, snap.repo_id, snap.git_commit_sha, snap.tree_sha, cur?.overlay_epoch_uuid ?? null, cur?.logical_seq ?? 0],
         );
-        for (const n of snap.nodes) {
-          await this.sql.unsafe(
-            `INSERT INTO ${sNode} (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)`,
-            [n.logical_node_id, snap.snapshot_id, snap.repo_id, snap.git_commit_sha, sanMeta(n.file_path), sanMeta(n.symbol_name), n.dep_closure_sha, n.ir_schema_version, n.canonical_sha256, sanSummary(n.summary_text), JSON.stringify(sanHandles(n.handles)), n.embedding ?? null],
-          );
-          totalNodes++;
-        }
-        for (const e of snap.edges) {
-          const ins = (await this.sql.unsafe(
-            `INSERT INTO ${sEdge} (from_node_id, to_node_id, edge_kind, precision_tier) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING from_node_id`,
-            [e.from_node_id, e.to_node_id, e.edge_kind, e.precision_tier],
-          )) as Array<{ from_node_id: string }>;
-          totalEdges += ins.length;
-        }
+        await writeNodes(this.sql, sNode, snap, snap.nodes);
+        totalNodes += snap.nodes.length;
+        totalEdges += await writeEdges(this.sql, sEdge, snap.edges);
       }
 
       const trgm = await this.hasPgTrgm();
-      await this.sql.unsafe(`
-        CREATE INDEX idx_fact_snapshots_watermark_${tag} ON ${sSnap} (overlay_epoch_uuid, synced_logical_seq DESC);
-        CREATE INDEX idx_fact_nodes_tsv_${tag} ON ${sNode} USING GIN (tsv);
-        ${trgm ? `CREATE INDEX idx_fact_nodes_symbol_trgm_${tag} ON ${sNode} USING GIN (symbol_name gin_trgm_ops);
-        CREATE INDEX idx_fact_nodes_id_trgm_${tag} ON ${sNode} USING GIN (logical_node_id gin_trgm_ops);` : ""}
-        CREATE INDEX idx_fact_nodes_closure_${tag} ON ${sNode} (dep_closure_sha);
-        CREATE INDEX idx_fact_nodes_snapshot_${tag} ON ${sNode} (snapshot_id);
-        CREATE INDEX idx_fact_edges_to_${tag} ON ${sEdge} (to_node_id, precision_tier);
-      `);
+      const indexes: Array<[string, string]> = [
+        ["idx_fact_snapshots_watermark", `${sSnap} (overlay_epoch_uuid, synced_logical_seq DESC)`],
+        ["idx_fact_nodes_tsv", `${sNode} USING GIN (tsv)`],
+        ["idx_fact_nodes_closure", `${sNode} (dep_closure_sha)`],
+        ["idx_fact_nodes_snapshot", `${sNode} (snapshot_id)`],
+        ["idx_fact_edges_to", `${sEdge} (to_node_id, precision_tier)`],
+      ];
+      if (trgm) indexes.push(["idx_fact_nodes_symbol_trgm", `${sNode} USING GIN (symbol_name gin_trgm_ops)`], ["idx_fact_nodes_id_trgm", `${sNode} USING GIN (logical_node_id gin_trgm_ops)`]);
+      await this.sql.unsafe(indexes.map(([name, on]) => `CREATE INDEX ${name}_${tag} ON ${on};`).join("\n"));
 
       await this.sql.begin(async (tx) => {
         await tx.unsafe(`SET LOCAL lock_timeout = '${lockMs}ms'`);
@@ -166,13 +181,7 @@ export class PgFactIndex {
           ALTER TABLE ${sSnap} RENAME TO fact_snapshots;
           ALTER TABLE ${sNode} RENAME TO fact_nodes;
           ALTER TABLE ${sEdge} RENAME TO fact_edges;
-          ALTER INDEX idx_fact_snapshots_watermark_${tag} RENAME TO idx_fact_snapshots_watermark;
-          ALTER INDEX idx_fact_nodes_tsv_${tag} RENAME TO idx_fact_nodes_tsv;
-          ${trgm ? `ALTER INDEX idx_fact_nodes_symbol_trgm_${tag} RENAME TO idx_fact_nodes_symbol_trgm;
-          ALTER INDEX idx_fact_nodes_id_trgm_${tag} RENAME TO idx_fact_nodes_id_trgm;` : ""}
-          ALTER INDEX idx_fact_nodes_closure_${tag} RENAME TO idx_fact_nodes_closure;
-          ALTER INDEX idx_fact_nodes_snapshot_${tag} RENAME TO idx_fact_nodes_snapshot;
-          ALTER INDEX idx_fact_edges_to_${tag} RENAME TO idx_fact_edges_to;
+          ${indexes.map(([name]) => `ALTER INDEX ${name}_${tag} RENAME TO ${name};`).join("\n")}
         `);
       });
       return { snapshots: snapshots.length, nodes: totalNodes, edges: totalEdges };
@@ -182,79 +191,26 @@ export class PgFactIndex {
     }
   }
 
-  async upsertNode(
-    snap: { snapshot_id: string; repo_id: string; git_commit_sha: string; tree_sha: string; overlay_cursor?: OverlayCursor },
-    node: FactSnapshotInput["nodes"][number],
-    edges: FactSnapshotInput["edges"] = [],
-  ): Promise<void> {
+  async upsertNode(snap: SnapshotRef, node: FactSnapshotInput["nodes"][number], edges: FactSnapshotInput["edges"] = []): Promise<void> {
     await this.sql.begin(async (tx) => {
-      await tx`
-        INSERT INTO fact_snapshots (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq)
-        VALUES (${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${snap.tree_sha},
-                ${snap.overlay_cursor?.overlay_epoch_uuid ?? null}::uuid, ${snap.overlay_cursor?.logical_seq ?? 0})
-        ON CONFLICT (snapshot_id) DO UPDATE SET
-          overlay_epoch_uuid = COALESCE(EXCLUDED.overlay_epoch_uuid, fact_snapshots.overlay_epoch_uuid),
-          synced_logical_seq = CASE
-            WHEN EXCLUDED.overlay_epoch_uuid IS NOT NULL AND fact_snapshots.overlay_epoch_uuid IS DISTINCT FROM EXCLUDED.overlay_epoch_uuid
-              THEN EXCLUDED.synced_logical_seq
-            ELSE GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq)
-          END
-      `;
-      await tx`
-        INSERT INTO fact_nodes (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
-        VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${sanMeta(node.file_path)}, ${sanMeta(node.symbol_name)},
-                ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${sanSummary(node.summary_text)}, ${JSON.stringify(sanHandles(node.handles))}::jsonb, ${node.embedding ?? null})
-        ON CONFLICT (logical_node_id) DO UPDATE SET
-          snapshot_id = EXCLUDED.snapshot_id, repo_id = EXCLUDED.repo_id, git_commit_sha = EXCLUDED.git_commit_sha, file_path = EXCLUDED.file_path,
-          symbol_name = EXCLUDED.symbol_name, dep_closure_sha = EXCLUDED.dep_closure_sha, ir_schema_version = EXCLUDED.ir_schema_version,
-          canonical_sha256 = EXCLUDED.canonical_sha256, summary_text = EXCLUDED.summary_text, handles_json = EXCLUDED.handles_json, embedding = EXCLUDED.embedding
-      `;
-      for (const e of edges) {
-        await tx`INSERT INTO fact_edges (from_node_id, to_node_id, edge_kind, precision_tier)
-                 VALUES (${e.from_node_id}, ${e.to_node_id}, ${e.edge_kind}, ${e.precision_tier}) ON CONFLICT DO NOTHING`;
-      }
+      await upsertSnapshot(tx, snap);
+      await writeNodes(tx, "fact_nodes", snap, [node], NODE_UPSERT);
+      await writeEdges(tx, "fact_edges", edges);
     });
   }
 
-  async upsertSnapshotBatch(
-    snap: { snapshot_id: string; repo_id: string; git_commit_sha: string; tree_sha: string; overlay_cursor?: OverlayCursor },
-    nodes: FactSnapshotInput["nodes"],
-    edges: FactSnapshotInput["edges"] = [],
-  ): Promise<{ nodes: number; edges: number }> {
+  async upsertSnapshotBatch(snap: SnapshotRef, nodes: FactSnapshotInput["nodes"], edges: FactSnapshotInput["edges"] = []): Promise<{ nodes: number; edges: number }> {
+    // ON CONFLICT DO UPDATE cannot touch one row twice per statement: last duplicate wins, as the row-by-row writer did.
+    const unique = [...new Map(nodes.map((n) => [n.logical_node_id, n])).values()];
     let insertedEdges = 0;
     await this.sql.begin(async (tx) => {
-      await tx`
-        INSERT INTO fact_snapshots (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq)
-        VALUES (${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${snap.tree_sha},
-                ${snap.overlay_cursor?.overlay_epoch_uuid ?? null}::uuid, ${snap.overlay_cursor?.logical_seq ?? 0})
-        ON CONFLICT (snapshot_id) DO UPDATE SET
-          overlay_epoch_uuid = COALESCE(EXCLUDED.overlay_epoch_uuid, fact_snapshots.overlay_epoch_uuid),
-          synced_logical_seq = CASE
-            WHEN EXCLUDED.overlay_epoch_uuid IS NOT NULL AND fact_snapshots.overlay_epoch_uuid IS DISTINCT FROM EXCLUDED.overlay_epoch_uuid
-              THEN EXCLUDED.synced_logical_seq
-            ELSE GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq)
-          END
-      `;
-      for (const node of nodes) {
-        await tx`
-          INSERT INTO fact_nodes (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
-          VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${sanMeta(node.file_path)}, ${sanMeta(node.symbol_name)},
-                  ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${sanSummary(node.summary_text)}, ${JSON.stringify(sanHandles(node.handles))}::jsonb, ${node.embedding ?? null})
-          ON CONFLICT (logical_node_id) DO UPDATE SET
-            snapshot_id = EXCLUDED.snapshot_id, repo_id = EXCLUDED.repo_id, git_commit_sha = EXCLUDED.git_commit_sha, file_path = EXCLUDED.file_path,
-            symbol_name = EXCLUDED.symbol_name, dep_closure_sha = EXCLUDED.dep_closure_sha, ir_schema_version = EXCLUDED.ir_schema_version,
-            canonical_sha256 = EXCLUDED.canonical_sha256, summary_text = EXCLUDED.summary_text, handles_json = EXCLUDED.handles_json, embedding = EXCLUDED.embedding
-        `;
-      }
-      const keepIds = nodes.map((n) => n.logical_node_id);
+      await upsertSnapshot(tx, snap);
+      await writeNodes(tx, "fact_nodes", snap, unique, NODE_UPSERT);
+      const keepIds = unique.map((n) => n.logical_node_id);
       await tx`DELETE FROM fact_nodes WHERE repo_id = ${snap.repo_id} AND NOT (logical_node_id = ANY(${keepIds}::text[]))`;
       await tx`DELETE FROM fact_edges WHERE from_node_id IN (SELECT logical_node_id FROM fact_nodes WHERE repo_id = ${snap.repo_id})`;
       await tx`DELETE FROM fact_snapshots WHERE repo_id = ${snap.repo_id} AND snapshot_id <> ${snap.snapshot_id}`;
-      for (const e of edges) {
-        const ins = (await tx`INSERT INTO fact_edges (from_node_id, to_node_id, edge_kind, precision_tier)
-                 VALUES (${e.from_node_id}, ${e.to_node_id}, ${e.edge_kind}, ${e.precision_tier}) ON CONFLICT DO NOTHING RETURNING from_node_id`) as Array<{ from_node_id: string }>;
-        insertedEdges += ins.length;
-      }
+      insertedEdges = await writeEdges(tx, "fact_edges", edges);
     });
     return { nodes: nodes.length, edges: insertedEdges };
   }
