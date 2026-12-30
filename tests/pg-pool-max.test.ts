@@ -17,6 +17,39 @@ describe("RT-W1-BP-01 BP_PG_POOL_MAX", () => {
       expect(() => resolvePgPoolMax(undefined, { BP_PG_POOL_MAX: v })).toThrow(RangeError);
     }
   });
+  test("RT-W3-BP-01a: never echoes raw env value in the error message", () => {
+    const secretish = [
+      "postgres://admin:SuperSecret123@db.internal:5432/prod",
+      "sk-live-abcdef0123456789",
+      "x".repeat(10_000),
+      "4 SECRET",
+      "123456789012345678901234567890",
+    ];
+    for (const v of secretish) {
+      let err: unknown;
+      try {
+        resolvePgPoolMax(undefined, { BP_PG_POOL_MAX: v });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(RangeError);
+      const msg = (err as RangeError).message;
+      expect(msg).not.toContain(v);
+      expect(msg).not.toContain(v.trim());
+      expect(msg).toContain(`length ${v.length}`);
+      expect(msg.length).toBeLessThan(200);
+    }
+  });
+  test("RT-W3-BP-01a: non-number runtime override is described by type, never echoed", () => {
+    const leaked = "postgres://admin:SuperSecret123@db/x";
+    expect(() => resolvePgPoolMax(leaked as unknown as number, {})).toThrow(RangeError);
+    try {
+      resolvePgPoolMax(leaked as unknown as number, {});
+    } catch (e) {
+      expect((e as Error).message).not.toContain(leaked);
+      expect((e as Error).message).toContain("invalid string");
+    }
+  });
   test("explicit override wins over env and is validated", () => {
     expect(resolvePgPoolMax(2, { BP_PG_POOL_MAX: "16" })).toBe(2);
     expect(resolvePgPoolMax(2, { BP_PG_POOL_MAX: "garbage" })).toBe(2);

@@ -10,6 +10,15 @@
 # Default OpenSSL AES-256-CBC + mandatory SHA-256 integrity manifest usage:
 #   BP_OVERLAY_URL="postgres://..." BP_BACKUP_PASSPHRASE="..." ./backup-restore-reference.sh backup /path/to/overlay.dump.enc
 #   BP_OVERLAY_URL="postgres://..." BP_BACKUP_PASSPHRASE="..." ./backup-restore-reference.sh restore /path/to/overlay.dump.enc
+#
+# Privilege restoration (RT-W3-BP-01b): dumps/restores use --no-privileges for portability across roles,
+# which drops 0005's `REVOKE ALL ON FUNCTION public.bp_timeline_id() FROM PUBLIC` and leaves that
+# SECURITY DEFINER function executable by PUBLIC. The post-restore transaction below re-applies the REVOKE.
+#
+# Optional BP_TENANT_ROLE: the NOSUPERUSER tenant role (e.g. bp_role_<slug>) that needs
+# EXECUTE on public.bp_timeline_id() after restore. Must match ^[a-z_][a-z0-9_]{0,62}$ or the restore
+# exits 1 before touching the database. It is granted via psql's quoted-identifier interpolation
+# (:"tenant_role"), never by string splicing. Unset/empty = no grant (PUBLIC stays revoked).
 set -euo pipefail
 umask 077
 
@@ -45,6 +54,16 @@ case "$cmd" in
     ;;
 
   restore)
+    # Fail closed on a malformed BP_TENANT_ROLE before any destructive step (value is never echoed).
+    tenant_role="${BP_TENANT_ROLE:-}"
+    grant_tenant=false
+    if [ -n "$tenant_role" ]; then
+      if ! [[ "$tenant_role" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; then
+        echo "ERROR: BP_TENANT_ROLE must match ^[a-z_][a-z0-9_]{0,62}\$ (fail closed)" >&2
+        exit 1
+      fi
+      grant_tenant=true
+    fi
     require_tool pg_restore
     require_tool psql
     require_tool openssl
@@ -58,10 +77,18 @@ case "$cmd" in
     openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BP_BACKUP_PASSPHRASE -in "$archive" \
       | pg_restore --clean --if-exists --single-transaction --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"
 
-    # Mandatory post-restore overlay_epoch re-fencing (S23-03 / V-04):
-    # Rotates overlay_epoch_uuid, bumps logical_seq, binds live pg_timeline_id + db_oid, and logs EPOCH_ROTATED.
-    psql "$BP_OVERLAY_URL" -v ON_ERROR_STOP=1 <<'SQL'
+    # Mandatory post-restore transaction:
+    # 1) Re-apply 0005 privileges lost to --no-privileges: REVOKE PUBLIC on SECURITY DEFINER bp_timeline_id(),
+    #    and (only if BP_TENANT_ROLE is set) GRANT EXECUTE to that role as a psql-quoted identifier.
+    # 2) overlay_epoch re-fencing (S23-03 / V-04): rotates overlay_epoch_uuid, bumps logical_seq,
+    #    binds live pg_timeline_id + db_oid, and logs EPOCH_ROTATED.
+    psql "$BP_OVERLAY_URL" -X -v ON_ERROR_STOP=1 \
+      -v grant_tenant="$grant_tenant" -v tenant_role="$tenant_role" <<'SQL'
 BEGIN;
+REVOKE ALL ON FUNCTION public.bp_timeline_id() FROM PUBLIC;
+\if :grant_tenant
+GRANT EXECUTE ON FUNCTION public.bp_timeline_id() TO :"tenant_role";
+\endif
 WITH rot AS (
   UPDATE overlay_epoch
   SET overlay_epoch_uuid = gen_random_uuid(),
@@ -77,7 +104,7 @@ SELECT logical_seq, overlay_epoch_uuid, 'EPOCH_ROTATED', '__epoch__', 'backup-re
 FROM rot;
 COMMIT;
 SQL
-    echo "PASS restore complete and overlay_epoch re-fenced on live timeline/db_oid"
+    echo "PASS restore complete: bp_timeline_id() PUBLIC EXECUTE revoked, overlay_epoch re-fenced on live timeline/db_oid"
     ;;
 
   *)
