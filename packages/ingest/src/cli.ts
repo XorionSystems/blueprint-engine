@@ -201,18 +201,30 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
       if (opts.factUrl) {
         const fact = new PgFactIndex(opts.factUrl);
         try {
-          await fact.upsertNode(
+          const rootFactNode = {
+            logical_node_id: nodeId,
+            file_path: ".",
+            symbol_name: repo.repo_id,
+            dep_closure_sha: depClosureSha,
+            ir_schema_version: "1.0.0",
+            canonical_sha256: `sha256:${bundle_sha256}`,
+            summary_text: clipUtf8(`bp-ingest ${repo.commit_sha.slice(0, 12)}: ${repo.files.length} files, ${codebase.graph.nodes.length} symbols, ${codebase.graph.edges.length} edges, ${blocks.length} block(s)`, 900).text,
+            handles: { bundle: `bp://handle/ingest/${bundle_sha256.slice(0, 16)}` },
+          };
+          const symbolFactNodes = codebase.graph.nodes.map((n) => ({
+            logical_node_id: n.logical_node_id,
+            file_path: n.file_path,
+            symbol_name: n.symbol_name,
+            dep_closure_sha: depClosureSha,
+            ir_schema_version: "1.0.0",
+            canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`,
+            summary_text: clipUtf8(n.summary_text, 900).text,
+            handles: { kind: n.kind, precision_tier: n.precision_tier },
+          }));
+          await fact.upsertSnapshotBatch(
             { snapshot_id: `snap:${repo.commit_sha.slice(0, 12)}`, repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, tree_sha: repo.tree_sha, overlay_cursor: cursor },
-            {
-              logical_node_id: nodeId,
-              file_path: ".",
-              symbol_name: repo.repo_id,
-              dep_closure_sha: depClosureSha,
-              ir_schema_version: "1.0.0",
-              canonical_sha256: `sha256:${bundle_sha256}`,
-              summary_text: clipUtf8(`bp-ingest ${repo.commit_sha.slice(0, 12)}: ${repo.files.length} files, ${blocks.length} block(s)`, 900).text,
-              handles: { bundle: `bp://handle/ingest/${bundle_sha256.slice(0, 16)}` },
-            },
+            [rootFactNode, ...symbolFactNodes],
+            codebase.graph.edges,
           );
         } finally {
           await fact.close();

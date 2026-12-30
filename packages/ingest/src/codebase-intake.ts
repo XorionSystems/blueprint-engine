@@ -6,11 +6,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
-import { detectScipClang, extractWithClang } from "../../../forge/truth1-static/scip-clang-adapter.ts";
+import { detectScipClang, extractWithClang, type ClangExtraction } from "../../../forge/truth1-static/scip-clang-adapter.ts";
 import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
+import { buildCodeGraph, type CodeGraphExtraction } from "./symbol-graph.ts";
 
 export const FRONTEND_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_CLANG_FILES = 25;
@@ -20,6 +21,10 @@ export interface IngestCodebaseOptions {
   maxClangFiles?: number;
   /** Per-frontend process timeout in milliseconds (default: 15000). */
   frontendTimeoutMs?: number;
+  /** Max extracted symbol/seam nodes persisted in the code graph (default: 500). */
+  maxGraphNodes?: number;
+  /** Max extracted edges persisted in the code graph (default: 1500). */
+  maxGraphEdges?: number;
 }
 
 export interface IngestBlock {
@@ -45,6 +50,7 @@ export interface CodebaseIntake {
   frontends: FrontendReport[];
   seams: { count: number; dynamic_count: number; kinds: string[]; receipt_state: string | null; seams_sha256: string };
   closure: { evaluated: boolean; closure_hash: string | null; closure_complete: boolean | null; incomplete_reasons: string[] };
+  graph: CodeGraphExtraction;
   blocks: IngestBlock[];
   codebase_sha256: string;
 }
@@ -86,6 +92,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
 
   // ---- C/C++ ---------------------------------------------------------------
   const cppFiles = repo.files.filter((f) => CPP_RE.test(f.path));
+  const clangByFile: Array<{ file: string; extraction: ClangExtraction }> = [];
   let closure: CodebaseIntake["closure"] = { evaluated: false, closure_hash: null, closure_complete: null, incomplete_reasons: [] };
   if (cppFiles.length === 0) {
     frontends.push({ language: "cpp", tool: "clang+scip-clang", status: "NOT_APPLICABLE", facts: { cpp_files: 0 } });
@@ -129,6 +136,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
         const srcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, maxClangFiles);
         for (const f of srcs) {
           const ex = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: frontendTimeoutMs });
+          clangByFile.push({ file: f.path, extraction: ex });
           if (ex.ok) ok++;
           for (const p of ex.negative_dep_probes) negProbes.add(p);
         }
@@ -249,7 +257,12 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     );
   }
 
+  const graph = buildCodeGraph(repoRoot, repo, clangByFile, ex.seams, {
+    maxGraphNodes: opts.maxGraphNodes,
+    maxGraphEdges: opts.maxGraphEdges,
+  });
+
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
-  const codebase_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends, seams, closure, blocks }));
-  return { frontends, seams, closure, blocks, codebase_sha256 };
+  const codebase_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends, seams, closure, graph_sha256: graph.graph_sha256, blocks }));
+  return { frontends, seams, closure, graph, blocks, codebase_sha256 };
 }

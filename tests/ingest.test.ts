@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { ingestMigrationDir, ingestSqliteSchema, PG_INTROSPECTION_QUERIES, SqliteVersionFloorError } from "../packages/ingest/src/db-intake.ts";
 import { ingestGitRepo } from "../packages/ingest/src/repo-intake.ts";
@@ -149,4 +150,81 @@ describe("repo guardrails", () => {
     expect(reasons).toEqual({ ".env": "SECRET_PATH", "big.txt": "OVERSIZED", "blob.bin": "BINARY" });
     expect((await ingestGitRepo(dir, { maxFileBytes: 1000 })).repo_sha256).toBe(repo.repo_sha256);
   });
+});
+
+describe("symbol & edge graph persistence into PgFactIndex", () => {
+  test("extracts C++ Clang AST, TS/Go lexical symbols/imports/calls, and seams with fail-closed precision tiers and PG16 blast radius", async () => {
+    const dir = mkTmp();
+    const sh = (...a: string[]) => {
+      const r = spawnSync("git", a, { cwd: dir, encoding: "utf8" });
+      expect(r.status).toBe(0);
+    };
+    sh("init", "-q");
+    writeFileSync(join(dir, "types.hpp"), "struct alignas(64) HeaderCfg { int rate; };\n");
+    writeFileSync(join(dir, "engine.cpp"), '#include "types.hpp"\nstruct Packet { int seq; };\nint computeScore(int x) { return x + 1; }\n');
+    writeFileSync(join(dir, "math.ts"), "export function scaleValue(n: number) { return n * 2; }\n");
+    writeFileSync(join(dir, "app.ts"), 'import { scaleValue } from "./math";\nexport function runPipeline(v: number) { return scaleValue(v); }\n');
+    writeFileSync(join(dir, "worker.go"), "package main\ntype Job struct { ID int }\nfunc ExecuteJob(j Job) int { return j.ID }\n");
+    writeFileSync(join(dir, "schema.sql"), "CREATE TABLE orders (id INT PRIMARY KEY);\n");
+    sh("add", "types.hpp", "engine.cpp", "math.ts", "app.ts", "worker.go", "schema.sql");
+    sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init multi-lang graph");
+
+    const bundle = await runBpIngest({ repoRoot: dir, overlayUrl: OVERLAY_URL, factUrl: FACT_URL });
+    const g = bundle.codebase.graph;
+    expect(g.truncated).toBe(false);
+    expect(g.graph_sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // C++ Clang AST symbols & header node are COMPILER_EXACT
+    const cppRec = g.nodes.find((n) => n.kind === "cpp_record" && n.symbol_name === "Packet");
+    const cppFn = g.nodes.find((n) => n.kind === "cpp_function" && n.symbol_name === "computeScore");
+    const cppHdr = g.nodes.find((n) => n.kind === "cpp_header" && n.file_path === "types.hpp");
+    expect(cppRec?.precision_tier).toBe("COMPILER_EXACT");
+    expect(cppFn?.precision_tier).toBe("COMPILER_EXACT");
+    expect(cppHdr?.precision_tier).toBe("COMPILER_EXACT");
+
+    // TS & Go symbols + IMPORTS + CALLS are strictly quarantined at LEXICAL_CANDIDATE
+    const tsScale = g.nodes.find((n) => n.kind === "ts_function" && n.symbol_name === "scaleValue");
+    const tsRun = g.nodes.find((n) => n.kind === "ts_function" && n.symbol_name === "runPipeline");
+    const goType = g.nodes.find((n) => n.kind === "go_type" && n.symbol_name === "Job");
+    const goFn = g.nodes.find((n) => n.kind === "go_function" && n.symbol_name === "ExecuteJob");
+    expect(tsScale?.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(tsRun?.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(goType?.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(goFn?.precision_tier).toBe("LEXICAL_CANDIDATE");
+
+    const importEdge = g.edges.find((e) => e.from_node_id === tsRun!.logical_node_id && e.to_node_id === tsScale!.logical_node_id && e.edge_kind === "IMPORTS");
+    const callEdge = g.edges.find((e) => e.from_node_id === tsRun!.logical_node_id && e.to_node_id === tsScale!.logical_node_id && e.edge_kind === "CALLS");
+    expect(importEdge?.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(callEdge?.precision_tier).toBe("LEXICAL_CANDIDATE");
+
+    // SQL DDL seam is SCHEMA_VERIFIED
+    const sqlSeam = g.nodes.find((n) => n.kind === "seam" && n.file_path === "schema.sql");
+    expect(sqlSeam?.precision_tier).toBe("SCHEMA_VERIFIED");
+
+    // Persisted in live PG16 fact_nodes + fact_edges; semanticBlastRadius traverses COMPILER_EXACT INCLUDES and quarantines LEXICAL_CANDIDATE!
+    const factIdx = new PgFactIndex(FACT_URL);
+    try {
+      expect(await factIdx.getNode(cppFn!.logical_node_id)).toBeDefined();
+      expect(await factIdx.getNode(tsRun!.logical_node_id)).toBeDefined();
+      expect(await factIdx.getNode(goFn!.logical_node_id)).toBeDefined();
+      expect(await factIdx.getNode(sqlSeam!.logical_node_id)).toBeDefined();
+
+      const cppBlast = await factIdx.semanticBlastRadiusDetailed(cppHdr!.logical_node_id, 3);
+      expect(cppBlast.dependents.map((d) => d.node_id)).toContain(cppFn!.logical_node_id);
+      expect(cppBlast.dependents.map((d) => d.node_id)).toContain(cppRec!.logical_node_id);
+
+      // Lexical TS CALLS/IMPORTS edges are stored but ignored by semantic blast radius (fail closed)
+      const tsBlast = await factIdx.semanticBlastRadiusDetailed(tsScale!.logical_node_id, 3);
+      expect(tsBlast.dependents.length).toBe(0);
+      expect(tsBlast.ignored_lexical_edges).toBeGreaterThanOrEqual(2);
+    } finally {
+      await factIdx.close();
+    }
+
+    // Deterministic cap enforcement
+    const capped = await runBpIngest({ repoRoot: dir, codebaseOpts: { maxGraphNodes: 2, maxGraphEdges: 2 } });
+    expect(capped.codebase.graph.truncated).toBe(true);
+    expect(capped.codebase.graph.nodes.length).toBe(2);
+    expect(capped.codebase.graph.edges.length).toBeLessThanOrEqual(2);
+  }, 60_000);
 });
