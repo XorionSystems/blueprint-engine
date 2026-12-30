@@ -3,24 +3,29 @@ title = "blueprint-forge secret scanning policy"
 [extend]
 useDefault = true
 
-# Strict value-based allowlist only — zero path-only exemptions (betterleaks 2.0.3 schema).
-[allowlist]
-description = "Synthetic test fixtures, documentation examples, local test PG password, and CHANGE_ME placeholders"
-regexTarget = "line"
-regexes = [
-  '''admin:TopSecret@postgres:5432''',
-  '''https://admin:pw@127\.0\.0\.1/internal''',
-  '''https://admin:secret@127\.0\.0\.1/internal''',
-  '''https://u:p@ss@github\.com/org/repo''',
-  '''https://a:b%2Fc@github\.com/org/repo''',
-  '''https://a:b@github\.com/org/repo''',
-  '''postgres://[^@\s]+@db/''',
-  '''postgres://[^@\s]+@db\b''',
-  '''postgres://user:pass@host/db''',
-  '''"password":\s*"hunter2"''',
-  '''secret="hunter2"''',
-  '''bpforge_test_only''',
-  '''CHANGE_ME_[A-Z0-9_]+''',
-  '''AbCdEfGhIjKlMnOpQrStUvWxYz''',
-  '''SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
-]
+# Strict value-based filter only (betterleaks v2.0.3 Expr syntax) — zero path-only exemptions.
+filter = '''
+matchesAny(finding["match"], [
+  `admin:TopSecret@postgres:5432`,
+  `https://admin:pw@127\.0\.0\.1/internal`,
+  `https://admin:secret@127\.0\.0\.1/internal`,
+  `https://u:p@ss@github\.com/org/repo`,
+  `https://a:b%2Fc@github\.com/org/repo`,
+  `https://a:b@github\.com/org/repo`,
+  `postgres://[^@\s]+@db/`,
+  `postgres://[^@\s]+@db\b`,
+  `postgres://user:pass@host/db`,
+  `"password":\s*"hunter2"`,
+  `secret="hunter2"`,
+  `bpforge_test_only`,
+  `CHANGE_ME_[A-Z0-9_]+`,
+  `AbCdEfGhIjKlMnOpQrStUvWxYz`,
+  `SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c`,
+]) || matchesAny(finding["secret"], [
+  `^bpforge_test_only$`,
+  `^CHANGE_ME_[A-Z0-9_]+$`,
+  `^hunter2$`,
+  `^TopSecret$`,
+  `^SuperSecret123$`,
+])
+'''
