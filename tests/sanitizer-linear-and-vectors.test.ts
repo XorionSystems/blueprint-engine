@@ -3,6 +3,7 @@ import { SQL } from "bun";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ingestOtelSpans } from "../forge/truth2-traces/adapters.ts";
 import { normalizeSqlShape, sanitizeRawTraceRecord, scrubLiteral } from "../forge/truth2-traces/sanitizer.ts";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
 import { runBpGateCli } from "../packages/governance/src/bp-gate-cli.ts";
@@ -66,8 +67,54 @@ describe("M1/S5 linear trace redactor", () => {
 
   test("leaves structural labels untouched", () => {
     for (const label of ["/v1/users/:id", "bp_ops_fence_seq", "SELECT fact_nodes", "libfoo.so@GLIBC_2.2", "a%2Fb", "ignore_previous"]) {
-      expect(scrubLiteral(label)).toEqual({ value: label, scrubbed: 0 });
+      expect(scrubLiteral(label)).toEqual({ value: label, scrubbed: 0, truncated: 0 });
     }
+  });
+
+  test("ordinary lowercase identifiers are not blanked as AWS / bp_ tokens", () => {
+    for (const label of ["asianortheast1zoneab", "akiaexampleidentifier", "bp_ci_pipeline_runs", "bp_live_sessions_v2", "bp_test_fixtures_table"]) {
+      expect(scrubLiteral(label), label).toEqual({ value: label, scrubbed: 0, truncated: 0 });
+    }
+    expect(scrubLiteral(["AS", "IA", "Q7XQ7XQ7XQ7XQ7XQ"].join("")).scrubbed).toBe(1);
+    expect(scrubLiteral(tok("bp", "ci", BODY)).value).not.toContain(BODY);
+    // Critic regression: all-lowercase hex / alpha bodies are still tokens (no prefix or body fragment survives).
+    for (const [kind, body] of [["tok", "deadbeefcafebabe"], ["mcp", "abcdefghijklmnop"], ["tok", "abcdefab12345678"], ["git", "deadbeef0123456789"]]) {
+      const r = scrubLiteral(`x ${tok("bp", kind!, body!)} y`);
+      expect(r.value, body).toMatch(/^x (?:\[REDACTED\])+ y$/);
+    }
+  });
+
+  test.each<[string, string]>([
+    ["Authorization: Token", `Authorization: Token ${BODY}`],
+    ["AWS_SECRET_ACCESS_KEY=", `${["AWS", "SECRET", "ACCESS", "KEY"].join("_")}=${BODY}`],
+    ["Cookie: session=", `Cookie: session=${BODY}; theme=dark`],
+    ["Set-Cookie:", `Set-Cookie: sid=${BODY}; Path=/`],
+    ["JSON cookie", `{"cookie": "session=${BODY}"}`],
+    ["X-Cookie:", `X-Cookie: session=${BODY}`],
+    ["double-encoded token", `q=sk%255Flive%255F${BODY}`],
+    ["double-encoded bearer", `Bearer%2520${BODY}`],
+  ])("redacts header / env / double-encoded form: %s", (_name, input) => {
+    const r = scrubLiteral(input);
+    expect(r.value).not.toContain(BODY);
+    expect(r.scrubbed).toBeGreaterThan(0);
+  });
+
+  test("%7F and control escapes never re-enter as DEL / C0 bytes after decoding", () => {
+    for (const input of [`sk%5Flive%5F${BODY}%7F`, `password=${BODY}%257F%2509%250A`, "a%7Fb%00c%1Fd%257Fe"]) {
+      const { value } = scrubLiteral(input);
+      expect(/[\u0000-\u001F\u007F]/.test(value), value).toBe(false);
+    }
+    expect(scrubLiteral("a%7Fb")).toEqual({ value: "a%7Fb", scrubbed: 0, truncated: 0 });
+  });
+
+  test("truncation beyond 16 KiB is counted, never silent", () => {
+    expect(scrubLiteral("x ".repeat(MAX_SCRUB_CHARS)).truncated).toBe(1);
+    expect(scrubLiteral("x ".repeat(16)).truncated).toBe(0);
+    expect(normalizeSqlShape(`SELECT * FROM t WHERE a = ${"1 ".repeat(MAX_SCRUB_CHARS)}`).truncated).toBe(1);
+    const big = "y ".repeat(MAX_SCRUB_CHARS);
+    expect(sanitizeRawTraceRecord({ source_component: big, operation: "op", target: "/x" }).truncated).toBe(1);
+    expect(ingestOtelSpans([{ service: big, name: big }]).truncated).toBe(3);
+    expect(ingestOtelSpans([{ service: "svc", name: "op" }]).truncated).toBe(0);
   });
 
   test("128 KB hostile fields scrub in < 50 ms", () => {
@@ -147,9 +194,17 @@ describe("cross-repo golden vectors", () => {
 
 describe("M5/S4 bulk fact-index writer (live PG16)", () => {
   const admin = process.env.BP_TEST_ADMIN_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/postgres";
-  const DB = "bp_fact_vectors_test";
+  // Per-run scratch database built from HEAD migrations, dropped in afterAll: no stale schema, no stray rows.
+  const DB = `bp_fact_vectors_scratch_${process.pid}_${crypto.randomUUID().slice(0, 8)}_test`;
+  afterAll(async () => {
+    const root = new SQL(admin);
+    try {
+      await root.unsafe(`DROP DATABASE IF EXISTS ${DB} WITH (FORCE)`); // scratch_*_test only
+    } finally {
+      await root.close();
+    }
+  });
 
-  /** Dedicated scratch database: no cleanup SQL, and no stray rows in the shared fact index. */
   async function scratchUrl(): Promise<string> {
     const url = new URL(admin);
     url.pathname = `/${DB}`;
@@ -187,6 +242,11 @@ describe("M5/S4 bulk fact-index writer (live PG16)", () => {
       expect((await idx.getNode(`${run}:a`))!.summary_text).toBe("updated");
       expect(await idx.upsertSnapshotBatch(snap, [], [])).toEqual({ nodes: 0, edges: 0 });
       expect(await idx.getNode(`${run}:a`)).toBeUndefined();
+      // Exact "NULL" / "" strings must survive the text[] unnest round trip (never coerced to SQL NULL).
+      await idx.upsertSnapshotBatch(snap, [node("NULL", "NULL"), node("empty", "")], []);
+      const nul = (await idx.getNode(`${run}:NULL`))!;
+      expect([nul.summary_text, nul.symbol_name]).toEqual(["NULL", "NULL"]);
+      expect((await idx.getNode(`${run}:empty`))!.summary_text).toBe("");
       expect(await idx.rebuildFromSnapshots([{ ...snap, nodes: [node("a", "x"), node("b", "y", [3])], edges: [edge, edge] }])).toEqual({ snapshots: 1, nodes: 2, edges: 1 });
     } finally {
       await idx.close();

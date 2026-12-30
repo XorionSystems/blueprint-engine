@@ -22,7 +22,7 @@ export interface OtelSpanInput {
 export function ingestOtelSpans(spans: ReadonlyArray<OtelSpanInput>): RedactionReport {
   const edges: SanitizedTraceEdge[] = [];
   let dropped = 0;
-  let scrubbed = 0;
+  let scrubbed = 0, truncated = 0;
 
   for (const s of spans) {
     const attrs = s.attributes ?? {};
@@ -54,17 +54,17 @@ export function ingestOtelSpans(spans: ReadonlyArray<OtelSpanInput>): RedactionR
     });
     edges.push(res.edge);
     dropped += res.droppedFields;
-    scrubbed += res.scrubbed;
+    scrubbed += res.scrubbed, truncated += res.truncated;
   }
 
-  return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed };
+  return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed, truncated };
 }
 
 /** Parse strace lines for I/O durability (fsync), dynamic libraries (dlopen/openat *.so), and sockets (connect). */
 export function ingestStraceLog(service: string, logText: string): RedactionReport {
   const edges: SanitizedTraceEdge[] = [];
   let dropped = 0;
-  let scrubbed = 0;
+  let scrubbed = 0, truncated = 0;
 
   for (const line of logText.split("\n")) {
     // Strip optional strace -f / -t / -tt PID & timestamp prefixes (`[pid 123] 12:34:56.789 ...` or `12345 ...`).
@@ -84,7 +84,7 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
       });
       edges.push(res.edge);
       dropped += res.droppedFields;
-      scrubbed += res.scrubbed;
+      scrubbed += res.scrubbed, truncated += res.truncated;
       continue;
     }
 
@@ -102,7 +102,7 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
       });
       edges.push(res.edge);
       dropped += res.droppedFields;
-      scrubbed += res.scrubbed;
+      scrubbed += res.scrubbed, truncated += res.truncated;
       continue;
     }
 
@@ -120,11 +120,11 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
       });
       edges.push(res.edge);
       dropped += res.droppedFields;
-      scrubbed += res.scrubbed;
+      scrubbed += res.scrubbed, truncated += res.truncated;
     }
   }
 
-  return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed };
+  return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed, truncated };
 }
 
 /** Parse Postgres EXPLAIN (ANALYZE, BUFFERS) or SQLite EXPLAIN QUERY PLAN output for table scans & shapes. */
@@ -155,6 +155,7 @@ export function ingestExplainPlan(service: string, sqlQuery: string, planText: s
     edges: [res.edge],
     dropped_fields_count: res.droppedFields,
     secret_patterns_scrubbed: res.scrubbed,
+    truncated: res.truncated,
   };
 }
 
@@ -162,7 +163,7 @@ export function ingestExplainPlan(service: string, sqlQuery: string, planText: s
 export function ingestSanitizerLog(service: string, stderrText: string): RedactionReport {
   const edges: SanitizedTraceEdge[] = [];
   let dropped = 0;
-  let scrubbed = 0;
+  let scrubbed = 0, truncated = 0;
   const patterns: Array<[string | null, RegExp]> = [
     [null, /(AddressSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer):\s*([^\n]{1,96})/g],
     ["UndefinedBehaviorSanitizer", /runtime error:\s*([^\n]{1,96})/g],
@@ -185,8 +186,8 @@ export function ingestSanitizerLog(service: string, stderrText: string): Redacti
       res.edge.target_shape = res.edge.target_shape.slice(0, 64);
       edges.push(res.edge);
       dropped += res.droppedFields;
-      scrubbed += res.scrubbed;
+      scrubbed += res.scrubbed, truncated += res.truncated;
     }
   }
-  return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed };
+  return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed, truncated };
 }

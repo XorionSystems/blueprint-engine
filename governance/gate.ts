@@ -7,7 +7,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -215,6 +215,35 @@ export function parseExpectCallsFromStderr(stderr: string): number {
   return Number.parseInt(matches[matches.length - 1]![1]!, 10);
 }
 
+export type EpistemicTestVerdict = "CERTIFIED_PASS" | "CERTIFIED_FAIL" | "INCONCLUSIVE_UNKNOWN" | "CONTRADICTORY_FLAKY";
+const UNKNOWN_RE = /^(?:MISSING_REQUIRED_TOOL|JUNIT_SUMMARY_MISSING|TEST_INCOMPLETE|SKIP_TODO_BAN|EXPECT_RATCHET|PASS_RATCHET)\b/;
+/** Fail-closed: static violations > flaky > test failures > unknowns; PASS only when nothing fired AND tests ran. */
+export function classifyVerdict(fails: readonly string[], skipTests: boolean): EpistemicTestVerdict {
+  const top = Math.max(-1, ...fails.map((f) => (/^TEST_FLAKY\b/.test(f) ? 2 : /^TEST_FAIL\b/.test(f) ? 1 : UNKNOWN_RE.test(f) ? 0 : 3)));
+  return top === 3 || top === 1 ? "CERTIFIED_FAIL" : top === 2 ? "CONTRADICTORY_FLAKY" : top === 0 || skipTests ? "INCONCLUSIVE_UNKNOWN" : "CERTIFIED_PASS";
+}
+
+/** Module-level `/g` or `/y` regexes are stateful: `.test`/`.exec` must follow a `NAME.lastIndex = 0` reset on that line or the 3 above. */
+export function checkGlobalRegexStateLint(root: string): string[] {
+  const errs: string[] = [];
+  const walk = (d: string): void => {
+    for (const e of existsSync(d) ? readdirSync(d, { withFileTypes: true }) : []) {
+      const full = join(d, e.name);
+      if (e.isDirectory() && e.name !== "node_modules") walk(full);
+      if (!e.isFile() || !e.name.endsWith(".ts")) continue;
+      const lines = readFileSync(full, "utf8").split("\n");
+      const decl = /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*RegExp\s*)?=\s*(?:\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/([a-z]*)|new RegExp\(.*,\s*["'`]([a-z]*)["'`]\s*\))/;
+      const names = lines.flatMap((l) => (([, n, a, b]) => (n && /[gy]/.test(a ?? b ?? "") ? [n] : []))(decl.exec(l) ?? []));
+      for (const n of names) lines.forEach((l, i) => {
+        const call = new RegExp(`(?<![\\w$.])${n.replace(/\$/g, "\\$")}\\.(test|exec)\\(`).exec(l);
+        if (call && [...lines.slice(Math.max(0, i - 3), i), l.slice(0, call.index)].join("\n").match(new RegExp(`\\b${n.replace(/\$/g, "\\$")}\\.lastIndex\\s*=\\s*0\\b`)) === null) errs.push(`GLOBAL_REGEX_STATEFUL_CALL: ${relative(root, full)}:${i + 1} ${n}.${call[1]}(`);
+      });
+    }
+  };
+  for (const d of ["packages", "forge"]) walk(join(root, d));
+  return errs;
+}
+
 const LAYER_RANK: Readonly<Record<string, number>> = {
   "packages/shared": 0, forge: 1, "packages/overlay": 2, "packages/fact-index": 2, "packages/tenancy": 2,
   "packages/memo-kernel": 2, "packages/decision-cards": 3, "packages/grounding": 3, "packages/query-plane": 3,
@@ -290,93 +319,69 @@ export function checkArchitectureDag(root: string): string[] {
   return errs;
 }
 
+/** One authoritative JUnit-backed suite run: fails + metrics (`expects: -1` when unparseable). */
+function runSuite(root: string, profile: RatchetConfig["profiles"][string]): { fails: string[]; metrics: Record<string, number> } {
+  const tmpDir = mkdtempSync(join(tmpdir(), "bp-gate-junit-"));
+  const xmlPath = join(tmpDir, "junit.xml");
+  try {
+    const r = spawnSync("bun", ["test", "--reporter=junit", `--reporter-outfile=${xmlPath}`], { cwd: root, encoding: "utf8", timeout: 240_000 });
+    if (r.status === null) return { fails: [`TEST_INCOMPLETE: signal=${r.signal}`], metrics: {} }; // timeout / kill: no verdict either way
+    const stderr = r.stderr ?? "";
+    const junit = existsSync(xmlPath) ? parseJunitSummary(readFileSync(xmlPath, "utf8")) : null;
+    if (!junit) return { fails: [`JUNIT_SUMMARY_MISSING: exit=${r.status}`], metrics: {} };
+    const fails: string[] = [];
+    const expects = parseExpectCallsFromStderr(stderr);
+    const todoMatches = [...stderr.matchAll(/^\s*(\d+)\s+todo\s*$/gm)];
+    const todo = todoMatches.length > 0 ? Number.parseInt(todoMatches[todoMatches.length - 1]![1]!, 10) : 0;
+    const failTotal = junit.failures + junit.errors;
+    if (r.status !== 0 || failTotal !== 0) fails.push(`TEST_FAIL: exit=${r.status} fail=${failTotal}`);
+    if (!(junit.passed >= profile.min_pass)) fails.push(`PASS_RATCHET: ${junit.passed} < ${profile.min_pass}`);
+    if (!(expects >= profile.min_expect)) fails.push(`EXPECT_RATCHET: ${expects} < ${profile.min_expect}`);
+    if (junit.skipped > profile.max_skip || todo > profile.max_todo) fails.push(`SKIP_TODO_BAN: skip=${junit.skipped} todo=${todo}`);
+    return { fails, metrics: { pass: junit.passed, fail: failTotal, skip: junit.skipped, todo, expects: Number.isFinite(expects) ? expects : -1 } };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 export function runGate(
   subjectRoot: string,
   profileName: string,
   skipTests = false,
   baseDir: string = resolve(import.meta.dir, ".."),
-): { ok: boolean; fails: string[]; observed: Record<string, unknown> } {
+  verifyDeterminism = false,
+): { ok: boolean; verdict: EpistemicTestVerdict; fails: string[]; observed: Record<string, unknown> } {
   const root = resolve(subjectRoot);
   const trustedBase = resolve(baseDir);
   const ratchetPath = join(trustedBase, "governance/ratchet.json");
   if (!existsSync(ratchetPath)) {
-    return { ok: false, fails: [`MISSING_BASE_RATCHET: ${relative(trustedBase, ratchetPath)}`], observed: {} };
+    return { ok: false, verdict: "CERTIFIED_FAIL", fails: [`MISSING_BASE_RATCHET: ${relative(trustedBase, ratchetPath)}`], observed: { verdict: "CERTIFIED_FAIL" } };
   }
   // CRITICAL: Always read ratchet limits from trusted BASE ref, NEVER from PR subject!
   const ratchet = JSON.parse(readFileSync(ratchetPath, "utf8")) as RatchetConfig;
   const fails: string[] = [];
   fails.push(...checkMigrationsIntegrity(root, trustedBase, ratchet.migrations_head));
   fails.push(...checkArchitectureDag(root));
+  fails.push(...checkGlobalRegexStateLint(root));
   const comp = checkComplexityBudget(root, ratchet.complexity_budget);
   fails.push(...comp.errs);
-
+  const { productLoc, runtimeDeps, totalSqlTables, instructionBytes } = comp;
   const profile = ratchet.profiles[profileName];
-  if (!profile) {
-    fails.push(`UNKNOWN_PROFILE: ${profileName}`);
-    return {
-      ok: false,
-      fails,
-      observed: {
-        productLoc: comp.productLoc,
-        runtimeDeps: comp.runtimeDeps,
-        totalSqlTables: comp.totalSqlTables,
-        instructionBytes: comp.instructionBytes,
-      },
-    };
-  }
-  for (const tool of profile.requires_tools) {
-    if (!Bun.which(tool)) fails.push(`MISSING_REQUIRED_TOOL: ${tool}`);
-  }
   let testMetrics: Record<string, number> = {};
-  if (!skipTests) {
-    const tmpDir = mkdtempSync(join(tmpdir(), "bp-gate-junit-"));
-    const xmlPath = join(tmpDir, "junit.xml");
-    try {
-      const r = spawnSync("bun", ["test", "--reporter=junit", `--reporter-outfile=${xmlPath}`], {
-        cwd: root,
-        encoding: "utf8",
-        timeout: 240_000,
-      });
-      const stderr = r.stderr ?? "";
-      const junit = existsSync(xmlPath) ? parseJunitSummary(readFileSync(xmlPath, "utf8")) : null;
-      if (!junit) {
-        fails.push(`JUNIT_SUMMARY_MISSING: exit=${r.status}`);
-      } else {
-        const expects = parseExpectCallsFromStderr(stderr);
-        const todoMatches = [...stderr.matchAll(/^\s*(\d+)\s+todo\s*$/gm)];
-        const todo = todoMatches.length > 0 ? Number.parseInt(todoMatches[todoMatches.length - 1]![1]!, 10) : 0;
-        const failTotal = junit.failures + junit.errors;
-        testMetrics = {
-          pass: junit.passed,
-          fail: failTotal,
-          skip: junit.skipped,
-          todo,
-          expects: Number.isFinite(expects) ? expects : -1,
-        };
-        if (r.status !== 0 || failTotal !== 0) fails.push(`TEST_FAIL: exit=${r.status} fail=${failTotal}`);
-        if (!(junit.passed >= profile.min_pass)) fails.push(`PASS_RATCHET: ${junit.passed} < ${profile.min_pass}`);
-        if (!(expects >= profile.min_expect)) fails.push(`EXPECT_RATCHET: ${expects} < ${profile.min_expect}`);
-        if (junit.skipped > profile.max_skip || todo > profile.max_todo) {
-          fails.push(`SKIP_TODO_BAN: skip=${junit.skipped} todo=${todo}`);
-        }
-      }
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
+  if (!profile) fails.push(`UNKNOWN_PROFILE: ${profileName}`);
+  for (const tool of profile?.requires_tools ?? []) if (!Bun.which(tool)) fails.push(`MISSING_REQUIRED_TOOL: ${tool}`);
+  if (profile && !skipTests) {
+    const first = runSuite(root, profile);
+    testMetrics = first.metrics;
+    fails.push(...first.fails);
+    const second = verifyDeterminism ? runSuite(root, profile) : first;
+    const [m1, m2] = [JSON.stringify(first.metrics), JSON.stringify(second.metrics)];
+    if (second !== first && m2 === "{}") fails.push(...second.fails); // run 2 produced no verdict: inconclusive, not flaky
+    else if (m2 !== m1) fails.push(`TEST_FLAKY: run1 ${m1} run2 ${m2}`);
   }
-  return {
-    ok: fails.length === 0,
-    fails,
-    observed: {
-      profile: profileName,
-      baseDir: trustedBase,
-      productLoc: comp.productLoc,
-      runtimeDeps: comp.runtimeDeps,
-      totalSqlTables: comp.totalSqlTables,
-      instructionBytes: comp.instructionBytes,
-      ...testMetrics,
-    },
-  };
+  const verdict = classifyVerdict(fails, skipTests);
+  const observed = { verdict, profile: profileName, baseDir: trustedBase, productLoc, runtimeDeps, totalSqlTables, instructionBytes, ...testMetrics };
+  return { ok: fails.length === 0 && (verdict === "CERTIFIED_PASS" || skipTests), verdict, fails, observed };
 }
 
 if (import.meta.main) {
@@ -384,8 +389,18 @@ if (import.meta.main) {
   const baseDir = argVal("--base-dir") ?? resolve(import.meta.dir, "..");
   const prof = process.env.BP_HOST_PROFILE ?? "macbook";
   const skipTests = process.argv.includes("--no-tests");
-  const res = runGate(subj, prof, skipTests, baseDir);
+  const start = Date.now();
+  const res = runGate(subj, prof, skipTests, baseDir, process.argv.includes("--verify-determinism"));
   console.log(`${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res.observed)}`);
+  const receipt = argVal("--receipt");
+  if (receipt) {
+    const git = (...a: string[]) => spawnSync("git", ["-C", resolve(subj), ...a], { encoding: "utf8" }).stdout?.trim() ?? "";
+    const o = res.observed as Record<string, number>;
+    const [passed, failed, skipped, pending] = [o.pass ?? 0, o.fail ?? 0, o.skip ?? 0, o.todo ?? 0];
+    const summary = { tests: passed + failed + skipped + pending, passed, failed, skipped, pending, other: 0, start, stop: Date.now() };
+    const epistemic = { schema: "xorion.epistemic_test.v1", verdict: res.verdict, commit_sha: git("rev-parse", "HEAD") || null, git_dirty: git("rev-parse", "HEAD") ? git("status", "--porcelain") !== "" : null, bun_version: Bun.version, tz: process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone, profile: prof, skip_tests: skipTests, executed_assertions: o.expects ?? null, product_loc: o.productLoc, runtime_deps: o.runtimeDeps, total_sql_tables: o.totalSqlTables, instruction_bytes: o.instructionBytes, fails: res.fails };
+    writeFileSync(receipt, `${JSON.stringify({ reportFormat: "CTRF", specVersion: "0.0.0", results: { tool: { name: "blueprint-engine-gate" }, summary, tests: [] }, extra: { epistemic } }, null, 2)}\n`);
+  }
   if (!res.ok) {
     for (const f of res.fails) console.error(`- ${f}`);
     process.exit(1);
