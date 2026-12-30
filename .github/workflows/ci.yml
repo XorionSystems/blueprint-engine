@@ -34,8 +34,8 @@ jobs:
           install -m 0755 "$tmp/betterleaks" /usr/local/bin/betterleaks
           rm -rf "$tmp"
 
-      - name: Scan working tree for secrets
-        run: betterleaks dir --config .gitleaks.toml --redact --no-banner .
+      - name: Scan repository for secrets
+        run: betterleaks git --redact -c .gitleaks.toml .
 
   test-and-gate:
     name: PG16 Tests & Governance Gate
