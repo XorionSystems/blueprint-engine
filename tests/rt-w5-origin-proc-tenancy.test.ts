@@ -238,8 +238,9 @@ function findPgBin(): string | null {
 }
 const PG_BIN = findPgBin();
 
-describe.skipIf(PG_BIN === null)("RT-W5-BP-01 live ephemeral PG16: provisionTenant revokes PUBLIC on every shared DB", () => {
+describe("RT-W5-BP-01 live ephemeral PG16: provisionTenant revokes PUBLIC on every shared DB", () => {
   let dir: string;
+  let dockerCid: string | null = null;
   let adminUrl: string;
   let workspaceRoot: string;
   const port = String(40000 + Math.floor(Math.random() * 20000));
@@ -247,18 +248,38 @@ describe.skipIf(PG_BIN === null)("RT-W5-BP-01 live ephemeral PG16: provisionTena
   const SHARED = ["my-shared-db", "MixedCaseDb", "bpxtxapp", 'we"ird db'];
   const sh = (argv: string[]) => {
     const p = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe" });
-    return { code: p.exitCode, stderr: p.stderr.toString() };
+    return { code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
   };
 
   beforeAll(async () => {
     dir = mkdtempSync(join("/tmp", "bp-rtw5-tenancy-"));
     workspaceRoot = join(dir, "ws");
-    writeFileSync(join(dir, "pw"), pw);
-    const init = sh([join(PG_BIN!, "initdb"), "-D", join(dir, "data"), "-U", "bpadmin", "--auth-local=scram-sha-256", "--auth-host=scram-sha-256", `--pwfile=${join(dir, "pw")}`]);
-    expect(init.code).toBe(0);
-    const start = sh([join(PG_BIN!, "pg_ctl"), "-D", join(dir, "data"), "-o", `-c listen_addresses=127.0.0.1 -k ${dir} -c port=${port}`, "-l", join(dir, "log"), "-w", "start"]);
-    expect(start.code).toBe(0);
-    adminUrl = `postgres://bpadmin:${pw}@127.0.0.1:${port}/postgres`;
+    if (PG_BIN !== null) {
+      writeFileSync(join(dir, "pw"), pw);
+      const init = sh([join(PG_BIN, "initdb"), "-D", join(dir, "data"), "-U", "bpadmin", "--auth-local=scram-sha-256", "--auth-host=scram-sha-256", `--pwfile=${join(dir, "pw")}`]);
+      expect(init.code).toBe(0);
+      const start = sh([join(PG_BIN, "pg_ctl"), "-D", join(dir, "data"), "-o", `-c listen_addresses=127.0.0.1 -k ${dir} -c port=${port}`, "-l", join(dir, "log"), "-w", "start"]);
+      expect(start.code).toBe(0);
+      adminUrl = `postgres://bpadmin:${pw}@127.0.0.1:${port}/postgres`;
+    } else {
+      const name = `bp-rtw5-tenancy-${crypto.randomUUID().slice(0, 8)}`;
+      const run = sh(["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_USER=bpadmin", "-e", `POSTGRES_PASSWORD=${pw}`, "-e", "POSTGRES_DB=postgres", "-p", "127.0.0.1:0:5432", "postgres:16-alpine"]);
+      expect(run.code).toBe(0);
+      dockerCid = run.stdout.trim();
+      const portRes = sh(["docker", "port", dockerCid, "5432"]);
+      const match = /:(\d+)/.exec(portRes.stdout.trim());
+      expect(match).not.toBeNull();
+      let ready = false;
+      for (let i = 0; i < 60; i++) {
+        if (sh(["docker", "exec", dockerCid, "pg_isready", "-h", "127.0.0.1", "-U", "bpadmin", "-d", "postgres"]).code === 0) {
+          ready = true;
+          break;
+        }
+        Bun.sleepSync(250);
+      }
+      expect(ready).toBe(true);
+      adminUrl = `postgres://bpadmin:${pw}@127.0.0.1:${match![1]}/postgres`;
+    }
     const a = new SQL({ url: adminUrl, max: 1 });
     try {
       for (const db of SHARED) await a.unsafe(`CREATE DATABASE ${quoteIdent(db)}`);
@@ -269,9 +290,9 @@ describe.skipIf(PG_BIN === null)("RT-W5-BP-01 live ephemeral PG16: provisionTena
   }, 120_000);
 
   afterAll(() => {
-    if (!dir) return;
-    sh([join(PG_BIN!, "pg_ctl"), "-D", join(dir, "data"), "-m", "immediate", "-w", "stop"]);
-    rmSync(dir, { recursive: true, force: true });
+    if (dockerCid) sh(["docker", "rm", "-f", dockerCid]);
+    else if (dir && PG_BIN !== null) sh([join(PG_BIN, "pg_ctl"), "-D", join(dir, "data"), "-m", "immediate", "-w", "stop"]);
+    if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
   test("hyphenated, mixed-case, LIKE-wildcard-lookalike and quote-bearing shared DBs all lose PUBLIC CONNECT", async () => {

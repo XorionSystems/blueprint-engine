@@ -417,20 +417,23 @@ function readdirSafe(d: string): string[] {
 }
 const PG_BIN = findPgBin();
 
-describe.skipIf(PG_BIN === null)("RT-W4-BP-01 live ephemeral PG16 restore drill", () => {
+describe("RT-W4-BP-01 live ephemeral PG16 restore drill", () => {
   let dir: string;
+  let pgBin: string;
+  let dockerCid: string | null = null;
   let url: string;
+  let badHostUrl: string;
   let liveArchive: string;
   let noRowArchive: string;
   let shimDir: string;
   const port = String(40000 + Math.floor(Math.random() * 20000));
-  const env = () => ({ ...process.env, PATH: `${PG_BIN}:${process.env.PATH ?? "/usr/bin:/bin"}`, BP_OVERLAY_URL: url, BP_BACKUP_PASSPHRASE: PASSPHRASE });
-  const sh = (argv: string[], extra: Record<string, string> = {}) => {
-    const p = Bun.spawnSync(argv, { env: { ...env(), ...extra }, stdout: "pipe", stderr: "pipe" });
+  const env = () => ({ ...process.env, PATH: `${pgBin}:${process.env.PATH ?? "/usr/bin:/bin"}`, BP_OVERLAY_URL: url, BP_BACKUP_PASSPHRASE: PASSPHRASE });
+  const sh = (argv: string[], extra: Record<string, string> = {}, stdin?: Buffer) => {
+    const p = Bun.spawnSync(argv, { env: { ...env(), ...extra }, stdin, stdout: "pipe", stderr: "pipe" });
     return { code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
   };
   const q = (sql: string) => {
-    const r = sh([join(PG_BIN!, "psql"), "-X", "-tA", "-v", "ON_ERROR_STOP=1", `--dbname=${url}`, "-c", sql]);
+    const r = sh([join(pgBin, "psql"), "-X", "-tA", "-v", "ON_ERROR_STOP=1", `--dbname=${url}`, "-c", sql]);
     expect(r.stderr.replace(/^(NOTICE|WARNING):.*\n?/gm, "")).toBe("");
     return r.stdout.trim();
   };
@@ -453,13 +456,40 @@ describe.skipIf(PG_BIN === null)("RT-W4-BP-01 live ephemeral PG16 restore drill"
 
   beforeAll(() => {
     dir = mkdtempSync(join("/tmp", "bp-restore-live-"));
-    expect(sh([join(PG_BIN!, "initdb"), "-D", join(dir, "data"), "-U", "bpadmin", "--auth=trust"]).code).toBe(0);
-    const start = sh([join(PG_BIN!, "pg_ctl"), "-D", join(dir, "data"), "-o", `-c listen_addresses='' -k ${dir} -c port=${port}`, "-l", join(dir, "log"), "-w", "start"]);
-    expect(start.code).toBe(0);
-    expect(sh([join(PG_BIN!, "createdb"), "-h", dir, "-p", port, "-U", "bpadmin", "bp_overlay"]).code).toBe(0);
-    url = `postgresql://bpadmin@/bp_overlay?host=${encodeURIComponent(dir)}&port=${port}`;
+    if (PG_BIN !== null) {
+      pgBin = PG_BIN;
+      expect(sh([join(pgBin, "initdb"), "-D", join(dir, "data"), "-U", "bpadmin", "--auth=trust"]).code).toBe(0);
+      const start = sh([join(pgBin, "pg_ctl"), "-D", join(dir, "data"), "-o", `-c listen_addresses='' -k ${dir} -c port=${port}`, "-l", join(dir, "log"), "-w", "start"]);
+      expect(start.code).toBe(0);
+      expect(sh([join(pgBin, "createdb"), "-h", dir, "-p", port, "-U", "bpadmin", "bp_overlay"]).code).toBe(0);
+      url = `postgresql://bpadmin@/bp_overlay?host=${encodeURIComponent(dir)}&port=${port}`;
+      badHostUrl = `postgresql://bpadmin:LiveSecretPw@/bp_overlay?host=${encodeURIComponent(dir)}&port=1`;
+    } else {
+      const name = `bp-rtw4-drill-${crypto.randomUUID().slice(0, 8)}`;
+      const run = Bun.spawnSync(["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_USER=bpadmin", "-e", "POSTGRES_PASSWORD=bpforge_test_only", "-e", "POSTGRES_DB=bp_overlay", "-p", "127.0.0.1:0:5432", "postgres:16-alpine"], { stdout: "pipe", stderr: "pipe" });
+      expect(run.exitCode).toBe(0);
+      dockerCid = run.stdout.toString().trim();
+      let ready = false;
+      for (let i = 0; i < 60; i++) {
+        if (Bun.spawnSync(["docker", "exec", dockerCid, "pg_isready", "-h", "127.0.0.1", "-U", "bpadmin", "-d", "bp_overlay"], { stdout: "pipe", stderr: "pipe" }).exitCode === 0) {
+          ready = true;
+          break;
+        }
+        Bun.sleepSync(250);
+      }
+      expect(ready).toBe(true);
+      pgBin = join(dir, "pg-bin");
+      mkdirSync(pgBin);
+      for (const tool of ["psql", "pg_dump", "pg_restore"]) {
+        const p = join(pgBin, tool);
+        writeFileSync(p, `#!/usr/bin/env bash\nexec docker exec -i ${dockerCid} ${tool} "$@"\n`);
+        chmodSync(p, 0o755);
+      }
+      url = "postgresql://bpadmin:bpforge_test_only@127.0.0.1:5432/bp_overlay";
+      badHostUrl = "postgresql://bpadmin:LiveSecretPw@127.0.0.1:1/bp_overlay";
+    }
     for (const f of readdirSync(MIGRATIONS).filter((n) => n.endsWith(".sql")).sort()) {
-      const r = sh([join(PG_BIN!, "psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1", `--dbname=${url}`, "-f", join(MIGRATIONS, f)]);
+      const r = sh([join(pgBin, "psql"), "-X", "-q", "-v", "ON_ERROR_STOP=1", `--dbname=${url}`], {}, readFileSync(join(MIGRATIONS, f)));
       expect(r.code).toBe(0);
     }
     q("CREATE ROLE bp_role_drill NOSUPERUSER; UPDATE overlay_epoch SET logical_seq = 41 WHERE id = 1;");
@@ -475,15 +505,15 @@ describe.skipIf(PG_BIN === null)("RT-W4-BP-01 live ephemeral PG16 restore drill"
     mkdirSync(shimDir);
     writeFileSync(
       join(shimDir, "pg_restore"),
-      `#!/usr/bin/env bash\nfor x in "$@"; do [ "$x" = -l ] && exec ${PG_BIN}/pg_restore "$@"; done\n${PG_BIN}/pg_restore "$@" | head -c 30000; exit 1\n`,
+      `#!/usr/bin/env bash\nfor x in "$@"; do [ "$x" = -l ] && exec ${pgBin}/pg_restore "$@"; done\n${pgBin}/pg_restore "$@" | head -c 30000; exit 1\n`,
     );
     chmodSync(join(shimDir, "pg_restore"), 0o755);
   }, 120_000);
 
   afterAll(() => {
-    if (!dir) return;
-    sh([join(PG_BIN!, "pg_ctl"), "-D", join(dir, "data"), "-m", "immediate", "-w", "stop"]);
-    rmSync(dir, { recursive: true, force: true });
+    if (dockerCid) Bun.spawnSync(["docker", "rm", "-f", dockerCid], { stdout: "pipe", stderr: "pipe" });
+    else if (dir && PG_BIN !== null) sh([join(PG_BIN, "pg_ctl"), "-D", join(dir, "data"), "-m", "immediate", "-w", "stop"]);
+    if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
   test("round-trip without BP_TENANT_ROLE: PUBLIC revoked, epoch rotated + bound + logged", () => {
@@ -512,7 +542,7 @@ describe.skipIf(PG_BIN === null)("RT-W4-BP-01 live ephemeral PG16 restore drill"
     const missing = restore(liveArchive, { BP_TENANT_ROLE: "bp_role_nope" });
     expect(missing.code).toBe(1);
     expect(missing.stderr).toContain("does not exist as a non-superuser role");
-    for (const bad of [`postgresql://bpadmin:LiveSecretPw@/bp_overlay?host=${encodeURIComponent(dir)}&port=1`, "postgresql://bpadmin:LiveSecretPw@[::1"]) {
+    for (const bad of [badHostUrl, "postgresql://bpadmin:LiveSecretPw@[::1"]) {
       const r = restore(liveArchive, { BP_OVERLAY_URL: bad, BP_TENANT_ROLE: "bp_role_drill" });
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("psql failed to connect/query pg_roles");
@@ -534,14 +564,14 @@ describe.skipIf(PG_BIN === null)("RT-W4-BP-01 live ephemeral PG16 restore drill"
   test("pg_restore failing mid-stream rolls back everything already executed", () => {
     markLiveState();
     const before = fingerprint();
-    const r = restore(liveArchive, { PATH: `${shimDir}:${PG_BIN}:${process.env.PATH ?? "/usr/bin:/bin"}` });
+    const r = restore(liveArchive, { PATH: `${shimDir}:${pgBin}:${process.env.PATH ?? "/usr/bin:/bin"}` });
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("restore transaction was not committed");
     expect(fingerprint()).toBe(before);
   }, 60_000);
 
   test("RT-W5-BP-01 live backup: malformed URL with a password fails closed and never echoes it; no archive", () => {
-    for (const bad of ["postgresql://bpadmin:LiveSecretPw@[::1", `postgresql://bpadmin:LiveSecretPw@/bp_overlay?host=${encodeURIComponent(dir)}&port=1`]) {
+    for (const bad of ["postgresql://bpadmin:LiveSecretPw@[::1", badHostUrl]) {
       const out = join(dir, "arch-bad", "x.dump.enc");
       const r = sh(["bash", SCRIPT, "backup", out], { BP_OVERLAY_URL: bad });
       expect(r.code).toBe(1);

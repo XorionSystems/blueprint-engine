@@ -3,8 +3,8 @@
  * Zero execution: only hardened `git` plumbing is spawned via `spawnIsolatedGroup` (W3E-09).
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { canonicalJson, cmpCodeUnit, hasBidiOrControl, sha256Hex } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 
@@ -32,7 +32,10 @@ const LFS_POINTER_PREFIX = Buffer.from("version https://git-lfs.github.com/spec/
 const isUnsafeTreePath = (p: string): boolean => !p || p.startsWith("/") || p.includes("\\") || p.includes("\0") || p.split("/").some((s) => s === "" || s === "." || s === "..");
 
 async function git(repoRoot: string, args: string[], input?: Buffer): Promise<Buffer> {
-  const safeArgs = ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "protocol.ext.allow=never", "-c", "diff.external=", ...args];
+  const absRoot = resolve(repoRoot);
+  const safeDirs = ["-c", `safe.directory=${absRoot}`];
+  try { const realRoot = realpathSync(absRoot); if (realRoot !== absRoot) safeDirs.push("-c", `safe.directory=${realRoot}`); } catch { /* handled by spawn */ }
+  const safeArgs = ["--no-replace-objects", ...safeDirs, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "protocol.ext.allow=never", "-c", "diff.external=", ...args];
   const r = await spawnIsolatedGroup("git", safeArgs, {
     cwd: repoRoot, input, timeoutMs: 60_000, maxOutputBytes: 512 * 1024 * 1024,
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C" },

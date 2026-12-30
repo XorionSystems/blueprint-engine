@@ -71,7 +71,7 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
   const confined = confinePaths(repoRoot, rawChanged);
   if (!confined.ok) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "PATH_CONFINEMENT_VIOLATION", detail: confined.detail })}` };
   try {
-    const st = await spawnIsolatedGroup("git", ["-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z"], { cwd: repoRoot, timeoutMs: 10_000, maxOutputBytes: 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } });
+    const st = await spawnIsolatedGroup("git", ["-c", `safe.directory=${repoRoot}`, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z"], { cwd: repoRoot, timeoutMs: 10_000, maxOutputBytes: 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } });
     const dirty = st.exitCode !== 0 || st.timedOut || Boolean(st.errorCode) || st.stdout.length > 0;
     const repo = await ingestGitRepo(repoRoot), codebase = await ingestCodebase(repoRoot, repo);
     const plan = planImpactedTests(confined.paths, codebase.graph, { repo, blocks: dirty ? [...codebase.blocks, { code: "WORKTREE_DIRTY" }] : codebase.blocks });
@@ -163,8 +163,11 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
   } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
 }
 
+const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--run] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL]";
+
 export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; output: string }> {
   const cmd = argv[0];
+  if (cmd === "--help" || cmd === "-h") return { exitCode: 0, output: BP_GATE_USAGE };
   if (cmd === "test-impact") return runTestImpact(argv);
   if (cmd === "check-truth") return runCheckTruth(argv);
   let overlayUrl = process.env.BP_OVERLAY_URL ?? "", fileArg = "";
@@ -174,7 +177,7 @@ export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; 
     else if (a === "--receipt" || a === "--plan") fileArg = argv[++i] ?? "";
   }
   if (!overlayUrl || !fileArg || (cmd !== "verify-receipt" && cmd !== "check-merge")) {
-    return { exitCode: 2, output: "FAIL observed: usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--run]> [--overlay-url URL]" };
+    return { exitCode: 2, output: `FAIL observed: ${BP_GATE_USAGE}` };
   }
   if (cmd === "verify-receipt") {
     let receipt: ActuationReceipt;
