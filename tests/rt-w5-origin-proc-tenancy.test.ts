@@ -13,8 +13,8 @@ const deps = {
   retriever: { overlay: { getCursor: async () => ({ overlay_epoch_uuid: "00000000-0000-0000-0000-000000000000", logical_seq: 0 }) } },
 } as unknown as QueryPlaneDeps;
 
-async function healthz(headers: Record<string, string>) {
-  const res = await handleQueryPlaneRequest(deps, new Request("http://127.0.0.1/healthz", { headers }));
+async function healthz(headers: Record<string, string>, url = "http://127.0.0.1/healthz") {
+  const res = await handleQueryPlaneRequest(deps, new Request(url, { headers }));
   return { status: res.status, body: await res.text() };
 }
 
@@ -28,12 +28,13 @@ describe("RT-W5-BP-01 query-plane Host/Origin CSRF + DNS-rebinding hardening", (
       ["LOCALHOST:4319", "http://localhost:4319"],
       ["[::1]:4319", "http://[::1]:4319"],
       ["127.0.0.1", "http://127.0.0.1"],
-      ["127.0.0.1:65535", "https://127.0.0.1:65535"],
+      ["127.0.0.1:65535", "http://127.0.0.1:65535"],
       ["127.0.0.1:1", "http://127.0.0.1:1"],
     ]) {
       expect((await healthz({ host: host!, origin: origin! })).status).toBe(200);
       expect((await healthz({ host: host!, origin: origin!, "sec-fetch-site": "same-origin" })).status).toBe(200);
     }
+    expect((await healthz({ host: "127.0.0.1:65535", origin: "https://127.0.0.1:65535" }, "https://127.0.0.1:65535/healthz")).status).toBe(200);
     expect((await healthz({ host: HOST })).status).toBe(200); // no Origin (curl / MCP bridge)
     expect((await healthz({ host: HOST, "sec-fetch-site": "none" })).status).toBe(200); // user-typed navigation
     expect((await healthz({ host: HOST, "sec-fetch-site": "same-origin" })).status).toBe(200);
@@ -84,6 +85,38 @@ describe("RT-W5-BP-01 query-plane Host/Origin CSRF + DNS-rebinding hardening", (
     }
   });
 
+  test("RT-W5-BP-01 R2: default ports :80/:443 are the same origin as no port, bound to the request scheme", async () => {
+    const cases: Array<[url: string, host: string, origin: string, status: number]> = [
+      ["http://localhost/healthz", "localhost:80", "http://localhost", 200],
+      ["http://localhost/healthz", "localhost:80", "http://localhost:80", 200],
+      ["http://localhost/healthz", "localhost", "http://localhost:80", 200],
+      ["https://localhost/healthz", "localhost:443", "https://localhost", 200],
+      ["https://localhost/healthz", "localhost:443", "https://localhost:443", 200],
+      ["https://localhost/healthz", "localhost", "https://localhost:443", 200],
+      ["http://[::1]/healthz", "[::1]:80", "http://[::1]", 200],
+      // Scheme inversion: the Host port alone must never make an other-scheme Origin same-origin.
+      ["http://127.0.0.1:80/healthz", "127.0.0.1:80", "https://127.0.0.1:80", 403],
+      ["https://127.0.0.1:443/healthz", "127.0.0.1:443", "http://127.0.0.1:443", 403],
+      ["http://127.0.0.1:4319/healthz", "127.0.0.1:4319", "https://127.0.0.1:4319", 403],
+      // 80 <-> 443 conflation: a portless Host takes the request scheme's default port.
+      ["http://localhost/healthz", "localhost", "https://localhost", 403],
+      ["https://localhost/healthz", "localhost", "http://localhost", 403],
+      ["http://localhost/healthz", "localhost:80", "http://localhost:443", 403],
+      ["https://localhost/healthz", "localhost:443", "https://localhost:80", 403],
+      // Textual parse: non-canonical loopback spellings and padded values stay rejected.
+      ["http://localhost/healthz", "localhost:80", "http://localhost:080", 403],
+      ["http://127.0.0.1/healthz", "127.0.0.1", "http://127.1", 403],
+      ["http://127.0.0.1/healthz", "127.0.0.1", "http://0x7f000001", 403],
+      ["http://127.0.0.1/healthz", "127.0.0.1", "http:// 127.0.0.1", 403],
+      ["http://127.0.0.1/healthz", "127.0.0.1", "http://127.0.0.1:65536", 403],
+    ];
+    for (const [url, host, origin, status] of cases) {
+      const r = await healthz({ host, origin }, url);
+      expect({ url, host, origin, status: r.status }).toEqual({ url, host, origin, status });
+      if (status === 403) expect(r.body).toContain("FORBIDDEN_ORIGIN");
+    }
+  });
+
   test("Host with an out-of-range or malformed port is rejected with FORBIDDEN_HOST", async () => {
     for (const host of ["127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:99999", "localhost:00", "127.0.0.1:04319", "[::1]:0", "127.0.0.1:", "evil.test:4319", "127.0.0.1.evil.test"]) {
       const r = await healthz({ host });
@@ -95,7 +128,7 @@ describe("RT-W5-BP-01 query-plane Host/Origin CSRF + DNS-rebinding hardening", (
   });
 });
 
-// ---- Defect 3: proc.ts signals -pgid at most once, never for pid <= 0. ----
+// ---- Defect 3: proc.ts signals -pgid at most once, never for pid <= 1. ----
 async function withKillSpy<T>(fn: () => Promise<T>): Promise<{ res: T; groupKills: number[] }> {
   const orig = process.kill;
   const groupKills: number[] = [];
@@ -135,7 +168,7 @@ describe("RT-W5-BP-01 proc.ts killGroup idempotency", () => {
     expect(groupKills).toEqual([]);
   });
 
-  test("pid <= 0 never reaches process.kill (kill(0) / kill(-0) would hit the caller's own process group)", () => {
+  test("pid <= 1 never reaches process.kill (kill(0) hits the caller's group, kill(-1) every process of this UID)", () => {
     // Isolated `bun test` process: mock.module(node:child_process) to hand back a fake child with pid 0 / -5,
     // spy process.kill (no real signal is sent), and report what spawnIsolatedGroup tried to signal.
     const dir = mkdtempSync(join(tmpdir(), "bp-rtw5-pid-"));
@@ -164,7 +197,7 @@ describe("RT-W5-BP-01 proc.ts killGroup idempotency", () => {
           "",
         ].join("\n"),
       );
-      for (const fakePid of ["0", "-5"]) {
+      for (const fakePid of ["0", "-5", "1"]) {
         const p = Bun.spawnSync([process.execPath, "test", fixture], {
           cwd: dir,
           env: { ...process.env, FAKE_PID: fakePid, PROC_PATH: resolve(import.meta.dir, "../packages/shared/src/proc.ts") },

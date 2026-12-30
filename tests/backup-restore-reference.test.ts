@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -92,6 +93,7 @@ beforeAll(() => {
       'echo pg_dump >> "$STUB_LOG/calls"',
       'if [ "${STUB_PG_DUMP_FAIL:-0}" = "1" ]; then echo "pg_dump: error: bad URI: \\"$BP_OVERLAY_URL\\"" >&2; exit 1; fi',
       "echo STUB-DUMP-BYTES",
+      'if [ "${STUB_PG_DUMP_HANG:-0}" = "1" ]; then sleep 30; fi',
       "",
     ].join("\n"),
   );
@@ -336,6 +338,33 @@ describe("RT-W3-BP-01b / RT-W4-BP-01 backup-restore-reference.sh", () => {
     expect(calls()).toEqual(["psql_precheck", "pg_dump"]);
     expect(readdirSync(dir)).toEqual([]); // no archive, no manifest, temp file removed by the EXIT trap
   });
+
+  for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
+    test(`RT-W5-BP-01 R2 backup: ${sig} mid-dump removes the .tmp.$$ file and exits ${code}`, async () => {
+      const dir = join(work, `bk-${sig}`);
+      const out = join(dir, "killed.dump.enc");
+      for (const f of LOG_FILES) rmSync(join(work, f), { force: true });
+      // Own process group (like a TTY job or a systemd unit) so the signal reaches bash and the pipeline together.
+      const child = spawn("bash", [SCRIPT, "backup", out], {
+        detached: true,
+        stdio: "ignore",
+        env: {
+          PATH: `${stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          BP_OVERLAY_URL: "postgres://stub@127.0.0.1:1/bp_overlay_stub",
+          BP_BACKUP_PASSPHRASE: PASSPHRASE,
+          STUB_LOG: work,
+          STUB_PG_DUMP_HANG: "1",
+        },
+      });
+      const exited = new Promise<number | null>((res) => child.on("exit", (c) => res(c)));
+      const deadline = Date.now() + 10_000;
+      while (!(existsSync(dir) && readdirSync(dir).some((f) => f.includes(".tmp."))) && Date.now() < deadline) await Bun.sleep(25);
+      expect(readdirSync(dir).filter((f) => f.includes(".tmp.")).length).toBe(1);
+      process.kill(-child.pid!, sig);
+      expect(await exited).toBe(code);
+      expect(readdirSync(dir)).toEqual([]);
+    });
+  }
 
   test("RT-W5-BP-01 restore requires awk and schema-qualifies every relation it touches after RESET ALL", () => {
     const src = readFileSync(SCRIPT, "utf8");

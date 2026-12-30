@@ -59,13 +59,14 @@ export async function spawnIsolatedGroup(
     }
 
     // Signals -pgid at most once per call: the timeout kill and the settle-path kill must not both fire, since by
-    // the second one the group may be gone and its PGID recycled. pid <= 0 would target the caller's own group.
+    // the second one the group may be gone and its PGID recycled. pid <= 0 would target the caller's own group, and
+    // -1 (pid 1) would signal every process this UID may signal.
     let groupKilled = false;
     const killGroup = () => {
       if (groupKilled) return;
       groupKilled = true;
       const pid = child.pid;
-      if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return; // never spawned (e.g. ENOENT): nothing to reap
+      if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return; // never spawned (e.g. ENOENT): nothing to reap
       try {
         process.kill(-pid, "SIGKILL");
       } catch (err) {

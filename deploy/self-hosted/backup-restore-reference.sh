@@ -99,7 +99,11 @@ case "$cmd" in
     db_preflight
     mkdir -p "$(dirname "$archive")"
     tmp="${archive}.tmp.$$"
-    trap 'rm -f "$tmp"' EXIT
+    # INT/TERM too: bash skips the EXIT trap on an untrapped fatal signal, which would leave ${archive}.tmp.$$.
+    cleanup_tmp() { rm -f "$tmp"; }
+    trap cleanup_tmp EXIT
+    trap 'cleanup_tmp; exit 130' INT
+    trap 'cleanup_tmp; exit 143' TERM
     # pg_dump stderr is discarded so it can never echo BP_OVERLAY_URL; both exit codes are reported instead.
     set +e
     pg_dump -w --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL" 2>/dev/null \
