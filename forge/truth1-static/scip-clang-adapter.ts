@@ -591,7 +591,11 @@ function getClangMeta(clang: string): Promise<{ version: string; sysroots: strin
       spawnIsolatedGroup(clang, ["--version"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }),
       spawnIsolatedGroup(clang, ["-print-resource-dir"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }),
       process.platform === "darwin" ? spawnIsolatedGroup("xcrun", ["--show-sdk-path"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }) : Promise.resolve(null),
-    ]).then(([v, r, s]) => ({ version: v.stdout.split("\n")[0] ?? "", sysroots: [r.stdout.trim(), s?.stdout.trim() ?? ""].filter((x) => isAbsolute(x)) }));
+    ]).then(([v, r, s]) => {
+      const meta = { version: v.stdout.split("\n")[0] ?? "", sysroots: [r.stdout.trim(), s?.stdout.trim() ?? ""].filter((x) => isAbsolute(x)) };
+      if (!meta.version) clangMetaCache.delete(clang);
+      return meta;
+    });
     clangMetaCache.set(clang, p);
   }
   return p;
