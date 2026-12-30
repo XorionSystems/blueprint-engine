@@ -105,7 +105,8 @@ export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; 
     let receipt: ActuationReceipt;
     try {
       receipt = readJsonArg(fileArg) as ActuationReceipt;
-      if (!receipt || typeof receipt !== "object" || typeof receipt.overlay_epoch_uuid !== "string" || !Array.isArray(receipt.read_set)) {
+      const badItem = !Array.isArray(receipt?.read_set) || receipt.read_set.some((it) => !it || typeof it !== "object" || Array.isArray(it) || typeof it.logical_node_id !== "string" || !it.logical_node_id || typeof it.canonical_sha256 !== "string" || !it.canonical_sha256 || typeof it.dep_closure_sha !== "string" || !it.dep_closure_sha);
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || typeof receipt.overlay_epoch_uuid !== "string" || typeof receipt.read_seq !== "number" || badItem) {
         return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_RECEIPT_JSON","detail":"malformed actuation receipt"}' };
       }
     } catch (e) {

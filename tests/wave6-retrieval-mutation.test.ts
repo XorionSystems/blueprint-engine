@@ -1193,7 +1193,7 @@ describe("S15-01 — Seeded Stateful Model-Based Differential Fuzz (>=200 steps)
 
     retractError(nodeId: string, replacementId: string | null): boolean {
       const n = this.nodes.get(nodeId);
-      if (!n) return false;
+      if (!n || (n.stored_state === "RETRACTED_NO_REPLACEMENT" && replacementId !== null) || replacementId === nodeId) return false;
       this.logicalSeq += 1;
       const seq = this.logicalSeq;
       n.stored_state = replacementId !== null ? "STALE" : "RETRACTED_NO_REPLACEMENT";

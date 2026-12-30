@@ -260,6 +260,10 @@ export class GovernanceLedger {
   ): Promise<{ tainted_nodes: string[]; ledger_seq: number }> {
     return await this.sql.begin(async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(732003)`;
+      const fRows = (await tx`SELECT pg_timeline_id, db_oid::text AS db_oid, public.bp_timeline_id() AS live_tl, (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS live_oid FROM overlay_epoch WHERE id = 1 FOR UPDATE`) as Array<{ pg_timeline_id: string | number | null; db_oid: string | null; live_tl: string | number; live_oid: string }>;
+      if (fRows.length === 0 || fRows[0]!.pg_timeline_id === null || fRows[0]!.db_oid === null || String(fRows[0]!.pg_timeline_id) !== String(fRows[0]!.live_tl) || String(fRows[0]!.db_oid) !== String(fRows[0]!.live_oid)) {
+        throw new Error("STALE_EPOCH: restore timeline/db_oid changed; rotateEpoch() required");
+      }
       const epRows = (await tx`
         UPDATE overlay_epoch
         SET logical_seq = logical_seq + 1, updated_at = clock_timestamp()
@@ -477,19 +481,12 @@ export class GovernanceLedger {
         return { ok: false, code: "FUTURE_READ_SEQ", detail: `receipt seq ${receipt.read_seq} > live seq ${curSeq}` };
       }
       for (const item of receipt.read_set) {
-        const rows = (await tx`
-          SELECT effective_state, verdict, canonical_sha256, dep_closure_sha
-          FROM v_node_verdict
-          WHERE logical_node_id = ${item.logical_node_id}
-        `) as Array<{ effective_state: TrustState; verdict: string; canonical_sha256: string; dep_closure_sha: string }>;
+        const rows = (await tx`SELECT effective_state, verdict, canonical_sha256, dep_closure_sha, overlay_seq FROM v_node_verdict WHERE logical_node_id = ${item.logical_node_id}`) as Array<{ effective_state: TrustState; verdict: string; canonical_sha256: string; dep_closure_sha: string; overlay_seq: string | number }>;
         if (rows.length === 0) return { ok: false, code: "READ_SET_MISSING", detail: `node missing: ${item.logical_node_id}` };
         const n = rows[0]!;
-        if (n.verdict !== "FRESH") {
-          return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${n.effective_state} (${n.verdict})` };
-        }
-        if (n.canonical_sha256 !== item.canonical_sha256 || n.dep_closure_sha !== item.dep_closure_sha) {
-          return { ok: false, code: "READ_SET_MUTATED", detail: `${item.logical_node_id} changed since receipt` };
-        }
+        if (n.verdict !== "FRESH") return { ok: false, code: "READ_SET_INELIGIBLE", detail: `${item.logical_node_id} is ${n.effective_state} (${n.verdict})` };
+        if (n.canonical_sha256 !== item.canonical_sha256 || n.dep_closure_sha !== item.dep_closure_sha) return { ok: false, code: "READ_SET_MUTATED", detail: `${item.logical_node_id} changed since receipt` };
+        if (Number(n.overlay_seq) > receipt.read_seq) return { ok: false, code: "READ_SET_STALE_SEQ", detail: `${item.logical_node_id} seq ${n.overlay_seq} > read_seq ${receipt.read_seq}` };
       }
       const holds = (await tx`
         SELECT count(*)::int AS cnt FROM provisional_holds

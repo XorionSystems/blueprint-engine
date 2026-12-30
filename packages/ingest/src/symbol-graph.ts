@@ -19,47 +19,13 @@ import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
 export const DEFAULT_MAX_GRAPH_NODES = 500;
 export const DEFAULT_MAX_GRAPH_EDGES = 1500;
 
-export type SymbolNodeKind =
-  | "cpp_record"
-  | "cpp_function"
-  | "cpp_header"
-  | "ts_function"
-  | "ts_class"
-  | "ts_module"
-  | "go_function"
-  | "go_type"
-  | "seam";
-
+export type SymbolNodeKind = "cpp_record" | "cpp_function" | "cpp_header" | "ts_function" | "ts_class" | "ts_module" | "go_function" | "go_type" | "seam";
 export type GraphEdgeKind = "CONTAINS" | "INCLUDES" | "IMPORTS" | "CALLS" | "EXPOSES_SEAM";
 
-export interface ExtractedSymbolNode {
-  logical_node_id: string;
-  file_path: string;
-  symbol_name: string;
-  kind: SymbolNodeKind;
-  line: number | null;
-  precision_tier: PrecisionTier;
-  summary_text: string;
-}
-
-export interface ExtractedGraphEdge {
-  from_node_id: string;
-  to_node_id: string;
-  edge_kind: GraphEdgeKind;
-  precision_tier: PrecisionTier;
-}
-
-export interface CodeGraphExtraction {
-  nodes: ExtractedSymbolNode[];
-  edges: ExtractedGraphEdge[];
-  truncated: boolean;
-  graph_sha256: string;
-}
-
-export interface BuildCodeGraphOptions {
-  maxGraphNodes?: number;
-  maxGraphEdges?: number;
-}
+export interface ExtractedSymbolNode { logical_node_id: string; file_path: string; symbol_name: string; kind: SymbolNodeKind; line: number | null; precision_tier: PrecisionTier; summary_text: string; }
+export interface ExtractedGraphEdge { from_node_id: string; to_node_id: string; edge_kind: GraphEdgeKind; precision_tier: PrecisionTier; }
+export interface CodeGraphExtraction { nodes: ExtractedSymbolNode[]; edges: ExtractedGraphEdge[]; truncated: boolean; graph_sha256: string; }
+export interface BuildCodeGraphOptions { maxGraphNodes?: number; maxGraphEdges?: number; }
 
 const TS_JS_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const GO_RE = /\.go$/i;
@@ -123,51 +89,24 @@ export function buildCodeGraph(
     if (!ex.ok || ex.precision_tier !== "COMPILER_EXACT") continue;
     const fileSymIds: string[] = [];
     for (const rec of ex.records) {
-      const id = `sym:${repo.repo_id}:${file}#${rec.name}`;
+      const id = `sym:${repo.repo_id}:${file}#${rec.name}`, align = rec.effective_alignas !== null ? ` alignas(${rec.effective_alignas})` : "";
       fileSymIds.push(id);
-      const align = rec.effective_alignas !== null ? ` alignas(${rec.effective_alignas})` : "";
-      addNode({
-        logical_node_id: id,
-        file_path: file,
-        symbol_name: rec.name,
-        kind: "cpp_record",
-        line: rec.line,
-        precision_tier: "COMPILER_EXACT",
-        summary_text: `C++ ${rec.kind} ${rec.name} in ${file}${rec.line ? `:${rec.line}` : ""} (${rec.fields.length} field(s)${align})`,
-      });
+      addNode({ logical_node_id: id, file_path: file, symbol_name: rec.name, kind: "cpp_record", line: rec.line, precision_tier: "COMPILER_EXACT", summary_text: `C++ ${rec.kind} ${rec.name} in ${file}${rec.line ? `:${rec.line}` : ""} (${rec.fields.length} field(s)${align})` });
       addEdge({ from_node_id: repoNodeId, to_node_id: id, edge_kind: "CONTAINS", precision_tier: "COMPILER_EXACT" });
     }
     for (const fn of ex.functions) {
       const id = `sym:${repo.repo_id}:${file}#${fn.name}`;
       fileSymIds.push(id);
-      addNode({
-        logical_node_id: id,
-        file_path: file,
-        symbol_name: fn.name,
-        kind: "cpp_function",
-        line: fn.line,
-        precision_tier: "COMPILER_EXACT",
-        summary_text: `C++ function ${fn.name} in ${file}${fn.line ? `:${fn.line}` : ""}`,
-      });
+      addNode({ logical_node_id: id, file_path: file, symbol_name: fn.name, kind: "cpp_function", line: fn.line, precision_tier: "COMPILER_EXACT", summary_text: `C++ function ${fn.name} in ${file}${fn.line ? `:${fn.line}` : ""}` });
       addEdge({ from_node_id: repoNodeId, to_node_id: id, edge_kind: "CONTAINS", precision_tier: "COMPILER_EXACT" });
     }
     for (const rawHdr of ex.transitive_headers) {
       const hdrRel = normalizeHeaderRel(rawHdr, repoPaths);
       if (!hdrRel || hdrRel === file) continue;
       const hdrId = `hdr:${repo.repo_id}:${hdrRel}`;
-      addNode({
-        logical_node_id: hdrId,
-        file_path: hdrRel,
-        symbol_name: hdrRel,
-        kind: "cpp_header",
-        line: null,
-        precision_tier: "COMPILER_EXACT",
-        summary_text: `C++ header ${hdrRel} included by ${file}`,
-      });
+      addNode({ logical_node_id: hdrId, file_path: hdrRel, symbol_name: hdrRel, kind: "cpp_header", line: null, precision_tier: "COMPILER_EXACT", summary_text: `C++ header ${hdrRel} included by ${file}` });
       addEdge({ from_node_id: repoNodeId, to_node_id: hdrId, edge_kind: "CONTAINS", precision_tier: "COMPILER_EXACT" });
-      for (const symId of fileSymIds) {
-        addEdge({ from_node_id: symId, to_node_id: hdrId, edge_kind: "INCLUDES", precision_tier: "COMPILER_EXACT" });
-      }
+      for (const symId of fileSymIds) addEdge({ from_node_id: symId, to_node_id: hdrId, edge_kind: "INCLUDES", precision_tier: "COMPILER_EXACT" });
     }
   }
 
@@ -189,23 +128,12 @@ export function buildCodeGraph(
         if (!m) continue;
         const name = m[1] ?? m[2] ?? m[3];
         if (!name) continue;
-        const kind: SymbolNodeKind = m[2] ? "ts_class" : "ts_function";
-        const id = `sym:${repo.repo_id}:${f.path}#${name}`;
-        addNode({
-          logical_node_id: id,
-          file_path: f.path,
-          symbol_name: name,
-          kind,
-          line: i + 1,
-          precision_tier: "LEXICAL_CANDIDATE",
-          summary_text: `${kind === "ts_class" ? "TS/JS class" : "TS/JS function"} ${name} in ${f.path}:${i + 1}`,
-        });
+        const kind: SymbolNodeKind = m[2] ? "ts_class" : "ts_function", id = `sym:${repo.repo_id}:${f.path}#${name}`;
+        addNode({ logical_node_id: id, file_path: f.path, symbol_name: name, kind, line: i + 1, precision_tier: "LEXICAL_CANDIDATE", summary_text: `${kind === "ts_class" ? "TS/JS class" : "TS/JS function"} ${name} in ${f.path}:${i + 1}` });
         addEdge({ from_node_id: repoNodeId, to_node_id: id, edge_kind: "CONTAINS", precision_tier: "LEXICAL_CANDIDATE" });
         symIds.push(id);
         if (!filePrimarySym.has(f.path)) filePrimarySym.set(f.path, id);
-        const list = symByName.get(name) ?? [];
-        list.push(id);
-        symByName.set(name, list);
+        (symByName.get(name) ?? symByName.set(name, []).get(name)!).push(id);
       }
       const imports: string[] = [];
       TS_IMPORT_RE.lastIndex = 0;
@@ -223,17 +151,8 @@ export function buildCodeGraph(
         const tm = fm ? null : GO_TYPE_RE.exec(line);
         const name = fm?.[1] ?? tm?.[1];
         if (!name) continue;
-        const kind: SymbolNodeKind = fm ? "go_function" : "go_type";
-        const id = `sym:${repo.repo_id}:${f.path}#${name}`;
-        addNode({
-          logical_node_id: id,
-          file_path: f.path,
-          symbol_name: name,
-          kind,
-          line: i + 1,
-          precision_tier: "LEXICAL_CANDIDATE",
-          summary_text: `${kind === "go_function" ? "Go func" : "Go type"} ${name} in ${f.path}:${i + 1}`,
-        });
+        const kind: SymbolNodeKind = fm ? "go_function" : "go_type", id = `sym:${repo.repo_id}:${f.path}#${name}`;
+        addNode({ logical_node_id: id, file_path: f.path, symbol_name: name, kind, line: i + 1, precision_tier: "LEXICAL_CANDIDATE", summary_text: `${kind === "go_function" ? "Go func" : "Go type"} ${name} in ${f.path}:${i + 1}` });
         addEdge({ from_node_id: repoNodeId, to_node_id: id, edge_kind: "CONTAINS", precision_tier: "LEXICAL_CANDIDATE" });
       }
     }
@@ -274,17 +193,8 @@ export function buildCodeGraph(
 
   // 3. Cross-boundary seams (SCHEMA_VERIFIED or LEXICAL_CANDIDATE from extractSeams)
   for (const s of seams) {
-    const label = s.name ? `${s.kind}:${s.name}` : s.kind;
-    const id = `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`;
-    addNode({
-      logical_node_id: id,
-      file_path: s.file,
-      symbol_name: label,
-      kind: "seam",
-      line: s.line,
-      precision_tier: s.precision_tier,
-      summary_text: `Seam ${label} (${s.precision_tier}) at ${s.file}:${s.line}`,
-    });
+    const label = s.name ? `${s.kind}:${s.name}` : s.kind, id = `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`;
+    addNode({ logical_node_id: id, file_path: s.file, symbol_name: label, kind: "seam", line: s.line, precision_tier: s.precision_tier, summary_text: `Seam ${label} (${s.precision_tier}) at ${s.file}:${s.line}` });
     addEdge({ from_node_id: repoNodeId, to_node_id: id, edge_kind: "EXPOSES_SEAM", precision_tier: s.precision_tier });
   }
 

@@ -244,7 +244,7 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
   const sBlk = await checkSessionTaintBefore(deps, ctx, snap.cursor);
   if (sBlk) return { done: sBlk, cursor: snap.cursor, taintReasons: [] };
 
-  const node = await deps.retriever.overlay.getNode(nodeId);
+  const node = deps.retriever.resolveOverlayNode ? await deps.retriever.resolveOverlayNode(nodeId) : await deps.retriever.overlay.getNode(nodeId);
   if (!node) return { done: await errorResult(deps, 404, "NODE_NOT_FOUND", `no overlay node ${safeId(nodeId)}`, snap.cursor), cursor: snap.cursor, taintReasons: [] };
   if (snap.pinned && node.overlay_seq > snap.cursor.logical_seq) {
     return { done: await errorResult(deps, 412, "SNAPSHOT_NODE_ADVANCED", `node ${safeId(nodeId)} changed after pinned seq`, snap.cursor), cursor: snap.cursor, taintReasons: ["SNAPSHOT_NODE_ADVANCED"] };
@@ -281,7 +281,7 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
     }
   }
 
-  const outcome = evaluateReadContract(node.state, authorized, nowMs);
+  const outcome = evaluateReadContract(node.state, authorized, nowMs, node.verdict);
   const overrideApplied = outcome.action !== "FAIL_CLOSED" && outcome.header?.startsWith("X-Blueprint-Override:") === true;
   const overrideRejected = override !== undefined && outcome.action === "FAIL_CLOSED";
 
