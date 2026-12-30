@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { extractWithClang } from "../forge/truth1-static/scip-clang-adapter.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { DEFAULT_MAX_CLANG_FILES, type IngestCodebaseOptions } from "../packages/ingest/src/codebase-intake.ts";
 import { canonicalJson, sha256Hex } from "../packages/shared/src/canonical.ts";
@@ -387,11 +388,20 @@ describe("M4 stale-hit regressions: inputs outside the hashed repo files", () =>
     writeFileSync(join(defRepo, "compile_commands.json"), JSON.stringify([{ directory: defRepo, file: join(defRepo, "a.cpp"), arguments: ["clang++", "-std=c++23", "-DHAS_OPT=__has_include(<zzopt.h>)", "a.cpp"] }]));
     process.env.CPATH = defExt;
     await expectNoStaleHit(defRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(defExt, "zzopt.h")), "WithOpt");
-    const extTimeDir = mkTmp("bp-m4-exttime-"), extTimeRepo = mkRepo({ "a.cpp": "#include <et.h>\nint f() { return et_v(); }\n" }), extTimeCache = mkTmp("bp-m4-etc-");
+    // Lone CR (\r) and space+CR (\ \r) splices are also caught as volatile
+    const crRepo = mkRepo({ "a.cpp": ifdef("__has_\\\rinclude(<zzopt.h>)", "WithOpt", "NoOpt").replace(/\n/g, "\r") }), crExt = mkTmp("bp-m4-cr-");
+    process.env.CPATH = crExt;
+    await expectNoStaleHit(crRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(crExt, "zzopt.h")), "WithOpt");
+    // Non-vacuous positive + clean control for -fsyntax-only -Wno-everything -Wdate-time -Wsystem-headers on external pasted __TIME__
+    const extTimeDir = mkTmp("bp-m4-exttime-"), extTimeProj = mkTmp("bp-m4-etproj-");
     writeFileSync(join(extTimeDir, "et.h"), "#define C(a,b) a##b\ninline int et_v() { return C(__TI,ME__)[7] - '0'; }\n");
-    process.env.CPATH = extTimeDir;
-    await ingest(extTimeRepo, extTimeCache);
-    expect(entries(extTimeCache, extTimeRepo)).toEqual([]);
+    writeFileSync(join(extTimeDir, "clean.h"), "inline int cl_v() { return 42; }\n");
+    writeFileSync(join(extTimeProj, "bad.cpp"), "#include <et.h>\nint f() { return et_v(); }\n");
+    writeFileSync(join(extTimeProj, "good.cpp"), "#include <clean.h>\nint f() { return cl_v(); }\n");
+    const badExt = await extractWithClang({ file: "bad.cpp", cwd: extTimeProj, projectRoot: extTimeProj, includeDirs: [extTimeDir], allowedSysroots: [extTimeDir] });
+    const goodExt = await extractWithClang({ file: "good.cpp", cwd: extTimeProj, projectRoot: extTimeProj, includeDirs: [extTimeDir], allowedSysroots: [extTimeDir] });
+    expect([badExt.ok, badExt.dep_files]).toEqual([true, undefined]);
+    expect([goodExt.ok, Array.isArray(goodExt.dep_files) && goodExt.dep_files.length > 0]).toEqual([true, true]);
     const timeRepo = mkRepo({ "a.cpp": "constexpr int t = (__TI\\\nME__[7] - '0') & 1;\nint f() { return t; }\n" }), tCache = mkTmp("bp-m4-tm-");
     await ingest(timeRepo, tCache);
     expect(entries(tCache, timeRepo)).toEqual([]);

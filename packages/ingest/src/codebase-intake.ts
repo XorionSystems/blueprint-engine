@@ -117,7 +117,7 @@ function discoverInRepoIncludeDirs(tmpDir: string, tuRelPath: string): string[] 
 // ---- M4: repo-namespaced, content-addressed C++ TU cache (every failure falls open to a clang++ recompute) ----
 const TU_SCHEMA = "bp-tu-cache/1", TU_MAX_BYTES = 2 * 1024 * 1024, TU_MAX_ENTRIES = 512, TU_MAX_HEADERS = 256;
 const TU_ARRAYS = ["transitive_headers", "negative_dep_probes", "records", "header_records", "functions", "header_functions", "calls", "cache_line_warnings"] as const, TU_ENV = ["CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH", "GCC_EXEC_PREFIX"];
-const TU_SPLICE_RE = /(?:\\|\?\?\/)[ \t\f\v]*\r?\n/g, TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__|##|%:%:|\?\?=/, TU_TIME_RE = /__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
+const TU_SPLICE_RE = /(?:\\|\?\?\/)[ \t\f\v]*(?:\r\n?|\n)/g, TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__|##|%:%:|\?\?=/, TU_TIME_RE = /__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
 const foldPath = (p: string) => p.normalize("NFC").toLowerCase(), statSig = (p: string) => { const st = statSync(p, { throwIfNoEntry: false }); return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "absent"; };
 function openTuCache(repoRoot: string, opt?: string): string | null {
   try {
