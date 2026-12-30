@@ -268,19 +268,30 @@ export class PgFactIndex {
   }
 
   async getNode(logicalNodeId: string): Promise<FactNodeRecord | undefined> {
-    const rows = (await this.sql`
-      SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding
-      FROM fact_nodes WHERE logical_node_id = ${logicalNodeId}
-    `) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown }>;
-    return rows.length === 0 ? undefined : mapFactRow(rows[0]!);
+    return (await this.getNodesByIds([logicalNodeId]))[0];
   }
 
-  async listAllNodes(): Promise<FactNodeRecord[]> {
+  async getNodesByIds(ids: ReadonlyArray<string>): Promise<FactNodeRecord[]> {
+    if (ids.length === 0) return [];
     const rows = (await this.sql`
       SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding
-      FROM fact_nodes ORDER BY logical_node_id ASC
+      FROM fact_nodes WHERE logical_node_id = ANY(${[...new Set(ids)]}::text[]) ORDER BY logical_node_id ASC
     `) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown }>;
     return rows.map(mapFactRow);
+  }
+
+  /** Bounded OR-token candidates: GIN(tsv) prefilter, then whole-token regex (= JS tokenize()) before the cap; ranked by matched-token count. */
+  async findExactIdentifierNodes(tokens: ReadonlyArray<string>, cap: number): Promise<FactNodeRecord[]> {
+    const safe = [...new Set(tokens)].filter((t) => /^[a-z0-9]+$/.test(t)).slice(0, 32);
+    if (safe.length === 0) return [];
+    const rows = (await this.sql`
+      SELECT * FROM (
+        SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding,
+          (SELECT count(*) FROM unnest(${safe}::text[]) t WHERE lower(logical_node_id || ' ' || symbol_name || ' ' || summary_text) ~ ('(^|[^a-z0-9])' || t || '([^a-z0-9]|$)')) AS hits
+        FROM fact_nodes WHERE tsv @@ to_tsquery('simple', ${safe.join(" | ")})
+      ) c WHERE hits > 0 ORDER BY hits DESC, logical_node_id COLLATE "C" ASC LIMIT ${Math.max(1, Math.floor(cap))}
+    `) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown; hits?: unknown }>;
+    return rows.map(({ hits: _hits, ...r }) => mapFactRow(r));
   }
 
   async searchLexical(query: string, limit = 20): Promise<FactSearchHit[]> {
@@ -310,7 +321,7 @@ export class PgFactIndex {
     return rows.map((r) => ({ ...r, handles: parseHandles(r.handles_json), rank_score: Number(r.rank_score) }));
   }
 
-  async semanticNeighbors(seedIds: ReadonlyArray<string>, maxDepth = 2): Promise<Array<{ node_id: string; hop: number }>> {
+  async semanticNeighbors(seedIds: ReadonlyArray<string>, maxDepth = 2, cap = 1000): Promise<Array<{ node_id: string; hop: number }>> {
     if (seedIds.length === 0) return [];
     const safeDepth = Math.max(1, Math.min(8, Math.floor(maxDepth)));
     const rows = (await this.sql`
@@ -322,7 +333,7 @@ export class PgFactIndex {
         WHERE r.hop < ${safeDepth} AND e.precision_tier <> 'LEXICAL_CANDIDATE'
       )
       SELECT node_id, MIN(hop)::int AS hop FROM reach WHERE hop > 0 AND node_id <> ALL(${[...seedIds]}::text[])
-      GROUP BY node_id ORDER BY hop ASC, node_id ASC
+      GROUP BY node_id ORDER BY hop ASC, node_id ASC LIMIT ${Math.max(1, Math.floor(cap))}
     `) as Array<{ node_id: string; hop: number }>;
     return rows.map((r) => ({ node_id: r.node_id, hop: Number(r.hop) }));
   }

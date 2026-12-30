@@ -30,7 +30,7 @@ import {
   type OverrideAuthorization,
 } from "../packages/query-plane/src/envelope.ts";
 import * as retrieverMod from "../packages/query-plane/src/retriever.ts";
-import { PgQueryRetriever, tokenize } from "../packages/query-plane/src/retriever.ts";
+import { PgQueryRetriever } from "../packages/query-plane/src/retriever.ts";
 import { canonicalizeEvidenceRoot, verifyDisjointEvidenceRoots } from "../packages/shared/src/provenance.ts";
 import {
   RECEIPT_TRUTH_TABLE,
@@ -44,21 +44,6 @@ const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_tes
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
 const sha = (tag: string) => `sha256:${tag.replace(/[^0-9a-f]/g, "a").padEnd(64, "0").slice(0, 64)}`;
-
-// Test-local copy of deleted FNV-1a 128-dim hashed BoW embedder (preserved solely for SUB-22 ablation proof).
-function fnv1a32(s: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
-  return h >>> 0;
-}
-function fnv1aBowEmbed(text: string): number[] {
-  const v = new Array<number>(128).fill(0);
-  for (const tok of tokenize(text)) {
-    const h = fnv1a32(tok);
-    v[h % 128] = (v[h % 128] ?? 0) + ((h >>> 16) & 1 ? 1 : -1);
-  }
-  return v;
-}
 
 // ============================================================================
 // 1. S14-07 — Exhaustive Finite-Domain Cartesian Truth Tables (Pure Unit, 0 DB)
@@ -518,7 +503,7 @@ describe("S02-01 & SUB-22 — 7-Stratum Golden Retrieval Suite, Abstention F1 >=
     await factIdx.close();
   });
 
-  test("7-stratum golden corpus proves FNV-1a BoW gives <= 0 lift (justifying SUB-22 deletion), semantic vectors lift Recall@10/MRR, Abstention F1 >= 0.85 & <2KB envelope survival", async () => {
+  test("7-stratum golden corpus: candidate-scoped BM25+graph keeps Recall@10/MRR parity, Abstention F1 >= 0.85 & <2KB envelope survival (S3: vector channel removed)", async () => {
     const unitVec = (dim: number, axis: number, secondary?: [number, number]): number[] => {
       const v = new Array<number>(dim).fill(0);
       v[axis] = 1;
@@ -686,7 +671,7 @@ describe("S02-01 & SUB-22 — 7-Stratum Golden Retrieval Suite, Abstention F1 >=
       { stratum: 7, q: "HotfixQuorumFence postpin raft", expectedIds: ["s7-postpin-1"], mustBeFirst: "s7-postpin-1", semQueryVec: unitVec(16, 5) },
     ];
 
-    async function evalArm(mode: "bm25_graph" | "bm25_fnv1a_graph" | "bm25_semantic_graph") {
+    async function evalArm(mode: "bm25_graph") {
       await factIdx.rebuildFromSnapshots(
         [
           {
@@ -706,11 +691,6 @@ describe("S02-01 & SUB-22 — 7-Stratum Golden Retrieval Suite, Abstention F1 >=
                 canonical_sha256: sha(hex),
                 summary_text: d.summary,
                 handles: { contract: `bp://handle/${d.id}` },
-                ...(mode === "bm25_fnv1a_graph"
-                  ? { embedding: fnv1aBowEmbed(`${d.sym} ${d.summary}`) }
-                  : mode === "bm25_semantic_graph"
-                    ? { embedding: d.semVec }
-                    : {}),
               };
             }),
             edges,
@@ -729,13 +709,7 @@ describe("S02-01 & SUB-22 — 7-Stratum Golden Retrieval Suite, Abstention F1 >=
       let envelopeTotal = 0;
 
       for (const gq of queries) {
-        const queryVector =
-          mode === "bm25_fnv1a_graph"
-            ? fnv1aBowEmbed(gq.q)
-            : mode === "bm25_semantic_graph"
-              ? gq.semQueryVec
-              : undefined;
-        const res = await retriever.search(gq.q, { limit: 10, ...(gq.pin ? { pin: gq.pin } : {}), ...(queryVector ? { queryVector } : {}) });
+        const res = await retriever.search(gq.q, { limit: 10, ...(gq.pin ? { pin: gq.pin } : {}) });
         expect("hits" in res).toBe(true);
         if (!("hits" in res)) continue;
 
@@ -753,7 +727,7 @@ describe("S02-01 & SUB-22 — 7-Stratum Golden Retrieval Suite, Abstention F1 >=
         } else {
           answerableCount++;
           if (abstained) fp++;
-          if (gq.mustBeFirst && mode !== "bm25_fnv1a_graph") expect(hitIds[0]).toBe(gq.mustBeFirst);
+          if (gq.mustBeFirst) expect(hitIds[0]).toBe(gq.mustBeFirst);
           const foundCount = gq.expectedIds.filter((id) => hitIds.includes(id)).length;
           recallSum += foundCount / gq.expectedIds.length;
           const firstRelIdx = hitIds.findIndex((id) => gq.expectedIds.includes(id));
@@ -801,28 +775,19 @@ describe("S02-01 & SUB-22 — 7-Stratum Golden Retrieval Suite, Abstention F1 >=
     }
 
     const armA = await evalArm("bm25_graph");
-    const armB = await evalArm("bm25_fnv1a_graph");
-    const armC = await evalArm("bm25_semantic_graph");
+    console.info("S02-01_GOLDEN:", JSON.stringify({ bm25_graph: armA }));
 
-    console.info("S02-01_ABLATION:", JSON.stringify({ bm25_graph: armA, bm25_fnv1a_graph: armB, bm25_semantic_graph: armC }));
-
-    // SUB-22 proof: FNV-1a hashed BoW yields <= 0 Recall@10 and <= 0 MRR lift over Postgres BM25 + Graph
-    expect(armB.recallAt10 - armA.recallAt10).toBeLessThanOrEqual(0);
-    expect(armB.mrr - armA.mrr).toBeLessThanOrEqual(0);
-
-    // Real semantic vectors strictly lift Recall@10 and MRR over both BM25+Graph and FNV-1a BoW
-    expect(armC.recallAt10).toBeGreaterThan(armA.recallAt10);
-    expect(armC.mrr).toBeGreaterThan(armA.mrr);
-    expect(armC.recallAt10).toBe(1);
-    expect(armC.mrr).toBe(1);
-    expect(armC.abstentionF1).toBeGreaterThanOrEqual(0.85);
+    // Parity with the pre-S3/M3 full-corpus scan baseline (recall 0.8 / MRR 0.8 / F1 0.8571): the 3 zero-overlap paraphrase
+    // stratum-6 queries were only reachable via the removed caller-supplied query_vector channel.
+    expect(armA.recallAt10).toBe(0.8);
+    expect(armA.mrr).toBe(0.8);
     expect(armA.abstentionF1).toBeGreaterThanOrEqual(0.85);
-    expect(armC.envelopeSurvivalRate).toBe(1);
+    expect(armA.envelopeSurvivalRate).toBe(1);
 
-    // SUB-22 verification: defaultEmbed deleted from retriever.ts while cosine & VectorDimensionError remain
+    // S3: vector scoring path removed from retriever.ts
     expect("defaultEmbed" in retrieverMod).toBe(false);
-    expect(typeof retrieverMod.cosine).toBe("function");
-    expect(typeof retrieverMod.VectorDimensionError).toBe("function");
+    expect("cosine" in retrieverMod).toBe(false);
+    expect("VectorDimensionError" in retrieverMod).toBe(false);
   }, 30_000);
 });
 

@@ -6,6 +6,7 @@ import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
 import type { NonOmittableRisk, TrustState } from "../packages/overlay/src/types.ts";
 import { validateEnvelopeJson } from "../packages/query-plane/src/envelope.ts";
 import {
+  MCP_TOOLS,
   MCP_TOOLS_SHA256,
   TOOL_NAMES,
   handleMcpRequest,
@@ -14,7 +15,7 @@ import {
   type OverrideAuditEvent,
   type QueryPlaneDeps,
 } from "../packages/query-plane/src/mcp.ts";
-import { PgQueryRetriever, cosine, reciprocalRankFusion } from "../packages/query-plane/src/retriever.ts";
+import { PgQueryRetriever, reciprocalRankFusion } from "../packages/query-plane/src/retriever.ts";
 import { createQueryPlaneServer } from "../packages/query-plane/src/server.ts";
 
 const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
@@ -277,7 +278,7 @@ describe("Live PG16 Query Plane Server + MCP Parity (S09-01, S17-02/04, W3E-11)"
   });
 
   test("hybrid RRF retrieval: confirmed outranks inferred and tainted confirmed is excluded", async () => {
-    const res = await retriever.search("quantum ring buffer", { limit: 10, queryVector: [1, 0, 0] });
+    const res = await retriever.search("quantum ring buffer", { limit: 10 });
     expect("hits" in res).toBe(true);
     if (!("hits" in res)) return;
     expect(res.excluded_fail_closed).toBeGreaterThanOrEqual(1);
@@ -287,7 +288,7 @@ describe("Live PG16 Query Plane Server + MCP Parity (S09-01, S17-02/04, W3E-11)"
   });
 
   test("RRF uses k=60 and semantic graph expansion follows COMPILER_EXACT only (never LEXICAL_CANDIDATE)", async () => {
-    const res = await retriever.search("quantum ring buffer", { limit: 10, queryVector: [1, 0, 0] });
+    const res = await retriever.search("quantum ring buffer", { limit: 10 });
     expect("hits" in res).toBe(true);
     if (!("hits" in res)) return;
     const ids = res.hits.map((h) => h.node_id);
@@ -481,15 +482,22 @@ describe("Live PG16 Query Plane Server + MCP Parity (S09-01, S17-02/04, W3E-11)"
     expect(await staleEp.text()).toContain("STALE_EPOCH");
   });
 
-  test("retriever hardening: cosine rejects dim mismatch, survives 1e200, search returns 400 on vector dim mismatch", async () => {
-    const badDim = await fetch(`${base}/v1/search`, {
+  test("S3: removed query_vector (and any unknown argument) fails closed with 400 INVALID_ARGUMENT on HTTP and MCP", async () => {
+    const searchTool = MCP_TOOLS.find((t) => t.name === "bp_search_contracts")!;
+    expect(Object.keys(searchTool.inputSchema.properties)).not.toContain("query_vector");
+    const http = await fetch(`${base}/v1/search`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ query: "quantum", query_vector: [1, 0] }),
     });
-    expect(badDim.status).toBe(400);
-    expect(await badDim.text()).toContain("VECTOR_DIM_MISMATCH");
-    expect(cosine([1e200, 0], [1e200, 0])).toBeCloseTo(1, 6);
-    expect(() => cosine([1, 2], [1, 2, 3])).toThrow(/VECTOR_DIM_MISMATCH/);
+    expect(http.status).toBe(400);
+    const httpText = await http.text();
+    expect(httpText).toContain("INVALID_ARGUMENT");
+    expect(httpText).toContain("unknown argument query_vector");
+    const mcp = await callMcp("bp_search_contracts", { query: "quantum", query_vector: [1, 0] });
+    expect(mcp._meta.http_status).toBe(400);
+    expect(mcp.content[0]!.text).toBe(httpText);
+    const extra = await callMcp("bp_get_contract", { node_id: "n-fresh", bogus: 1 });
+    expect(extra._meta.http_status).toBe(400);
   });
 
   test("request body streaming cap rejects oversized POST body with 413", async () => {

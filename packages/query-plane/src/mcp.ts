@@ -260,7 +260,7 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
   }
   let doc: ContractDocument | undefined;
   try {
-    doc = await deps.retriever.getDocument(nodeId, { cursor: snap.cursor, liveSeq: snap.live_seq });
+    doc = (await deps.retriever.getDocuments([nodeId], { cursor: snap.cursor, liveSeq: snap.live_seq })).get(nodeId);
   } catch (e) {
     if (e instanceof FactIndexSkewError) {
       return { done: await errorResult(deps, 503, "FACT_INDEX_SKEW", e.message, snap.cursor), cursor: snap.cursor, taintReasons: ["FACT_INDEX_SKEW"] };
@@ -370,19 +370,14 @@ async function opSearch(deps: QueryPlaneDeps, args: Args, ctx: RequestContext): 
   if (typeof query !== "string" || query.trim().length === 0 || query.length > 1000) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid query");
   const limit = args.limit === undefined ? 10 : args.limit;
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50) return errorResult(deps, 400, "INVALID_ARGUMENT", "limit must be 1..50");
-  let queryVector: number[] | undefined;
-  if (args.query_vector !== undefined) {
-    const v = args.query_vector;
-    if (!Array.isArray(v) || v.length === 0 || v.length > 4096 || !v.every((x) => typeof x === "number" && Number.isFinite(x))) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid query_vector");
-    queryVector = v as number[];
-  }
   const snap = parseSnapshotPin(args.snapshot);
   if (!snap.ok) return errorResult(deps, 400, "INVALID_ARGUMENT", snap.detail);
   const sBlk = await checkSessionTaintBefore(deps, ctx, await deps.retriever.overlay.getCursor());
   if (sBlk) return sBlk;
 
-  const res = await deps.retriever.search(query, { limit, ...(snap.pin ? { pin: snap.pin } : {}), ...(queryVector ? { queryVector } : {}) });
-  if (!("hits" in res)) return errorResult(deps, res.code === "VECTOR_DIM_MISMATCH" ? 400 : res.code === "FACT_INDEX_SKEW" ? 503 : 412, res.code, res.detail);
+  const res = await deps.retriever.search(query, { limit, ...(snap.pin ? { pin: snap.pin } : {}) });
+  if (!("hits" in res)) return errorResult(deps, res.code === "FACT_INDEX_SKEW" ? 503 : 412, res.code, res.detail);
+  const docs = await deps.retriever.getDocuments(res.hits.map((h) => h.node_id), { cursor: res.cursor });
 
   let worst: TrustState = "FRESH";
   const taint = new Set<string>(), risks = new Set<string>(), drift = new Set<string>();
@@ -390,7 +385,7 @@ async function opSearch(deps: QueryPlaneDeps, args: Args, ctx: RequestContext): 
   const lines: string[] = [], shaInput: string[] = [];
   for (let i = 0; i < res.hits.length; i++) {
     const h = res.hits[i]!;
-    const doc = await deps.retriever.getDocument(h.node_id, { cursor: res.cursor });
+    const doc = docs.get(h.node_id);
     if (SEVERITY.indexOf(h.state) > SEVERITY.indexOf(worst)) worst = h.state;
     for (const f of taintFlagsFor(h.state, doc, h.node)) taint.add(f);
     for (const r of [...(doc?.non_omittable_risks ?? []), ...(h.node.non_omittable_risks ?? [])]) risks.add(r);
@@ -433,8 +428,9 @@ async function opBlastRadius(deps: QueryPlaneDeps, args: Args, ctx: RequestConte
   const handles: Record<string, string> = Object.create(null);
   const lines = [`blast radius of ${safeId(nodeId)} (semantic edges only; ${res.ignored_lexical_edges} lexical-only edges ignored)`];
   let depFailClosed = false;
+  const depDocs = await deps.retriever.getDocuments(res.dependents.map((d) => d.node_id), { cursor: g.cursor });
   for (const d of res.dependents) {
-    const doc = await deps.retriever.getDocument(d.node_id, { cursor: g.cursor });
+    const doc = depDocs.get(d.node_id);
     for (const r of doc?.non_omittable_risks ?? []) risks.add(r);
     for (const f of taintFlagsFor(d.state, doc)) taint.add(f);
     if (FAIL_CLOSED_STATES.has(d.state)) {
@@ -490,6 +486,9 @@ export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unkno
     session_id: rawSid,
     ack_token: ctx.ack_token ?? (typeof args.ack_token === "string" ? args.ack_token : undefined),
   };
+  const props = MCP_TOOLS.find((t) => t.name === name)?.inputSchema.properties;
+  const unknownArg = props ? Object.keys(args).find((k) => !Object.hasOwn(props, k)) : undefined;
+  if (unknownArg !== undefined) return errorResult(deps, 400, "INVALID_ARGUMENT", `unknown argument ${safeId(unknownArg)}`);
   try {
     if (name === "bp_get_contract") return await opGetContract(deps, args, reqCtx);
     if (name === "bp_search_contracts") return await opSearch(deps, args, reqCtx);
@@ -507,7 +506,7 @@ const OVERRIDE_SCHEMA = { type: "object", properties: { actor_id: { type: "strin
 
 export const MCP_TOOLS = Object.freeze([
   Object.freeze({ name: "bp_get_contract", description: "Fetch a code contract by ID. Unverified or withdrawn contracts fail closed; overrides never apply to permanently withdrawn contracts.", inputSchema: { type: "object", properties: { node_id: { type: "string" }, snapshot: SNAPSHOT_SCHEMA, override: OVERRIDE_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["node_id"], additionalProperties: false } }),
-  Object.freeze({ name: "bp_search_contracts", description: "Hybrid keyword, vector, and code-link search; confirmed links always rank ahead of inferred matches.", inputSchema: { type: "object", properties: { query: { type: "string" }, query_vector: { type: "array", items: { type: "number" } }, limit: { type: "integer", minimum: 1, maximum: 50 }, snapshot: SNAPSHOT_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["query"], additionalProperties: false } }),
+  Object.freeze({ name: "bp_search_contracts", description: "Hybrid keyword, exact-identifier, and code-link search; confirmed links always rank ahead of inferred matches.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 50 }, snapshot: SNAPSHOT_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["query"], additionalProperties: false } }),
   Object.freeze({ name: "bp_blast_radius", description: "Reverse-transitive change impact using verified code links only; text-only keyword matches are never traversed.", inputSchema: { type: "object", properties: { node_id: { type: "string" }, max_depth: { type: "integer", minimum: 1, maximum: 8 }, snapshot: SNAPSHOT_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["node_id"], additionalProperties: false } }),
   Object.freeze({ name: "bp_get_handle", description: "Resolve a bp://handle/contract/<id> handle to its contract.", inputSchema: { type: "object", properties: { handle: { type: "string" }, snapshot: SNAPSHOT_SCHEMA, override: OVERRIDE_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["handle"], additionalProperties: false } }),
 ] as const);
