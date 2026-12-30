@@ -9,9 +9,9 @@ import { SQL } from "bun";
 import { PgFactIndex } from "../../packages/fact-index/src/pg-fact-index.ts";
 import { GovernanceLedger } from "../../packages/governance/src/kernel.ts";
 import { PgOverlayStore } from "../../packages/overlay/src/pg-store.ts";
-import { MCP_MAX_BODY_BYTES, type QueryPlaneDeps } from "../../packages/query-plane/src/mcp.ts";
+import { type QueryPlaneDeps } from "../../packages/query-plane/src/mcp.ts";
 import { PgQueryRetriever } from "../../packages/query-plane/src/retriever.ts";
-import { createQueryPlaneServer, handleQueryPlaneRequest } from "../../packages/query-plane/src/server.ts";
+import { createQueryPlaneServer } from "../../packages/query-plane/src/server.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const MIGRATIONS_DIR = resolve(REPO_ROOT, "migrations");
@@ -100,6 +100,12 @@ export async function startSelfHostedServer(): Promise<void> {
   if (bindHost !== "127.0.0.1" && bindHost !== "0.0.0.0") {
     throw new Error(`INVALID_BP_BIND_HOST: expected 127.0.0.1 or 0.0.0.0, got ${bindHost}`);
   }
+  const keyId = process.env.BP_OVERRIDE_KEY_ID?.trim() || undefined;
+  const keySecret = validateOptionalSecret("BP_OVERRIDE_KEY_SECRET", process.env.BP_OVERRIDE_KEY_SECRET);
+  if (Boolean(keyId) !== Boolean(keySecret)) {
+    throw new Error("MISCONFIGURED_OVERRIDE_KEY_PAIR: set both BP_OVERRIDE_KEY_ID and BP_OVERRIDE_KEY_SECRET or leave both empty");
+  }
+  const sessionSecret = validateOptionalSecret("BP_SESSION_SECRET", process.env.BP_SESSION_SECRET);
 
   if (autoMigrate) {
     if (adminUrl) {
@@ -130,9 +136,6 @@ export async function startSelfHostedServer(): Promise<void> {
   }
 
   const retriever = new PgQueryRetriever(overlay, factIndex);
-  const keyId = process.env.BP_OVERRIDE_KEY_ID?.trim();
-  const keySecret = validateOptionalSecret("BP_OVERRIDE_KEY_SECRET", process.env.BP_OVERRIDE_KEY_SECRET);
-  const sessionSecret = validateOptionalSecret("BP_SESSION_SECRET", process.env.BP_SESSION_SECRET);
 
   const deps: QueryPlaneDeps = {
     retriever,
@@ -159,15 +162,7 @@ export async function startSelfHostedServer(): Promise<void> {
     },
   };
 
-  const server =
-    bindHost === "127.0.0.1"
-      ? createQueryPlaneServer(deps, { port })
-      : Bun.serve({
-          hostname: bindHost,
-          port,
-          maxRequestBodySize: MCP_MAX_BODY_BYTES + 1024,
-          fetch: (req) => handleQueryPlaneRequest(deps, req),
-        });
+  const server = createQueryPlaneServer(deps, { hostname: bindHost, port });
 
   console.log(JSON.stringify({ event: "bp_server_listening", host: server.hostname, port: server.port, data_checksums: checksums.data_checksums }));
 

@@ -1,5 +1,6 @@
-import { SQL } from "bun";
+import type { SQL } from "bun";
 import type { SourceTier, TrustState } from "../../overlay/src/types.ts";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 
 export interface ScannerResult<T> {
   ok: boolean;
@@ -194,7 +195,7 @@ export class PgFetchTicketLimiter {
   readonly maxPerTenant: number;
 
   constructor(sqlOrUrl: SQL | string, maxPerClaim = 5, maxPerTenant = 20) {
-    this.sql = typeof sqlOrUrl === "string" ? new SQL(sqlOrUrl) : sqlOrUrl;
+    this.sql = typeof sqlOrUrl === "string" ? createPgPool(sqlOrUrl) : sqlOrUrl;
     this.ownsSql = typeof sqlOrUrl === "string";
     this.maxPerClaim = maxPerClaim;
     this.maxPerTenant = maxPerTenant;

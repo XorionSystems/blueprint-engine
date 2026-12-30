@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { SQL } from "bun";
+import type { SQL } from "bun";
 import type { RiskTier, TrustState } from "../../overlay/src/types.ts";
 import { sanitizeUntrustedText, stripControlAndBidi } from "../../shared/src/canonical.ts";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 import { canSourceTierSetFresh } from "./policy.ts";
 
 declare const untrustedBrand: unique symbol;
@@ -222,7 +223,7 @@ export class PgS2QuarantineStore {
   private readonly ownsSql: boolean;
 
   constructor(sqlOrUrl: SQL | string) {
-    this.sql = typeof sqlOrUrl === "string" ? new SQL(sqlOrUrl) : sqlOrUrl;
+    this.sql = typeof sqlOrUrl === "string" ? createPgPool(sqlOrUrl) : sqlOrUrl;
     this.ownsSql = typeof sqlOrUrl === "string";
   }
 

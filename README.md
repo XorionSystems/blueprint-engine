@@ -12,7 +12,7 @@ Decoupled **4-Layer Verification Engine** (Static Check, Runtime Check, Outside 
 - **Zero Dual Write-Authority (`migrations/`):**
   - *Immutable Fact Plane (Git-only):* canonical IR anchored to `repo@commit_sha:path#symbol`.
   - *Durable Overlay Plane (Postgres 16 `bp_overlay`):* [`migrations/overlay/0001_init.sql`](migrations/overlay/0001_init.sql)–[`0005_hosted_hardening.sql`](migrations/overlay/0005_hosted_hardening.sql) — monotonic `(overlay_epoch_uuid, logical_seq)` cursor with restore-timeline/DB-OID fencing, `v_node_verdict` 3-valued verdict view, output-hash retraction, single-CTE `FOR SHARE` ancestor checks, `clock_timestamp()` leases, tamper-evident `bp_ledger`, fenced `bp_ops_job` queue, DB-enforced independent-family `decision_receipts`, and least-privilege `bp_timeline_id()`.
-  - *Rebuildable Fact Index (Postgres 16 `bp_fact_index`):* [`migrations/fact-index/0001_init.sql`](migrations/fact-index/0001_init.sql)–[`0002_watermark_and_swap.sql`](migrations/fact-index/0002_watermark_and_swap.sql) — zero-blackout shadow-table atomic swap, overlay watermark parity (`FACT_INDEX_SKEW`), lexical + semantic symbol-graph retrieval, and `LEXICAL_CANDIDATE` quarantine.
+  - *Rebuildable Fact Index (Postgres 16 `bp_fact_index`):* [`migrations/fact-index/0001_init.sql`](migrations/fact-index/0001_init.sql)–[`0003_simple_identifier_search.sql`](migrations/fact-index/0003_simple_identifier_search.sql) — zero-blackout shadow-table atomic swap, overlay watermark parity (`FACT_INDEX_SKEW`), lexical + exact-identifier + semantic symbol-graph retrieval, and `LEXICAL_CANDIDATE` quarantine.
 - **4-Layer Verification & Incremental Memo Kernel:** [`forge/`](forge/) & [`packages/memo-kernel/`](packages/memo-kernel/) — RFC 8785 JCS closure hashing, streaming Clang 19 `clang++` C++23 STL AST & ABI extraction (`compile_commands.json` aware + realpath confinement), polyglot TypeScript/Go/Python/Rust/non-git intake, Runtime Check trace drift detection, Outside Review independent-family blind critic & witness verification, Build Check host-fingerprinted performance gate, and persistent `VerifyingMemoKernel`.
 - **Fast Progressive Query Plane (HTTP/JSON + Streamable HTTP MCP):** [`packages/query-plane/`](packages/query-plane/) — loopback-guarded server with deterministic `_prefix`-first `< 2 KB` envelopes validated against [`schemas/envelope.schema.json`](schemas/envelope.schema.json), `MCP_TOOLS_SHA256` pin (re-pinned when `query_vector` was removed — see [`CHANGELOG.md`](CHANGELOG.md)), candidate-scoped `O(K + log N)` hybrid search (lexical FTS + exact-identifier GIN lookup + top-5 semantic neighbors; unknown tool arguments fail closed `400`), HMAC-SHA256 single-use-nonce overrides, and monotone post-compaction session recheck tokens.
 - **Grounding, Tenancy & CLIs:** [`packages/grounding/`](packages/grounding/), [`packages/tenancy/`](packages/tenancy/), [`bin/bp-ingest`](bin/bp-ingest), [`bin/bp-gate`](bin/bp-gate) — fail-closed `503` advisory scanning, independent source validation, PG-backed holds & rate limiting, DB-per-tenant SCRAM-SHA-256 isolation, approval receipt verification (`bp-gate verify-receipt`), cross-branch conflict checking (`bp-gate check-merge`), test-impact routing (`bp-gate test-impact`), and check-layer enforcement (`bp-gate check-truth`).
@@ -66,7 +66,7 @@ See [`deploy/self-hosted/README.md`](deploy/self-hosted/README.md) for encrypted
 Ingests a Git repository or directory (C++23 via `clang++` + polyglot symbol graph), optionally inspects Postgres/SQLite/migration directories, and writes verified snapshots into `bp_overlay` and `bp_fact_index`.
 
 ```bash
-bin/bp-ingest --repo <DIR> [--overlay-url <PG_URL>] [--fact-url <PG_URL>] [--pg <URL>] [--sqlite <FILE>] [--migrations <DIR>] [--json]
+bin/bp-ingest --repo <DIR> [--overlay-url <PG_URL>] [--fact-url <PG_URL>] [--pg <URL>] [--sqlite <FILE>] [--migrations <DIR>] [--max-clang-files <N>] [--frontend-timeout-ms <N>] [--tu-cache-dir <DIR|off>] [--json]
 ```
 
 Clean `clang++` extractions are cached per translation unit, in a separate `0700` directory for each repo root, under `~/.cache/blueprint-engine/tu`. Set `BP_TU_CACHE_DIR` to move the cache, or to `off` / `0` to disable it. A location inside the ingested repo is refused. The C++ frontend facts report `clang_cache_hits` and `clang_cache_misses`.
@@ -82,9 +82,9 @@ bin/bp-gate verify-receipt --receipt receipt.json --overlay-url "$BP_OVERLAY_URL
 bin/bp-gate check-merge --plan merge-plan.json --overlay-url "$BP_OVERLAY_URL"
 
 # Compute impacted test files from changed source files
-bin/bp-gate test-impact --repo . --changed src/foo.ts,src/bar.cpp [--run]
+bin/bp-gate test-impact --repo . --changed src/foo.ts,src/bar.cpp [--tu-cache-dir <DIR|off>] [--run]
 
-# Run Runtime, Outside Review, or Build Check layers (supports --mode shadow and --sarif)
+# Run Runtime (raw_records, otel_spans, strace_log, explain_plan, sanitizer_log), Outside Review, or Build Check layers
 bin/bp-gate check-truth --layer runtime --input trace-input.json [--mode shadow] [--sarif]
 bin/bp-gate check-truth --kind formal --input formal-input.json [--mode shadow] [--sarif]
 ```

@@ -1,4 +1,5 @@
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 
 export type HoldState = "ACTIVE" | "ESCALATED_EXPIRED" | "RESOLVED_S1" | "DISMISSED";
 export interface HoldAuditEntry {
@@ -61,7 +62,7 @@ export class PgProvisionalHoldStore {
   private readonly defaultAllowedHumans: ReadonlyArray<string>;
 
   constructor(sqlOrUrl: SQL | string, opts?: PgProvisionalHoldStoreOptions) {
-    this.sql = typeof sqlOrUrl === "string" ? new SQL(sqlOrUrl) : sqlOrUrl;
+    this.sql = typeof sqlOrUrl === "string" ? createPgPool(sqlOrUrl) : sqlOrUrl;
     this.ownsSql = typeof sqlOrUrl === "string";
     this.defaultAllowedHumans = [...new Set((opts?.defaultAllowedHumans ?? []).map((h) => h.trim()).filter(Boolean))];
   }

@@ -5,8 +5,9 @@
  */
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog, type OtelSpanInput } from "../../../forge/truth2-traces/adapters.ts";
 import { detectContractDrift, type DeclaredStaticEdge } from "../../../forge/truth2-traces/drift-detector.ts";
-import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type TraceEdgeKind } from "../../../forge/truth2-traces/sanitizer.ts";
+import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type SanitizedTraceEdge, type TraceEdgeKind } from "../../../forge/truth2-traces/sanitizer.ts";
 import { filterOracleFeedback, validateFormalizedClauses, type FormalizedClause } from "../../../forge/truth3-formal/tri-agent.ts";
 import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat, type Tier1Limits, type Tier1Measured, type Tier2Input } from "../../../forge/truth4-physics/physics-runner.ts";
 import { canAutoPromoteR0DigestBump, resolveMaxOfMinFixes, type R0DigestBumpCheck } from "../../grounding/src/policy.ts";
@@ -53,11 +54,12 @@ function confinePaths(repoRoot: string, rawPaths: readonly string[], requireFile
 }
 
 async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output: string }> {
-  let repoArg = "", runFlag = false;
+  let repoArg = "", tuCacheDir: string | undefined, runFlag = false;
   const rawChanged: string[] = [];
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--repo") { const v = argv[++i]; if (!v || v.startsWith("-")) return { exitCode: 2, output: "FAIL observed: --repo requires a directory" }; repoArg = v; }
+    else if (a === "--tu-cache-dir") { const v = argv[++i]?.trim(); if (!v || v.startsWith("-")) return { exitCode: 2, output: "FAIL observed: --tu-cache-dir requires a directory or 'off'" }; tuCacheDir = v; }
     else if (a === "--changed") {
       const v = argv[++i], parts = v && !v.startsWith("-") ? v.split(",") : [];
       if (parts.length === 0 || parts.some((s) => !s)) return { exitCode: 2, output: "FAIL observed: --changed requires non-empty comma-separated paths" };
@@ -65,7 +67,7 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
     } else if (a === "--run") runFlag = true;
     else return { exitCode: 2, output: `FAIL observed: unknown flag: ${cleanDetail(a)}` };
   }
-  if (!repoArg || rawChanged.length === 0) return { exitCode: 2, output: "FAIL observed: usage: bp-gate test-impact --repo DIR --changed f1,f2 [--run]" };
+  if (!repoArg || rawChanged.length === 0) return { exitCode: 2, output: "FAIL observed: usage: bp-gate test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run]" };
   let repoRoot: string;
   try { repoRoot = realpathSync(resolve(repoArg)); } catch { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_REPO_DIR", detail: cleanDetail(repoArg) })}` }; }
   const confined = confinePaths(repoRoot, rawChanged);
@@ -73,7 +75,7 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
   try {
     const st = await spawnIsolatedGroup("git", ["-c", `safe.directory=${repoRoot}`, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z"], { cwd: repoRoot, timeoutMs: 10_000, maxOutputBytes: 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } });
     const dirty = st.exitCode !== 0 || st.timedOut || Boolean(st.errorCode) || st.stdout.length > 0;
-    const repo = await ingestGitRepo(repoRoot), codebase = await ingestCodebase(repoRoot, repo);
+    const repo = await ingestGitRepo(repoRoot), codebase = await ingestCodebase(repoRoot, repo, tuCacheDir ? { tuCacheDir } : undefined);
     const plan = planImpactedTests(confined.paths, codebase.graph, { repo, blocks: dirty ? [...codebase.blocks, { code: "WORKTREE_DIRTY" }] : codebase.blocks });
     const base = { selected_tests: plan.selected_tests, uncovered_files: plan.uncovered_files, full_suite_required: plan.full_suite_required, fallback_reasons: plan.fallback_reasons, plan_sha256: plan.plan_sha256 };
     if (!runFlag) { const ok = !plan.full_suite_required; return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${JSON.stringify({ ok, ...base, exit_code: ok ? 0 : 1 })}` }; }
@@ -122,15 +124,27 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
   }
   try {
     if (kind === "trace") {
-      if (!Array.isArray(doc.declared_static) || !Array.isArray(doc.raw_records)) return failTruth("INVALID_TRACE_INPUT");
+      if (!Array.isArray(doc.declared_static)) return failTruth("INVALID_TRACE_INPUT");
+      const hasRaw = doc.raw_records !== undefined, hasOtel = doc.otel_spans !== undefined, hasStrace = doc.strace_log !== undefined, hasExplain = doc.explain_plan !== undefined, hasSan = doc.sanitizer_log !== undefined;
+      if (!hasRaw && !hasOtel && !hasStrace && !hasExplain && !hasSan) return failTruth("INVALID_TRACE_INPUT");
       if (doc.min_observations !== undefined && (!isPosInt(doc.min_observations) || doc.min_observations > 1000)) return failTruth("INVALID_TRACE_INPUT");
       if (doc.declared_static.some((d) => !isPlainObj(d) || !isNonEmptyStr(d.edge_kind) || !VALID_EDGE_KINDS.has(d.edge_kind as TraceEdgeKind) || !isNonEmptyStr(d.source_component) || !isNonEmptyStr(d.target_shape))) return failTruth("INVALID_TRACE_INPUT");
-      if (doc.raw_records.some((r) => !isPlainObj(r) || !isNonEmptyStr(r.edge_kind) || !VALID_EDGE_KINDS.has(r.edge_kind as TraceEdgeKind) || (r.observation_count !== undefined && !isPosInt(r.observation_count)))) return failTruth("INVALID_TRACE_INPUT");
-      let scrubbed = 0, dropped = 0;
-      const edges = doc.raw_records.map((r) => { const s = sanitizeRawTraceRecord(r as Record<string, unknown>); scrubbed += s.scrubbed; dropped += s.droppedFields; return s.edge; });
+      if (hasRaw && (!Array.isArray(doc.raw_records) || doc.raw_records.some((r) => !isPlainObj(r) || !isNonEmptyStr(r.edge_kind) || !VALID_EDGE_KINDS.has(r.edge_kind as TraceEdgeKind) || (r.observation_count !== undefined && !isPosInt(r.observation_count))))) return failTruth("INVALID_TRACE_INPUT");
+      if (hasOtel && (!Array.isArray(doc.otel_spans) || doc.otel_spans.some((s) => !isPlainObj(s) || !isNonEmptyStr(s.service) || !isNonEmptyStr(s.name) || (s.attributes !== undefined && !isPlainObj(s.attributes)) || (s.status !== undefined && s.status !== "OK" && s.status !== "ERROR") || (s.kind !== undefined && s.kind !== "CLIENT" && s.kind !== "SERVER" && s.kind !== "INTERNAL")))) return failTruth("INVALID_TRACE_INPUT");
+      if (hasStrace && (!isPlainObj(doc.strace_log) || !isNonEmptyStr(doc.strace_log.service) || typeof doc.strace_log.log !== "string")) return failTruth("INVALID_TRACE_INPUT");
+      if (hasExplain && (!isPlainObj(doc.explain_plan) || !isNonEmptyStr(doc.explain_plan.service) || typeof doc.explain_plan.sql !== "string" || typeof doc.explain_plan.plan !== "string")) return failTruth("INVALID_TRACE_INPUT");
+      if (hasSan && (!isPlainObj(doc.sanitizer_log) || !isNonEmptyStr(doc.sanitizer_log.service) || typeof doc.sanitizer_log.stderr !== "string")) return failTruth("INVALID_TRACE_INPUT");
+      let scrubbed = 0, dropped = 0, truncated = 0;
+      const edges: SanitizedTraceEdge[] = [];
+      const addReport = (rep: { edges: SanitizedTraceEdge[]; dropped_fields_count: number; secret_patterns_scrubbed: number; truncated: number }) => { edges.push(...rep.edges); dropped += rep.dropped_fields_count; scrubbed += rep.secret_patterns_scrubbed; truncated += rep.truncated; };
+      if (hasRaw) for (const r of doc.raw_records as Record<string, unknown>[]) { const s = sanitizeRawTraceRecord(r); scrubbed += s.scrubbed; dropped += s.droppedFields; truncated += s.truncated; edges.push(s.edge); }
+      if (hasOtel) addReport(ingestOtelSpans(doc.otel_spans as OtelSpanInput[]));
+      if (hasStrace) addReport(ingestStraceLog(doc.strace_log.service as string, doc.strace_log.log as string));
+      if (hasExplain) addReport(ingestExplainPlan(doc.explain_plan.service as string, doc.explain_plan.sql as string, doc.explain_plan.plan as string));
+      if (hasSan) addReport(ingestSanitizerLog(doc.sanitizer_log.service as string, doc.sanitizer_log.stderr as string));
       const drift = detectContractDrift(doc.declared_static as DeclaredStaticEdge[], edges, doc.min_observations !== undefined ? { minObservationsForDrift: doc.min_observations as number } : {});
       const ok = drift.drift_events.length === 0;
-      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, scrubbed, dropped, drift_count: drift.drift_events.length, drift_events: drift.drift_events, cold_static_preserved_count: drift.cold_static_preserved_count }))}` };
+      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, scrubbed, dropped, truncated, drift_count: drift.drift_events.length, drift_events: drift.drift_events, cold_static_preserved_count: drift.cold_static_preserved_count }))}` };
     }
     if (kind === "formal") {
       if (!Array.isArray(doc.clauses) || !isPlainObj(doc.spec_files)) return failTruth("INVALID_FORMAL_INPUT");
@@ -170,40 +184,44 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
   } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
 }
 
-const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--run] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
+const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
 
 async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output: string }> {
   const cmd = argv[0];
   if (cmd === "--help" || cmd === "-h") return { exitCode: 0, output: BP_GATE_USAGE };
   if (cmd === "test-impact") return runTestImpact(argv);
   if (cmd === "check-truth") return runCheckTruth(argv);
+  if (cmd !== "verify-receipt" && cmd !== "check-merge") return { exitCode: 2, output: `FAIL observed: ${BP_GATE_USAGE}` };
   let overlayUrl = process.env.BP_OVERLAY_URL ?? "", fileArg = "";
+  const fileFlag = cmd === "verify-receipt" ? "--receipt" : "--plan";
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i]!;
-    if (a === "--overlay-url") overlayUrl = argv[++i] ?? "";
-    else if (a === "--receipt" || a === "--plan") fileArg = argv[++i] ?? "";
+    if (a === "--overlay-url") { const v = argv[++i]; if (!v || v.startsWith("-")) return { exitCode: 2, output: "FAIL observed: --overlay-url requires a URL" }; overlayUrl = v; }
+    else if (a === fileFlag) { const v = argv[++i]; if (!v || (v !== "-" && v.startsWith("-"))) return { exitCode: 2, output: `FAIL observed: ${fileFlag} requires a file path or '-'` }; fileArg = v; }
+    else return { exitCode: 2, output: `FAIL observed: unknown flag: ${cleanDetail(a)}` };
   }
-  if (!overlayUrl || !fileArg || (cmd !== "verify-receipt" && cmd !== "check-merge")) return { exitCode: 2, output: `FAIL observed: ${BP_GATE_USAGE}` };
+  if (!overlayUrl || !fileArg) return { exitCode: 2, output: `FAIL observed: ${BP_GATE_USAGE}` };
+  const errOut = (code: string, e: unknown) => ({ exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code, detail: cleanDetail((e as Error)?.message ?? String(e)) })}` });
   if (cmd === "verify-receipt") {
     let receipt: ActuationReceipt;
     try {
       receipt = readJsonArg(fileArg) as ActuationReceipt;
-      const badItem = !Array.isArray(receipt?.read_set) || receipt.read_set.some((it) => !it || typeof it !== "object" || Array.isArray(it) || typeof it.logical_node_id !== "string" || !it.logical_node_id || typeof it.canonical_sha256 !== "string" || !it.canonical_sha256 || typeof it.dep_closure_sha !== "string" || !it.dep_closure_sha);
-      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || typeof receipt.overlay_epoch_uuid !== "string" || typeof receipt.read_seq !== "number" || badItem) return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_RECEIPT_JSON","detail":"malformed actuation receipt"}' };
-    } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_RECEIPT_JSON", detail: String((e as Error).message).slice(0, 160) })}` }; }
+      const badItem = !Array.isArray(receipt?.read_set) || receipt.read_set.some((it) => !isPlainObj(it) || !isNonEmptyStr(it.logical_node_id) || !isNonEmptyStr(it.canonical_sha256) || !isNonEmptyStr(it.dep_closure_sha));
+      if (!isPlainObj(receipt) || typeof receipt.overlay_epoch_uuid !== "string" || typeof receipt.read_seq !== "number" || badItem) return failTruth("INVALID_RECEIPT_JSON", { detail: "malformed actuation receipt" });
+    } catch (e) { return errOut("INVALID_RECEIPT_JSON", e); }
     const ledger = new GovernanceLedger(overlayUrl);
     try { const res = await ledger.verifyActuationReceipt(receipt); return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` }; }
-    catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
+    catch (e) { return errOut("GATE_BACKEND_ERROR", e); }
     finally { await ledger.close().catch(() => {}); }
   }
   let plan: Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
   try {
     plan = readJsonArg(fileArg) as Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
-    if (!plan || typeof plan !== "object" || !plan.base_cursor || !plan.branch_a || !plan.branch_b) return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_MERGE_PLAN_JSON","detail":"malformed merge plan"}' };
-  } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_MERGE_PLAN_JSON", detail: String((e as Error).message).slice(0, 160) })}` }; }
+    if (!isPlainObj(plan) || !plan.base_cursor || !plan.branch_a || !plan.branch_b) return failTruth("INVALID_MERGE_PLAN_JSON", { detail: "malformed merge plan" });
+  } catch (e) { return errOut("INVALID_MERGE_PLAN_JSON", e); }
   const overlay = new PgOverlayStore({ connectionUrl: overlayUrl });
   try { const res = await overlay.checkBranchMergeOcc(plan); return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` }; }
-  catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
+  catch (e) { return errOut("GATE_BACKEND_ERROR", e); }
   finally { await overlay.close().catch(() => {}); }
 }
 

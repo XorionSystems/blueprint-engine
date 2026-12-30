@@ -236,9 +236,13 @@ async function startPgWireProxy(targetHost: string, targetPort: number, dbName: 
 
   await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
   const port = (server.address() as net.AddressInfo).port;
+  const proxyUrl = new URL(OVERLAY_URL);
+  proxyUrl.hostname = "127.0.0.1";
+  proxyUrl.port = String(port);
+  proxyUrl.pathname = `/${encodeURIComponent(dbName)}`;
   return {
     port,
-    url: `postgres://bpforge:bpforge_test_only@127.0.0.1:${port}/${dbName}`,
+    url: proxyUrl.toString(),
     armDropNextCommitAck: () => {
       dropNextCommitAck = true;
     },

@@ -40,6 +40,8 @@ services:
       BP_FACT_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_fact_index
       BP_AUTO_MIGRATE: ${BP_AUTO_MIGRATE:-true}
       BP_REQUIRE_CHECKSUMS: ${BP_REQUIRE_CHECKSUMS:-true}
+      BP_PG_POOL_MAX: ${BP_PG_POOL_MAX:-4}
+      BP_TU_CACHE_DIR: ${BP_TU_CACHE_DIR:-/tmp/bp-tu-cache}
       BP_SESSION_SECRET: ${BP_SESSION_SECRET:-}
       BP_OVERRIDE_KEY_ID: ${BP_OVERRIDE_KEY_ID:-}
       BP_OVERRIDE_KEY_SECRET: ${BP_OVERRIDE_KEY_SECRET:-}

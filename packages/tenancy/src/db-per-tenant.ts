@@ -1,7 +1,13 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
+
+async function withSql<T>(url: string, fn: (sql: SQL) => Promise<T>): Promise<T> {
+  const sql = createPgPool(url, 1);
+  try { return await fn(sql); } finally { await sql.close(); }
+}
 
 export const TENANT_SLUG_RE = /^[a-z][a-z0-9_]{1,24}$/;
 const MARKER = ".bp-tenant";
@@ -126,121 +132,93 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: Prov
   const root = resolve(opts.workspaceRoot);
   if (root === sep) throw new Error("INVALID_WORKSPACE_ROOT");
 
-  const admin = new SQL(adminUrl);
-  const createdDbs: string[] = [];
-  let createdRole = false;
-  try {
-    const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
-    const existingDbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
-    if ((roleRows.length > 0 || existingDbs.length > 0) && opts.allowExisting !== true) {
-      throw new Error(`TENANT_ALREADY_EXISTS: ${slug}`);
-    }
-
-    // Lock down default/shared cluster DBs (including template1!) from PUBLIC so tenant roles reach ONLY their own DBs.
-    const sharedDbs = (await admin`
-      SELECT datname FROM pg_database
-      WHERE datname <> 'template0' AND NOT starts_with(datname, 'bp_t_')
-    `) as Array<{ datname: string }>;
-    // Every shared DB, quoted: unquoted names would skip `my-app` (PUBLIC CONNECT left open) and fold `MyApp`;
-    // starts_with, not LIKE 'bp_t_%' (where `_` is a wildcard that also excluded e.g. `bpxtxapp`).
-    for (const row of sharedDbs) {
-      await admin.unsafe(`REVOKE ALL ON DATABASE ${quoteIdent(row.datname)} FROM PUBLIC`);
-    }
-
-    if (roleRows.length === 0) {
-      await admin.unsafe(
-        `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`,
-      );
-      createdRole = true;
-    } else {
-      await admin.unsafe(
-        `ALTER ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`,
-      );
-    }
-    await admin.unsafe(`ALTER ROLE ${role} SET statement_timeout = '15s'`);
-    await admin.unsafe(`ALTER ROLE ${role} SET temp_file_limit = '512MB'`);
-    for (const db of [overlayDb, factDb]) {
-      const rows = await admin`SELECT 1 FROM pg_database WHERE datname = ${db}`;
-      if (rows.length === 0) {
-        // Close TOCTOU window: create with ALLOW_CONNECTIONS false, revoke PUBLIC, then enable connections!
-        await admin.unsafe(`CREATE DATABASE ${db} WITH ALLOW_CONNECTIONS false`);
-        createdDbs.push(db);
+  return withSql(adminUrl, async (admin) => {
+    const createdDbs: string[] = [];
+    let createdRole = false;
+    try {
+      const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
+      const existingDbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
+      if ((roleRows.length > 0 || existingDbs.length > 0) && opts.allowExisting !== true) {
+        throw new Error(`TENANT_ALREADY_EXISTS: ${slug}`);
       }
-      await admin.unsafe(`REVOKE ALL ON DATABASE ${db} FROM PUBLIC`);
-      await admin.unsafe(`GRANT CONNECT, TEMPORARY, CREATE ON DATABASE ${db} TO ${role}`);
-      await admin.unsafe(`ALTER DATABASE ${db} WITH ALLOW_CONNECTIONS true`);
-    }
 
-    // Schema-level grant inside each tenant DB so the role can create its own tables.
-    const au = new URL(adminUrl);
-    for (const db of [overlayDb, factDb]) {
-      const inner = new SQL(urlFor(adminUrl, decodeURIComponent(au.username), decodeURIComponent(au.password), db));
-      try {
-        await inner.unsafe(`REVOKE ALL ON SCHEMA public FROM PUBLIC`);
-        await inner.unsafe(`GRANT ALL ON SCHEMA public TO ${role}`);
-      } finally {
-        await inner.close();
+      // Lock down default/shared cluster DBs (including template1!) from PUBLIC so tenant roles reach ONLY their own DBs.
+      const sharedDbs = (await admin`
+        SELECT datname FROM pg_database
+        WHERE datname <> 'template0' AND NOT starts_with(datname, 'bp_t_')
+      `) as Array<{ datname: string }>;
+      for (const row of sharedDbs) {
+        await admin.unsafe(`REVOKE ALL ON DATABASE ${quoteIdent(row.datname)} FROM PUBLIC`);
       }
-    }
 
-    const tenantRoot = join(root, slug);
-    const cloneDir = join(tenantRoot, "clone");
-    const cacheDir = join(tenantRoot, "cache");
-    mkdirSync(cloneDir, { recursive: true, mode: 0o700 });
-    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(tenantRoot, MARKER), slug);
+      if (roleRows.length === 0) {
+        await admin.unsafe(
+          `CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`,
+        );
+        createdRole = true;
+      } else {
+        await admin.unsafe(
+          `ALTER ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`,
+        );
+      }
+      await admin.unsafe(`ALTER ROLE ${role} SET statement_timeout = '15s'`);
+      await admin.unsafe(`ALTER ROLE ${role} SET temp_file_limit = '512MB'`);
+      for (const db of [overlayDb, factDb]) {
+        const rows = await admin`SELECT 1 FROM pg_database WHERE datname = ${db}`;
+        if (rows.length === 0) {
+          // Close TOCTOU window: create with ALLOW_CONNECTIONS false, revoke PUBLIC, then enable connections!
+          await admin.unsafe(`CREATE DATABASE ${db} WITH ALLOW_CONNECTIONS false`);
+          createdDbs.push(db);
+        }
+        await admin.unsafe(`REVOKE ALL ON DATABASE ${db} FROM PUBLIC`);
+        await admin.unsafe(`GRANT CONNECT, TEMPORARY, CREATE ON DATABASE ${db} TO ${role}`);
+        await admin.unsafe(`ALTER DATABASE ${db} WITH ALLOW_CONNECTIONS true`);
+      }
 
-    return {
-      slug,
-      role,
-      rolePassword,
-      overlayDb,
-      factDb,
-      overlayUrl: urlFor(adminUrl, role, rolePassword, overlayDb),
-      factUrl: urlFor(adminUrl, role, rolePassword, factDb),
-      cloneDir,
-      cacheDir,
-    };
-  } catch (err) {
-    // Roll back partially created DBs/role on failure to leave zero orphaned resources.
-    for (const db of createdDbs) {
-      await admin.unsafe(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`).catch(() => {});
+      // Schema-level grant inside each tenant DB so the role can create its own tables.
+      const au = new URL(adminUrl);
+      for (const db of [overlayDb, factDb]) {
+        await withSql(urlFor(adminUrl, decodeURIComponent(au.username), decodeURIComponent(au.password), db), async (inner) => {
+          await inner.unsafe(`REVOKE ALL ON SCHEMA public FROM PUBLIC`);
+          await inner.unsafe(`GRANT ALL ON SCHEMA public TO ${role}`);
+        });
+      }
+
+      const tenantRoot = join(root, slug), cloneDir = join(tenantRoot, "clone"), cacheDir = join(tenantRoot, "cache");
+      mkdirSync(cloneDir, { recursive: true, mode: 0o700 });
+      mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(tenantRoot, MARKER), slug);
+
+      return { slug, role, rolePassword, overlayDb, factDb, overlayUrl: urlFor(adminUrl, role, rolePassword, overlayDb), factUrl: urlFor(adminUrl, role, rolePassword, factDb), cloneDir, cacheDir };
+    } catch (err) {
+      for (const db of createdDbs) await admin.unsafe(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`).catch(() => {});
+      if (createdRole) await admin.unsafe(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
+      throw err;
     }
-    if (createdRole) {
-      await admin.unsafe(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
-    }
-    throw err;
-  } finally {
-    await admin.close();
-  }
+  });
 }
 
 /**
- * Apply admin-owned overlay (`0001..0005`) and fact-index (`0001..0002`) migrations to a provisioned tenant,
+ * Apply admin-owned overlay (`0001..0005`) and fact-index (`0001..0003`) migrations to a provisioned tenant,
  * then lock down `bp_role_<slug>` to least-privilege DML + `public.bp_timeline_id()` (revoking schema/DB CREATE).
  */
 export async function applyTenantMigrations(adminUrl: string, slug: string, migrationsDir: string): Promise<ApplyTenantMigrationsResult> {
   const { role, overlayDb, factDb } = tenantNames(slug);
-  const overlayDir = resolve(migrationsDir, "overlay");
-  const factDir = resolve(migrationsDir, "fact-index");
+  const overlayDir = resolve(migrationsDir, "overlay"), factDir = resolve(migrationsDir, "fact-index");
   if (!existsSync(overlayDir) || !existsSync(factDir)) throw new Error(`MIGRATIONS_DIR_INVALID: ${migrationsDir}`);
   const overlayFiles = readdirSync(overlayDir).filter((f) => f.endsWith(".sql")).sort();
   const factFiles = readdirSync(factDir).filter((f) => f.endsWith(".sql")).sort();
   if (overlayFiles.length === 0 || factFiles.length === 0) throw new Error(`MIGRATIONS_EMPTY: ${migrationsDir}`);
 
-  const admin = new SQL(adminUrl);
-  const au = new URL(adminUrl);
-  const adminUser = decodeURIComponent(au.username);
-  const adminPass = decodeURIComponent(au.password);
-  try {
+  const au = new URL(adminUrl), adminUser = decodeURIComponent(au.username), adminPass = decodeURIComponent(au.password);
+  return withSql(adminUrl, async (admin) => {
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
     const dbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
     if (roleRows.length === 0 || dbs.length < 2) throw new Error(`TENANT_NOT_FOUND: ${slug}`);
 
-    const applyDir = async (db: string, dir: string, files: string[], initTable: string, isOverlay: boolean): Promise<string[]> => {
-      const inner = new SQL({ url: urlFor(adminUrl, adminUser, adminPass, db), max: 1 });
-      const applied: string[] = [];
-      try {
+    const applyDir = (db: string, dir: string, files: string[], initTable: string, isOverlay: boolean) =>
+      withSql(urlFor(adminUrl, adminUser, adminPass, db), async (inner) => {
+        const applied: string[] = [];
         const initRows = (await inner`SELECT to_regclass(${`public.${initTable}`}) IS NOT NULL AS init_done`) as Array<{ init_done: boolean }>;
         const initDone = initRows[0]?.init_done === true;
         for (const f of files) {
@@ -258,87 +236,58 @@ export async function applyTenantMigrations(adminUrl: string, slug: string, migr
           await inner.unsafe(`GRANT SELECT ON public.v_node_verdict TO ${role}`);
           await inner.unsafe(`GRANT EXECUTE ON FUNCTION public.bp_timeline_id() TO ${role}`);
         }
-      } finally {
-        await inner.close();
-      }
-      return applied;
-    };
+        return applied;
+      });
 
     const overlayApplied = await applyDir(overlayDb, overlayDir, overlayFiles, "overlay_epoch", true);
     const factApplied = await applyDir(factDb, factDir, factFiles, "fact_snapshots", false);
-
-    // Revoke database-level CREATE so tenant role cannot create alternate schemas either.
-    for (const db of [overlayDb, factDb]) {
-      await admin.unsafe(`REVOKE CREATE ON DATABASE ${db} FROM ${role}`);
-    }
+    for (const db of [overlayDb, factDb]) await admin.unsafe(`REVOKE CREATE ON DATABASE ${db} FROM ${role}`);
     return { slug, overlayApplied, factApplied };
-  } finally {
-    await admin.close();
-  }
+  });
 }
 
 /** Suspend a tenant symmetrically: NOLOGIN + REVOKE CONNECT on both DBs + terminate active tenant backends. */
 export async function suspendTenant(adminUrl: string, slug: string): Promise<SuspendTenantResult> {
   const { role, overlayDb, factDb } = tenantNames(slug);
-  const admin = new SQL(adminUrl);
-  try {
+  return withSql(adminUrl, async (admin) => {
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
     if (roleRows.length === 0) throw new Error(`TENANT_NOT_FOUND: ${slug}`);
     await admin.unsafe(`ALTER ROLE ${role} NOLOGIN`);
     const existingDbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
-    for (const { datname } of existingDbs) {
-      await admin.unsafe(`REVOKE CONNECT ON DATABASE ${datname} FROM ${role}`);
-    }
-    const killed = (await admin`
-      SELECT pg_terminate_backend(pid) AS killed
-      FROM pg_stat_activity
-      WHERE usename = ${role} AND pid <> pg_backend_pid()
-    `) as Array<{ killed: boolean }>;
+    for (const { datname } of existingDbs) await admin.unsafe(`REVOKE CONNECT ON DATABASE ${datname} FROM ${role}`);
+    const killed = (await admin`SELECT pg_terminate_backend(pid) AS killed FROM pg_stat_activity WHERE usename = ${role} AND pid <> pg_backend_pid()`) as Array<{ killed: boolean }>;
     return { slug, role, terminatedBackends: killed.filter((r) => r.killed).length };
-  } finally {
-    await admin.close();
-  }
+  });
 }
 
 /** Symmetrically resume a suspended tenant: restore LOGIN + CONNECT on both overlay and fact DBs. */
 export async function resumeTenant(adminUrl: string, slug: string): Promise<ResumeTenantResult> {
   const { role, overlayDb, factDb } = tenantNames(slug);
-  const admin = new SQL(adminUrl);
-  try {
+  return withSql(adminUrl, async (admin) => {
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
     const existingDbs = (await admin`SELECT datname FROM pg_database WHERE datname = ANY(${[overlayDb, factDb]}::text[])`) as Array<{ datname: string }>;
     if (roleRows.length === 0 || existingDbs.length < 2) throw new Error(`TENANT_NOT_FOUND: ${slug}`);
     await admin.unsafe(`ALTER ROLE ${role} LOGIN`);
-    for (const db of [overlayDb, factDb]) {
-      await admin.unsafe(`GRANT CONNECT ON DATABASE ${db} TO ${role}`);
-    }
+    for (const db of [overlayDb, factDb]) await admin.unsafe(`GRANT CONNECT ON DATABASE ${db} TO ${role}`);
     return { slug, role, databases: [overlayDb, factDb] };
-  } finally {
-    await admin.close();
-  }
+  });
 }
 
 /** Test/offboarding teardown: locks out role first (NOLOGIN), terminates sessions, FORCE-drops DBs, verifies marker content. */
 export async function teardownTenant(adminUrl: string, slug: string, opts: { workspaceRoot: string }): Promise<void> {
   const { role, overlayDb, factDb } = tenantNames(slug);
-  const admin = new SQL(adminUrl);
-  try {
+  await withSql(adminUrl, async (admin) => {
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
-    if (roleRows.length > 0) {
-      await admin.unsafe(`ALTER ROLE ${role} NOLOGIN`);
-    }
+    if (roleRows.length > 0) await admin.unsafe(`ALTER ROLE ${role} NOLOGIN`);
     for (const db of [overlayDb, factDb]) {
       await admin`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${db} AND pid <> pg_backend_pid()`;
       await admin.unsafe(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);
     }
     await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
-  } finally {
-    await admin.close();
-  }
+  });
   const root = resolve(opts.workspaceRoot);
   if (root === sep) return;
-  const tenantRoot = join(root, slug);
-  const markerPath = join(tenantRoot, MARKER);
+  const tenantRoot = join(root, slug), markerPath = join(tenantRoot, MARKER);
   if (tenantRoot.startsWith(root + sep) && existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === slug) {
     rmSync(tenantRoot, { recursive: true, force: true });
   }
@@ -349,17 +298,13 @@ export async function teardownTenant(adminUrl: string, slug: string, opts: { wor
  * (default PUBLIC CONNECT) or an explicit PUBLIC (grantee = 0) grant. Must return [] after provision/restore.
  */
 export async function auditNoPublicDatabaseGrants(adminUrl: string): Promise<string[]> {
-  const admin = new SQL(adminUrl);
-  try {
+  return withSql(adminUrl, async (admin) => {
     const rows = (await admin`
-      SELECT datname
-      FROM pg_database
+      SELECT datname FROM pg_database
       WHERE datname <> 'template0'
         AND (datacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(datacl) WHERE grantee = 0))
       ORDER BY datname ASC
     `) as Array<{ datname: string }>;
     return rows.map((r) => r.datname);
-  } finally {
-    await admin.close();
-  }
+  });
 }

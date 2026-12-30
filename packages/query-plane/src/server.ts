@@ -11,7 +11,9 @@ import {
 } from "./mcp.ts";
 
 export interface QueryPlaneServerOptions {
-  /** Port to bind on 127.0.0.1; `0` picks an ephemeral port. */
+  /** Bind host (default `127.0.0.1`; only loopback or `0.0.0.0` for container port forwarding). */
+  hostname?: "127.0.0.1" | "0.0.0.0";
+  /** Port to bind; `0` picks an ephemeral port. */
   port?: number;
 }
 
@@ -248,10 +250,10 @@ function clipPath(path: string): string {
   return path.replace(/[^\x20-\x7e]/g, "?").slice(0, 120);
 }
 
-/** Loopback-only Bun HTTP server. Stop with `server.stop(true)`. */
+/** Bun HTTP server (defaults to loopback `127.0.0.1`; Host/Origin guard still enforces loopback). Stop with `server.stop(true)`. */
 export function createQueryPlaneServer(deps: QueryPlaneDeps, opts: QueryPlaneServerOptions = {}): ReturnType<typeof Bun.serve> {
   return Bun.serve({
-    hostname: "127.0.0.1",
+    hostname: opts.hostname ?? "127.0.0.1",
     port: opts.port ?? 0,
     maxRequestBodySize: MCP_MAX_BODY_BYTES + 1024,
     fetch: (req) => handleQueryPlaneRequest(deps, req),

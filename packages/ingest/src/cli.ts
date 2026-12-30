@@ -205,8 +205,8 @@ function buildEnvelope(
 }
 
 const INGEST_USAGE =
-  "usage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--max-clang-files N] [--max-graph-nodes N] [--max-graph-edges N] [--json] [--help]\n" +
-  "  env: BP_OVERLAY_URL, BP_FACT_URL (used when --overlay-url / --fact-url are omitted)";
+  "usage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--max-clang-files N] [--frontend-timeout-ms N] [--tu-cache-dir DIR|off] [--max-graph-nodes N] [--max-graph-edges N] [--json] [--help]\n" +
+  "  env: BP_OVERLAY_URL, BP_FACT_URL, BP_TU_CACHE_DIR (used when corresponding CLI flags are omitted)";
 
 function parseIntFlag(flag: string, raw: string, min: number): number {
   if (!/^\d+$/.test(raw)) throw new Error(`${flag} must be an integer >= ${min}`);
@@ -221,6 +221,8 @@ function parseArgs(argv: string[]) {
     overlayUrl: process.env.BP_OVERLAY_URL?.trim() || undefined,
     factUrl: process.env.BP_FACT_URL?.trim() || undefined,
     maxClangFiles: undefined as number | undefined,
+    frontendTimeoutMs: undefined as number | undefined,
+    tuCacheDir: undefined as string | undefined,
     maxGraphNodes: undefined as number | undefined,
     maxGraphEdges: undefined as number | undefined,
     json: false, help: false,
@@ -236,6 +238,8 @@ function parseArgs(argv: string[]) {
     else if (a === "--overlay-url") o.overlayUrl = val() || undefined;
     else if (a === "--fact-url") o.factUrl = val() || undefined;
     else if (a === "--max-clang-files") o.maxClangFiles = parseIntFlag(a, val(), 0);
+    else if (a === "--frontend-timeout-ms") o.frontendTimeoutMs = parseIntFlag(a, val(), 1);
+    else if (a === "--tu-cache-dir") { const v = val().trim(); if (!v || v.startsWith("-")) throw new Error(`${a} requires a non-empty path or 'off'`); o.tuCacheDir = v; }
     else if (a === "--max-graph-nodes") o.maxGraphNodes = parseIntFlag(a, val(), 1);
     else if (a === "--max-graph-edges") o.maxGraphEdges = parseIntFlag(a, val(), 1);
     else if (a === "--json") o.json = true;
@@ -252,8 +256,8 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (args.help) { console.log(INGEST_USAGE); return 0; }
   const codebaseOpts: IngestCodebaseOptions | undefined =
-    args.maxClangFiles !== undefined || args.maxGraphNodes !== undefined || args.maxGraphEdges !== undefined
-      ? { maxClangFiles: args.maxClangFiles, maxGraphNodes: args.maxGraphNodes, maxGraphEdges: args.maxGraphEdges }
+    args.maxClangFiles !== undefined || args.frontendTimeoutMs !== undefined || args.tuCacheDir !== undefined || args.maxGraphNodes !== undefined || args.maxGraphEdges !== undefined
+      ? { maxClangFiles: args.maxClangFiles, frontendTimeoutMs: args.frontendTimeoutMs, tuCacheDir: args.tuCacheDir, maxGraphNodes: args.maxGraphNodes, maxGraphEdges: args.maxGraphEdges }
       : undefined;
   let bundle: IngestBundle;
   try {
