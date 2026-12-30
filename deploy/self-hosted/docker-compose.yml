@@ -19,7 +19,7 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${BP_PG_USER:-bpforge} -d bp_overlay"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${BP_PG_USER:-bpforge} -d bp_overlay"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -34,8 +34,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      BP_PORT: ${BP_PORT:-4319}
-      BP_BIND_HOST: "0.0.0.0"
+      BP_PORT: "4319"
       BP_ADMIN_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_overlay
       BP_OVERLAY_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_overlay
       BP_FACT_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_fact_index

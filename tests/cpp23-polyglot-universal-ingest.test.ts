@@ -176,7 +176,7 @@ describe("Universal C++23 STL + compile_commands.json + polyglot + non-git inges
     writeFileSync(join(dir, "Adversarial.java"), `public class Adversarial {\n  a${" ".repeat(50_000)}b\n}\n`);
     writeFileSync(join(dir, "Adversarial.cs"), `public class Adversarial {\n  public ${" ".repeat(50_000)}b\n}\n`);
     writeFileSync(join(dir, "credentials.json"), '{"secret":"x"}\n');
-    writeFileSync(join(dir, ".git-credentials"), "https://u:p@example.com\n");
+    writeFileSync(join(dir, ".git-credentials"), "synthetic-git-credentials-placeholder\n");
     writeFileSync(join(dir, "terraform.tfstate"), '{"version":4}\n');
     writeFileSync(join(dir, ".aws/credentials"), "[default]\n");
     for (let i = 0; i < 6; i++) writeFileSync(join(dir, `doc${i}.md`), `# Doc ${i}\n`);
