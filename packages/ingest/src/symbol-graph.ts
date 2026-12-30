@@ -25,6 +25,7 @@ export type SymbolNodeKind =
   | "cpp_header"
   | "ts_function"
   | "ts_class"
+  | "ts_module"
   | "go_function"
   | "go_type"
   | "seam";
@@ -63,7 +64,7 @@ export interface BuildCodeGraphOptions {
 const TS_JS_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const GO_RE = /\.go$/i;
 const TS_DECL_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*[<(]|class\s+([A-Za-z_$][\w$]*)\b|(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)/;
-const TS_IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\bfrom\s+)?["'](\.[^"'\n]+)["']/g;
+const TS_IMPORT_RE = /(?:\b(?:import|export)\s+(?:type\s+)?(?:[^;]*?\bfrom\s+)?|\b(?:import|require)\s*\(\s*)["'](\.[^"'\n]+)["']/g;
 const GO_FUNC_RE = /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(/;
 const GO_TYPE_RE = /^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b/;
 const CALL_RE = /\b([A-Za-z_$][\w$]{1,63})\s*\(/g;
@@ -238,14 +239,18 @@ export function buildCodeGraph(
     }
   }
 
+  const ensureTsModule = (filePath: string): string => {
+    const id = `mod:${repo.repo_id}:${filePath}`;
+    addNode({ logical_node_id: id, file_path: filePath, symbol_name: filePath, kind: "ts_module", line: 1, precision_tier: "LEXICAL_CANDIDATE", summary_text: `TS/JS module ${filePath}` });
+    addEdge({ from_node_id: repoNodeId, to_node_id: id, edge_kind: "CONTAINS", precision_tier: "LEXICAL_CANDIDATE" });
+    return id;
+  };
   for (const tf of tsParsedFiles) {
-    const srcNode = tf.symIds[0] ?? repoNodeId;
+    const srcNode = tf.symIds[0] ?? (tf.imports.length > 0 ? ensureTsModule(tf.path) : repoNodeId);
     const importedTargets = new Set(tf.imports);
     for (const targetFile of importedTargets) {
-      const targetSym = filePrimarySym.get(targetFile);
-      if (targetSym) {
-        addEdge({ from_node_id: srcNode, to_node_id: targetSym, edge_kind: "IMPORTS", precision_tier: "LEXICAL_CANDIDATE" });
-      }
+      const targetSym = filePrimarySym.get(targetFile) ?? ensureTsModule(targetFile);
+      addEdge({ from_node_id: srcNode, to_node_id: targetSym, edge_kind: "IMPORTS", precision_tier: "LEXICAL_CANDIDATE" });
     }
     if (tf.symIds.length > 0) {
       CALL_RE.lastIndex = 0;
