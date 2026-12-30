@@ -71,7 +71,7 @@ jobs:
           ready=0
           for i in $(seq 1 60); do
             if pg_isready -h 127.0.0.1 -p 55432 -U bpforge -d bp_overlay >/dev/null 2>&1 \
-              && psql "$BP_TEST_ADMIN_URL" -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null 2>&1; then
+              && PGCONNECT_TIMEOUT=3 psql "$BP_TEST_ADMIN_URL" -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null 2>&1; then
               ready=$((ready + 1))
               if [ "$ready" -ge 2 ]; then
                 break
@@ -94,11 +94,17 @@ jobs:
       - name: Initialize PG16 databases & apply migrations
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          export LC_ALL=C
           psql "$BP_TEST_ADMIN_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE bp_fact_index;"
-          for f in $(LC_ALL=C ls migrations/overlay/*.sql | sort); do
+          overlay_files=(migrations/overlay/*.sql)
+          [ "${#overlay_files[@]}" -gt 0 ] || { echo "No overlay migrations found" >&2; exit 1; }
+          for f in "${overlay_files[@]}"; do
             psql "$BP_TEST_OVERLAY_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
-          for f in $(LC_ALL=C ls migrations/fact-index/*.sql | sort); do
+          fact_files=(migrations/fact-index/*.sql)
+          [ "${#fact_files[@]}" -gt 0 ] || { echo "No fact-index migrations found" >&2; exit 1; }
+          for f in "${fact_files[@]}"; do
             psql "$BP_TEST_FACT_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
 

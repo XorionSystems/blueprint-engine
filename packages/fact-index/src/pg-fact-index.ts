@@ -284,12 +284,13 @@ export class PgFactIndex {
   async findExactIdentifierNodes(tokens: ReadonlyArray<string>, cap: number): Promise<FactNodeRecord[]> {
     const safe = [...new Set(tokens)].filter((t) => /^[a-z0-9]+$/.test(t)).slice(0, 32);
     if (safe.length === 0) return [];
+    const safeCap = Number.isFinite(cap) ? Math.max(1, Math.floor(cap)) : 200;
     const rows = (await this.sql`
       SELECT * FROM (
         SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding,
           (SELECT count(*) FROM unnest(${safe}::text[]) t WHERE lower(logical_node_id || ' ' || symbol_name || ' ' || summary_text) ~ ('(^|[^a-z0-9])' || t || '([^a-z0-9]|$)')) AS hits
         FROM fact_nodes WHERE tsv @@ to_tsquery('simple', ${safe.join(" | ")})
-      ) c WHERE hits > 0 ORDER BY hits DESC, logical_node_id COLLATE "C" ASC LIMIT ${Math.max(1, Math.floor(cap))}
+      ) c WHERE hits > 0 ORDER BY hits DESC, logical_node_id COLLATE "C" ASC LIMIT ${safeCap}
     `) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown; hits?: unknown }>;
     return rows.map(({ hits: _hits, ...r }) => mapFactRow(r));
   }
@@ -323,7 +324,8 @@ export class PgFactIndex {
 
   async semanticNeighbors(seedIds: ReadonlyArray<string>, maxDepth = 2, cap = 1000): Promise<Array<{ node_id: string; hop: number }>> {
     if (seedIds.length === 0) return [];
-    const safeDepth = Math.max(1, Math.min(8, Math.floor(maxDepth)));
+    const safeDepth = Number.isFinite(maxDepth) ? Math.max(1, Math.min(8, Math.floor(maxDepth))) : 2;
+    const safeCap = Number.isFinite(cap) ? Math.max(1, Math.floor(cap)) : 1000;
     const rows = (await this.sql`
       WITH RECURSIVE reach(node_id, hop) AS (
         SELECT unnest(${[...seedIds]}::text[]), 0
@@ -333,7 +335,7 @@ export class PgFactIndex {
         WHERE r.hop < ${safeDepth} AND e.precision_tier <> 'LEXICAL_CANDIDATE'
       )
       SELECT node_id, MIN(hop)::int AS hop FROM reach WHERE hop > 0 AND node_id <> ALL(${[...seedIds]}::text[])
-      GROUP BY node_id ORDER BY hop ASC, node_id ASC LIMIT ${Math.max(1, Math.floor(cap))}
+      GROUP BY node_id ORDER BY hop ASC, node_id COLLATE "C" ASC LIMIT ${safeCap}
     `) as Array<{ node_id: string; hop: number }>;
     return rows.map((r) => ({ node_id: r.node_id, hop: Number(r.hop) }));
   }

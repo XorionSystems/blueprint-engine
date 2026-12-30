@@ -205,6 +205,7 @@ export function parseSnapshotPin(raw: unknown): { ok: true; pin?: OverlayCursor 
   if (raw === undefined || raw === null) return { ok: true };
   const s = asArgs(raw);
   if (!s) return { ok: false, detail: "snapshot must be an object" };
+  if (Object.keys(s).some((k) => k !== "overlay_epoch_uuid" && k !== "logical_seq")) return { ok: false, detail: "snapshot has unknown field" };
   if (typeof s.overlay_epoch_uuid !== "string" || s.overlay_epoch_uuid.length === 0 || s.overlay_epoch_uuid.length > 128) return { ok: false, detail: "invalid snapshot.overlay_epoch_uuid" };
   if (typeof s.logical_seq !== "number" || !Number.isSafeInteger(s.logical_seq) || s.logical_seq < 0) return { ok: false, detail: "invalid snapshot.logical_seq" };
   return { ok: true, pin: { overlay_epoch_uuid: s.overlay_epoch_uuid, logical_seq: s.logical_seq } };
@@ -479,6 +480,7 @@ export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unkno
   const args = asArgs(rawArgs ?? {});
   if (!args) return errorResult(deps, 400, "INVALID_ARGUMENT", "arguments must be an object");
   if (args.session_id !== undefined && typeof args.session_id !== "string") return errorResult(deps, 400, "INVALID_ARGUMENT", "session_id must be a string");
+  if (args.ack_token !== undefined && typeof args.ack_token !== "string") return errorResult(deps, 400, "INVALID_ARGUMENT", "ack_token must be a string");
   const rawSid = ctx.session_id ?? (typeof args.session_id === "string" ? args.session_id : undefined);
   if (rawSid !== undefined && !IDENT.test(rawSid)) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid session_id");
   const reqCtx: RequestContext = {

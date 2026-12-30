@@ -326,4 +326,59 @@ describe("M4 stale-hit regressions: inputs outside the hashed repo files", () =>
     expect((await ingest(repo, join(dirname(repo), repo.split("/").pop()!.toUpperCase(), ".tu"))).ok).toBe(1);
     expect(existsSync(join(repo, ".tu"))).toBe(false);
   }, 60_000);
+
+  test("R2 critic security & stale-hit regressions: symlinked case-variant repo, symlink/0777 parent, 0755/0666 perms, subdir eviction, empty opt, Phase-2 splice, relative CPATH & SDK __has_include", async () => {
+    const repo = mkRepo({ "a.cpp": "int f() { return 0; }\n" });
+    // 1. Symlink targeting uppercase spelling of repoRoot (APFS bypass)
+    const lnkRepo = join(mkTmp("bp-m4-symrepo-"), "lnk");
+    symlinkSync(join(dirname(repo), repo.split("/").pop()!.toUpperCase()), lnkRepo);
+    expect((await ingest(repo, join(lnkRepo, ".tu"))).hits).toBe(0);
+    expect(existsSync(join(repo, ".tu"))).toBe(false);
+
+    // 2. Symlinked ancestor and non-sticky 0777 parent refused before mkdirSync
+    const symTarget = mkTmp("bp-m4-symtgt-"), symParent = join(mkTmp("bp-m4-symp-"), "lnk");
+    symlinkSync(symTarget, symParent);
+    expect((await ingest(repo, join(symParent, "nested"))).hits).toBe(0);
+    expect(readdirSync(symTarget)).toEqual([]);
+    const wwParent = mkTmp("bp-m4-ww-");
+    chmodSync(wwParent, 0o777);
+    expect((await ingest(repo, join(wwParent, "tu"))).hits).toBe(0);
+    expect(existsSync(join(wwParent, "tu"))).toBe(false);
+
+    // 3. 0755 base dir and 0666 entry file rejected
+    const pCache = mkTmp("bp-m4-perm-");
+    expect((await ingest(repo, pCache)).misses).toBe(1);
+    const eFile = soleEntry(pCache, repo);
+    chmodSync(eFile, 0o666);
+    expect((await ingest(repo, pCache)).hits).toBe(0);
+    chmodSync(pCache, 0o755);
+    expect((await ingest(repo, pCache)).hits).toBe(0);
+
+    // 4. Subdirectory inside namespace dir does not abort 512-entry eviction
+    const evCache = mkTmp("bp-m4-ev-");
+    mkdirSync(nsDir(evCache, repo), { mode: 0o700 });
+    mkdirSync(join(nsDir(evCache, repo), "stray-subdir"), { mode: 0o700 });
+    for (let i = 0; i < 520; i++) { const p = join(nsDir(evCache, repo), `${i}.json`); writeFileSync(p, "{}"); utimesSync(p, 1000 + i, 1000 + i); }
+    await ingest(repo, evCache);
+    expect(entries(evCache, repo).filter((n) => n.endsWith(".json")).length).toBe(512);
+
+    // 5. Empty tuCacheDir: "" honors BP_TU_CACHE_DIR="off"
+    process.env.BP_TU_CACHE_DIR = "off";
+    expect((await ingest(repo, "")).hits).toBe(0);
+
+    // 6. Phase-2 line-spliced __has_include and __TIME__ are detected as volatile (never stale-cached)
+    const spliceRepo = mkRepo({ "a.cpp": ifdef("__has_\\\ninclude(<zzopt.h>)", "WithOpt", "NoOpt") }), extDir = mkTmp("bp-m4-sp-");
+    process.env.CPATH = extDir;
+    await expectNoStaleHit(spliceRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(extDir, "zzopt.h")), "WithOpt");
+    const timeRepo = mkRepo({ "a.cpp": "constexpr int t = (__TI\\\nME__[7] - '0') & 1;\nint f() { return t; }\n" }), tCache = mkTmp("bp-m4-tm-");
+    await ingest(timeRepo, tCache);
+    expect(entries(tCache, timeRepo)).toEqual([]);
+
+    // 7. SDK header using __has_include (AssertMacros.h) invalidates cleanly when CPATH dir gains AssertMacrosInternal.h
+    if (onDarwin && existsSync(sdkHeader("AssertMacros.h"))) {
+      const sdkRepo = mkRepo({ "a.cpp": "#include <AssertMacros.h>\n" + ifdef("defined(M_PI)", "ViaSdkHasInc", "NoSdkHasInc") }), sExt = mkTmp("bp-m4-sdk-");
+      process.env.CPATH = sExt;
+      await expectNoStaleHit(sdkRepo, "NoSdkHasInc", () => symlinkSync(sdkHeader("math.h"), join(sExt, "AssertMacrosInternal.h")), "ViaSdkHasInc");
+    }
+  }, 180_000);
 });

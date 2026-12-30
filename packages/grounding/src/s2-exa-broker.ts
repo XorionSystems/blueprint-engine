@@ -53,9 +53,9 @@ const NEGATION_PATTERNS: ReadonlyArray<RegExp> = [
 ];
 
 export function detectNegationBoundary(verbatimQuote: string, contextWindow: string): boolean {
-  const quoteClean = stripControlAndBidi(verbatimQuote).toLowerCase();
+  const quoteClean = stripControlAndBidi(verbatimQuote).normalize("NFKC").toLowerCase();
   if (quoteClean.trim().length === 0) return true;
-  const ctxClean = stripControlAndBidi(contextWindow).toLowerCase();
+  const ctxClean = stripControlAndBidi(contextWindow).normalize("NFKC").toLowerCase();
   const idx = ctxClean.indexOf(quoteClean);
   if (idx < 0) return true;
   const outside = ctxClean.slice(0, idx) + " " + ctxClean.slice(idx + quoteClean.length);

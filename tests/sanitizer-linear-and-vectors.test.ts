@@ -253,3 +253,30 @@ describe("M5/S4 bulk fact-index writer (live PG16)", () => {
     }
   });
 });
+
+describe("R2 critic redactor honesty regressions", () => {
+  test("redacts Rails/RFC Token quotes, ApiKey, multiline JSON cookies, hyphenated keys, bp_* idx-8+ tokens, phone-split tokens, and %2F URL passwords", () => {
+    const skPre = ["sk", "live"].join("_");
+    const mustRedact: Array<[string, string]> = [
+      ['Authorization: Token token="SUPERSECRET123456"', "SUPERSECRET123456"],
+      ['Authorization: Token "SUPERSECRET123456"', "SUPERSECRET123456"],
+      ["Authorization: ApiKey SUPERSECRET123456", "SUPERSECRET123456"],
+      ['{"cookie":\n  "session=SUPERSECRET123456"}', "SUPERSECRET123456"],
+      ["aws-secret-access-key: SUPERSECRET123456", "SUPERSECRET123456"],
+      ["secret-key: SUPERSECRET123456", "SUPERSECRET123456"],
+      ["x bp_tok_abcdefghA1234567 y", "abcdefghA1234567"],
+      ["x bp_tok_deadbeef-cafebabe-12345678 y", "cafebabe"],
+      ["bp_tok_0123456789deadbeef", "deadbeef"],
+      [`${skPre}_0123456789ABCDEFGHIJKLMN`, "ABCDEFGHIJKLMN"],
+      [`${skPre}_AB0123456789XYZSECRETKEY`, "XYZSECRETKEY"],
+      ["postgres://admin:p%2Fssword@db/app", "ssword"],
+      ["postgres://admin:p%252Fssword@db/app", "ssword"],
+    ];
+    for (const [input, forbidden] of mustRedact) {
+      const r = scrubLiteral(input);
+      expect(r.value, input).not.toContain(forbidden);
+      expect(r.scrubbed, input).toBeGreaterThanOrEqual(1);
+    }
+    expect(scrubLiteral("SELECT * FROM bp_ci_pipeline_runs")).toEqual({ value: "SELECT * FROM bp_ci_pipeline_runs", scrubbed: 0, truncated: 0 });
+  });
+});

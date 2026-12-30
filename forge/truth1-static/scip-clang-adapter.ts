@@ -271,7 +271,9 @@ export const DEFAULT_ALLOWED_SYSROOTS: readonly string[] = [
 const clangMetaCache = new Map<string, Promise<{ version: string; sysroots: string[] }>>();
 
 function getClangMeta(clang: string): Promise<{ version: string; sysroots: string[] }> {
-  let p = clangMetaCache.get(clang);
+  const bin = Bun.which(clang, { PATH: process.env.PATH ?? "" }) ?? clang, st = statSync(bin, { throwIfNoEntry: false });
+  const ck = `${bin}:${st ? `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}` : "missing"}`;
+  let p = clangMetaCache.get(ck);
   if (!p) {
     p = Promise.all([
       spawnIsolatedGroup(clang, ["--version"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }),
@@ -279,16 +281,16 @@ function getClangMeta(clang: string): Promise<{ version: string; sysroots: strin
       process.platform === "darwin" ? spawnIsolatedGroup("xcrun", ["--show-sdk-path"], { timeoutMs: 5_000, maxOutputBytes: 65_536 }) : Promise.resolve(null),
     ]).then(([v, r, s]) => {
       const meta = { version: v.stdout.split("\n")[0] ?? "", sysroots: [r.stdout.trim(), s?.stdout.trim() ?? ""].filter((x) => isAbsolute(x)) };
-      if (!meta.version) clangMetaCache.delete(clang);
+      if (!meta.version) clangMetaCache.delete(ck);
       return meta;
     });
-    clangMetaCache.set(clang, p);
+    clangMetaCache.set(ck, p);
   }
   return p;
 }
 
 /** POSIX left-to-right path resolution: expands symlinks BEFORE collapsing `..` (SUB-15). */
-function safeRealpath(p: string, cwd?: string): string {
+export function safeRealpath(p: string, cwd?: string): string {
   if (p.includes("\0")) return `\0UNSAFE:${p}`;
   const start = isAbsolute(p) ? "/" : cwd ? safeRealpath(cwd) : safeRealpath(process.cwd());
   if (start.startsWith("\0")) return start;
@@ -335,7 +337,7 @@ export function scrubClangStderr(stderr: string, projectRoot: string, allowedSys
   const okPath = (p: string) => { const r = safeRealpath(p, projectRoot); return isInsideRoot(r, realRoot) || realSys.some((s) => isInsideRoot(r, s)); };
   const out: string[] = [];
   for (const line of stderr.split("\n")) {
-    if (/^\s*\d*\s*\|.*$/.test(line) || /^\s*[\^~][\s^~]*$/.test(line)) continue;
+    if (/^\s*(?:\d+\s*)?\|/.test(line) || /^\s*[\^~][\s^~]*$/.test(line)) continue;
     const loc = /^(.+?):\d+(?::\d+)?:\s/.exec(line);
     if (loc && !okPath(loc[1]!)) { out.push("[REDACTED_HOST_PATH]: diagnostic redacted"); continue; }
     const incFrom = /^(In file included from\s+)(.+?):\d+(?::\d+)?:(.*)$/.exec(line);

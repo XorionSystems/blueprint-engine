@@ -16,7 +16,7 @@
 - `PgFactIndex.listAllNodes()` is removed. `getNode()` now delegates to `getNodesByIds()`.
 - Unchanged: confirmed-first RRF ranking, `FAIL_CLOSED_STATES`/tainted/retracted exclusion, repo fail-closed propagation to sub-symbols, the 7-stratum golden parity (BM25+graph Recall@10 0.8 / MRR 0.8 / Abstention F1 0.8571), and `WalSegmentWriter` never matching `s2-lex-wal`.
 - Changed semantics (bounded on purpose): `excluded_fail_closed`, `excluded_after_pin`, and per-node `FACT_INDEX_SKEW` (missing overlay row or `dep_closure_sha` mismatch) are now evaluated over the candidate set, not the whole corpus. The global watermark check still runs first on every search. Consequences:
-  - A fail-closed node that would have been a result (lexical or whole-token match) is still counted and still taints the session.
+  - A fail-closed node within the candidate cap (lexical, whole-token, or fetched graph neighbor) is counted and taints the session.
   - A fail-closed node that only *substring*-matches (e.g. query `lex` vs a retracted `s2-lexer`), and so could never have been a hit, no longer raises `FAIL_CLOSED_EXCLUDED`.
   - `SNAPSHOT_EXCLUDED` is set only when a post-pin node was a candidate. Post-pin nodes are still never returned.
   - Query tokens outside the `tsv` vocabulary (non-ASCII fragments such as `caf` from `café`, or parts of `a@b.com`) no longer match through the old full-scan fallback.

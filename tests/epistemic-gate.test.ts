@@ -74,19 +74,20 @@ describe("EpistemicTestVerdict classification (fail-closed)", () => {
     const root = fixture("flaky", body);
     const r = runGate(root, "p", false, root, true);
     expect([r.verdict, r.ok]).toEqual(["CONTRADICTORY_FLAKY", false]);
-    expect(r.fails).toContain('TEST_FLAKY: run1 {"pass":1,"fail":0,"skip":0,"todo":0,"expects":1} run2 {"pass":0,"fail":1,"skip":0,"todo":0,"expects":1}');
+    expect(r.fails).toContain('TEST_FLAKY: run1 {"exit":0,"pass":1,"fail":0,"skip":0,"todo":0,"expects":1} run2 {"exit":1,"pass":0,"fail":1,"skip":0,"todo":0,"expects":1}');
     const stable = fixture("stable", `test("a", () => expect(1).toBe(1));`);
     expect(runGate(stable, "p", false, stable, true).verdict).toBe("CERTIFIED_PASS");
   });
 });
 
+const lintTree = (name: string, src: string) => {
+  const root = join(scratch, `lint-${name}`);
+  mkdirSync(join(root, "packages/x/src"), { recursive: true });
+  writeFileSync(join(root, "packages/x/src/m.ts"), src);
+  return checkGlobalRegexStateLint(root);
+};
+
 describe("checkGlobalRegexStateLint", () => {
-  const lintTree = (name: string, src: string) => {
-    const root = join(scratch, `lint-${name}`);
-    mkdirSync(join(root, "packages/x/src"), { recursive: true });
-    writeFileSync(join(root, "packages/x/src/m.ts"), src);
-    return checkGlobalRegexStateLint(root);
-  };
 
   test("positive control: module-level /g regex .test()/.exec() without reset fails", () => {
     expect(lintTree("bad", "const R = /a/g;\nexport const f = (x: string) => R.test(x);\n")).toEqual(["GLOBAL_REGEX_STATEFUL_CALL: packages/x/src/m.ts:2 R.test("]);
@@ -133,5 +134,32 @@ describe("--receipt CTRF + extra.epistemic", () => {
     expect(head).toMatch(/^[0-9a-f]{40}$/);
     expect(typeof ep.git_dirty).toBe("boolean");
     expect(ep.fails).toEqual(r.status === 0 ? [] : expect.arrayContaining([expect.stringMatching(/^MISSING_REQUIRED_TOOL: /)]));
+  });
+
+  test("critic regressions: Run 2 exit=1 with matching JUnit is CONTRADICTORY_FLAKY, missing tool stays INCONCLUSIVE_UNKNOWN, lint & receipt edge cases", () => {
+    // 1. Run 2 exits non-zero while JUnit counts match Run 1 -> must NOT produce CERTIFIED_PASS
+    const f1 = fixture("flaky-exit1", `import { existsSync } from "node:fs"; const m = ${JSON.stringify(join(scratch, "f1.mark"))}; test("t", () => { expect(1).toBe(1); if (existsSync(m)) process.exitCode = 1; else writeFileSync(m, "1"); });`);
+    const r1 = runGate(f1, "p", false, f1, true);
+    expect([r1.ok, r1.verdict]).toEqual([false, "CONTRADICTORY_FLAKY"]);
+    expect((r1.observed.fail as number)).toBeGreaterThanOrEqual(1);
+
+    // 2. Missing required tool skips test execution and remains INCONCLUSIVE_UNKNOWN (never CERTIFIED_FAIL)
+    const f2 = fixture("missing-tool-fail", `test("t", () => { expect(1).toBe(2); });`, { requires_tools: ["bun", "nonexistent-tool-xyz-999"] });
+    const r2 = runGate(f2, "p", false, f2);
+    expect([r2.ok, r2.verdict]).toEqual([false, "INCONCLUSIVE_UNKNOWN"]);
+
+    // 3. Global regex lint: second call on same line, comment-fooled lookback, $R reset, and block comment before identifier
+    expect(lintTree("second-call", "const R = /a/g;\nexport const f = (a: string, b: string) => { R.lastIndex = 0; return R.test(a) || R.test(b); };\n")).toHaveLength(1);
+    expect(lintTree("comment-reset", "const R = /a/g;\nexport const f = (a: string) => {\n  // R.lastIndex = 0\n  return R.test(a);\n};\n")).toHaveLength(1);
+    expect(lintTree("dollar-reset", "const $R = /a/g;\nexport const f = (a: string) => { $R.lastIndex = 0; return $R.test(a); };\n")).toEqual([]);
+    expect(lintTree("block-comment", "const x = /* note */globalThis as unknown as { exec: () => void };\nexport const f = () => x.exec();\n")).toEqual([]);
+
+    // 4. --receipt rejects flag-as-value and creates missing parent directories
+    const badFlag = spawnSync("bun", ["governance/gate.ts", "--base-dir", REPO, "--subject", REPO, "--receipt", "--no-tests"], { cwd: REPO, encoding: "utf8" });
+    expect(badFlag.status).toBe(1);
+    const nested = join(scratch, "deep/sub/receipt.json");
+    const okNested = spawnSync("bun", ["governance/gate.ts", "--base-dir", REPO, "--subject", REPO, "--no-tests", "--receipt", nested], { cwd: REPO, encoding: "utf8" });
+    expect(okNested.status).toBe(0);
+    expect(JSON.parse(readFileSync(nested, "utf8")).reportFormat).toBe("CTRF");
   });
 });

@@ -212,5 +212,9 @@ describe("Sprint 2 S3+M3: candidate-scoped search, hoisted watermark, query_vect
     expect(bad.status).toBe(400);
     expect(bad.body).toContain("INVALID_ARGUMENT");
     expect(validateEnvelopeJson(bad.body).ok).toBe(true);
+    const badSnap = await runTool({ retriever }, "bp_search_contracts", { query: Q_EXACT, snapshot: { ...prePin, extra: 1 } });
+    expect(badSnap.status).toBe(400);
+    const badAck = await runTool({ retriever }, "bp_search_contracts", { query: Q_EXACT, ack_token: { bad: 1 } });
+    expect(badAck.status).toBe(400);
   });
 });

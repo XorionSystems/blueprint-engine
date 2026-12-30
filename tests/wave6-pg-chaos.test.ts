@@ -13,9 +13,9 @@ import type { IngestNodeInput } from "../packages/overlay/src/types.ts";
 
 const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
 const OVERLAY_PARSED = new URL(OVERLAY_URL);
-const OVERLAY_HOST = OVERLAY_PARSED.hostname || "127.0.0.1";
+const OVERLAY_HOST = (OVERLAY_PARSED.hostname || "127.0.0.1").replace(/^\[|\]$/g, "");
 const OVERLAY_PORT = Number(OVERLAY_PARSED.port || 5432);
-const OVERLAY_DB = OVERLAY_PARSED.pathname.replace(/^\//, "") || "bp_overlay";
+const OVERLAY_DB = decodeURIComponent(OVERLAY_PARSED.pathname.replace(/^\//, "")) || "bp_overlay";
 const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_fact_index";
 const PG_CONTAINER = process.env.BP_TEST_PG_CONTAINER ?? "bp-forge-pg-test";
 const REPO_ROOT = resolve(import.meta.dir, "..");

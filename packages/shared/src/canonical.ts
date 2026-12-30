@@ -58,12 +58,12 @@ export function canonicalJson(value: unknown): string {
  * and invisible Unicode Tag characters (U+E0000-U+E007F).
  */
 const ANSI_ESCAPE_RE = /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
-const BIDI_AND_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u061C\u180E\u200B-\u200F\u2028-\u202E\u2060\u2066-\u2069\uFE00-\uFE0F\uFEFF\u{E0000}-\u{E007F}]/gu;
+const BIDI_AND_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 export function stripControlAndBidi(text: string): string {
   if (!/[^\x20-\x7e\t\r\n]/.test(text)) return text;
   const noAnsi = text.includes("\x1b") ? text.replace(ANSI_ESCAPE_RE, "") : text;
-  return noAnsi.replace(BIDI_AND_CONTROL_RE, "");
+  return noAnsi.replace(/[\u2028\u2029]/g, " ").replace(BIDI_AND_CONTROL_RE, "");
 }
 
 export function hasBidiOrControl(text: string): boolean {
@@ -72,9 +72,9 @@ export function hasBidiOrControl(text: string): boolean {
   return ANSI_ESCAPE_RE.test(text) || BIDI_AND_CONTROL_RE.test(text);
 }
 
-const SECRET_TOK_RE = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}[A-Za-z0-9]*|AIza[0-9A-Za-z_-]{35,}|xox[baprs]-[A-Za-z0-9-]{10,}|bp_(?:git|mcp|ci|api|live|test)_[A-Za-z0-9_-]{12,}|(?:re|hf|npm|gsk|xai|exa)_[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
-const AUTH_URI_RE = /(?<![A-Za-z0-9+.-])((?:postgres(?:ql)?|mysql|mariadb|redis(?:s)?|mongodb(?:\+srv)?|amqps?|ftps?|sftp|ssh|smtps?|mssql|wss?|https?):\/\/)[^:@\s/]*:[^\s/]+@/gi;
-const BEARER_RE = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]{16,}/gi;
+const SECRET_TOK_RE = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}[A-Za-z0-9]*|AIza[0-9A-Za-z_-]{35,}|xox[baprs]-[A-Za-z0-9-]{10,}|bp_(?:git|mcp|ci|api|live|test)_[A-Za-z0-9_-]{12,}|(?:re|hf|npm|gsk|xai|exa)_(?=[A-Za-z0-9]{0,63}[0-9])[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-])|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+const AUTH_URI_RE = /(?<![A-Za-z0-9-])([a-z][a-z0-9+.-]{0,30}:\/\/)[^:@\s/]*:[^\s/]+@/gi;
+const BEARER_RE = /\b(?:[bB][eE][aA][rR][eE][rR][ \t]+(?=[A-Za-z0-9._~+/=-]{0,63}[0-9_~+/=-])[A-Za-z0-9._~+/=-]{16,}|(?:Bearer|BEARER)[ \t]+(?=[A-Za-z0-9._~+/=-]{0,63}[A-Z0-9_~+/=-])[A-Za-z0-9._~+/=-]{16,})/g;
 const KV_SECRET_RE = /(["']?(?:api[_-]?key|secret(?:_key)?|passwd|password|access[_-]?token|auth[_-]?token)["']?[ \t]*[:=][ \t]*["']?)([^\s"',;}{]{6,})(["']?)/gi;
 const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 const PHONE_RE = /(?<![0-9A-Za-z])(?:\+1[-. ]?)?(?:\(\d{3}\)|\d{3})[-. ]\d{3}[-. ]\d{4}(?![0-9A-Za-z])/g;

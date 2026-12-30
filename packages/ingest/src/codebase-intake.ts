@@ -2,11 +2,11 @@
  * Track 1 — codebase intake. Thin wrappers over real frontends via `spawnIsolatedGroup` (W3E-09)
  * and `Bun.which()` (SUB-10). Output is wall-clock independent.
  */
-import { closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
-import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, stripPch, type ClangExtraction, type CompileCommand } from "../../../forge/truth1-static/scip-clang-adapter.ts";
+import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, safeRealpath, stripPch, type ClangExtraction, type CompileCommand } from "../../../forge/truth1-static/scip-clang-adapter.ts";
 import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
@@ -116,44 +116,58 @@ function discoverInRepoIncludeDirs(tmpDir: string, tuRelPath: string): string[] 
 
 // ---- M4: repo-namespaced, content-addressed C++ TU cache (every failure falls open to a clang++ recompute) ----
 const TU_SCHEMA = "bp-tu-cache/1", TU_MAX_BYTES = 2 * 1024 * 1024, TU_MAX_ENTRIES = 512, TU_MAX_HEADERS = 256;
-const TU_ARRAYS = ["transitive_headers", "negative_dep_probes", "records", "header_records", "functions", "header_functions", "calls", "cache_line_warnings"] as const, TU_ENV = ["CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET", "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET", "DRIVERKIT_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "TOOLCHAINS", "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH", "GCC_EXEC_PREFIX"];
-const TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
+const TU_ARRAYS = ["transitive_headers", "negative_dep_probes", "records", "header_records", "functions", "header_functions", "calls", "cache_line_warnings"] as const, TU_ENV = ["CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH", "GCC_EXEC_PREFIX"];
+const TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__/, TU_TIME_RE = /__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
 const foldPath = (p: string) => p.normalize("NFC").toLowerCase(), statSig = (p: string) => { const st = statSync(p, { throwIfNoEntry: false }); return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "absent"; };
 function openTuCache(repoRoot: string, opt?: string): string | null {
   try {
-    const raw = (opt ?? process.env.BP_TU_CACHE_DIR)?.trim() || join(homedir(), ".cache", "blueprint-engine", "tu"), root = realpathSync(repoRoot), base = resolve(raw), dir = join(base, sha256Hex(root).slice(0, 24));
-    if (/^(?:0|off)$/i.test(raw) || confineResolvedPaths([base], root, []).ok || confineResolvedPaths([foldPath(base)], foldPath(root), []).ok) return null; // disabled, or repo-controlled location
-    return ([[base, 0o022], [dir, 0o077]] as const).every(([d, deny]) => {
-      const st = (mkdirSync(d, { recursive: true, mode: 0o700 }), lstatSync(d));
-      return st.isDirectory() && st.uid === process.getuid?.() && (st.mode & deny) === 0;
-    }) ? dir : null;
+    const picked = opt !== undefined && opt.trim() !== "" ? opt : process.env.BP_TU_CACHE_DIR;
+    const raw = picked?.trim() || join(homedir(), ".cache", "blueprint-engine", "tu"), root = realpathSync(repoRoot), rawBase = resolve(raw);
+    const resolvedBase = safeRealpath(rawBase), foldBase = foldPath(resolvedBase), foldRoot = foldPath(root);
+    if (/^(?:0|off)$/i.test(raw) || resolvedBase.startsWith("\0") || foldBase === foldRoot || foldBase.startsWith(`${foldRoot}/`) || confineResolvedPaths([rawBase], root, []).ok) return null;
+    const normBase = process.platform === "darwin" ? rawBase.replace(/^\/(?:var|tmp)(?=\/|$)/, (m) => `/private${m}`) : rawBase, dir = join(normBase, sha256Hex(root).slice(0, 24));
+    let cur = "/";
+    for (const seg of dir.split("/").filter(Boolean)) {
+      cur = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+      const isLeaf = cur === normBase || cur === dir, st = lstatSync(cur, { throwIfNoEntry: false });
+      if (st) { if (st.isSymbolicLink() || !st.isDirectory() || (!isLeaf && (st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0)) return null; }
+      else mkdirSync(cur, { mode: 0o700 });
+    }
+    return [normBase, dir].every((d) => { const st = lstatSync(d); return st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid?.() && (st.mode & 0o077) === 0; }) ? dir : null;
   } catch { return null; }
 }
-/** Over-approximates the include closure by basename, so any repo file an include could resolve to is hashed; null = uncacheable (too large, or reads state clang never reports). */
+/** Over-approximates the include closure by basename after C++ Phase-2 line splicing; null = uncacheable. */
 function tuClosure(file: string, files: Readonly<Record<string, string>>, byBase: ReadonlyMap<string, string[]>): string[] | null {
   const seen = new Set([file]);
-  for (const f of seen) if (TU_VOLATILE_RE.test(files[f]!)) return null; else for (const m of files[f]!.matchAll(TU_INC_RE)) for (const c of byBase.get(foldPath(basename(m[1]!))) ?? []) if (seen.add(c).size > TU_MAX_HEADERS + 1) return null;
+  for (const f of seen) {
+    const src = files[f]!.replace(/\\\r?\n/g, "");
+    if (TU_VOLATILE_RE.test(src)) return null;
+    for (const m of src.matchAll(TU_INC_RE)) for (const c of byBase.get(foldPath(basename(m[1]!))) ?? []) if (seen.add(c).size > TU_MAX_HEADERS + 1) return null;
+  }
   return [...seen].sort(cmpCodeUnit);
 }
 function readTuCache(dir: string, key: string): ClangExtraction | null {
   let fd = -1;
   try {
     fd = openSync(join(dir, `${key}.json`), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
-    const st = fstatSync(fd); if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || st.size > TU_MAX_BYTES) return null;
+    const st = fstatSync(fd); if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0 || st.size > TU_MAX_BYTES) return null;
     const buf = Buffer.alloc(st.size), n = readSync(fd, buf, 0, st.size, 0), e = JSON.parse(buf.toString("utf8", 0, n)), ex = e.extraction;
     return e.schema === TU_SCHEMA && e.key === key && e.sha256 === sha256Hex(canonicalJson([ex, e.external])) && ex.ok === true && ex.precision_tier === "COMPILER_EXACT" && TU_ARRAYS.every((k) => Array.isArray(ex[k])) && e.external.every(([p, sig]: [string, string]) => statSig(p) === sig) ? ex : null;
   } catch { return null; } finally { if (fd >= 0) closeSync(fd); }
 }
-/** Stores only if clang's own `-M` list proves every repo file it read is in the hashed closure; toolchain headers, and absent paths that would shadow them, are pinned by stat. */
+/** Stores only if clang's `-M` list proves every repo file is in the hashed closure; external deps & absent probes are pinned by stat. */
 function writeTuCache(dir: string, key: string, ex: ClangExtraction, deps: readonly string[], closure: readonly string[], realTmp: string): void {
   const tmpFile = join(dir, `.${key}.${crypto.randomUUID()}.tmp`), hashed = new Set(closure.map((p) => foldPath(`${realTmp}/${p}`)));
   try {
-    const external = [...deps.map((d) => resolve(realTmp, d)).filter((d) => !hashed.has(foldPath(realpathSync(d)))), ...ex.negative_dep_probes.filter((p) => isAbsolute(p))].map((d) => [d, statSig(d)] as const);
+    const extPaths = deps.map((d) => resolve(realTmp, d)).filter((d) => !hashed.has(foldPath(realpathSync(d))));
+    if (extPaths.some((p) => TU_TIME_RE.test(readFileSync(p, "utf8").replace(/\\\r?\n/g, "")))) return;
+    const external = [...extPaths, ...ex.negative_dep_probes.filter((p) => isAbsolute(p))].map((d) => [d, statSig(d)] as const);
     const body = JSON.stringify({ schema: TU_SCHEMA, key, sha256: sha256Hex(canonicalJson([ex, external])), external, extraction: ex });
     if (external.some(([d, sig]) => sig !== "absent" && realpathSync(d).startsWith(realTmp + "/")) || Buffer.byteLength(body) > TU_MAX_BYTES) return;
     const fd = openSync(tmpFile, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, 0o600); try { fchmodSync(fd, 0o600); writeFileSync(fd, body); } finally { closeSync(fd); }
     renameSync(tmpFile, join(dir, `${key}.json`));
-    for (const e of readdirSync(dir).map((n) => ({ p: join(dir, n), t: lstatSync(join(dir, n)).mtimeMs })).sort((x, y) => y.t - x.t).slice(TU_MAX_ENTRIES)) rmSync(e.p, { force: true });
+    const entries = readdirSync(dir).filter((n) => n.endsWith(".json")).flatMap((n) => { try { const p = join(dir, n), st = lstatSync(p); return st.isFile() ? [{ p, t: st.mtimeMs }] : []; } catch { return []; } });
+    for (const e of entries.sort((x, y) => y.t - x.t).slice(TU_MAX_ENTRIES)) { try { rmSync(e.p, { force: true }); } catch { /* concurrent eviction */ } }
   } catch { try { rmSync(tmpFile, { force: true }); } catch { /* best-effort cleanup */ } }
 }
 
@@ -237,7 +251,8 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
             const tuOpts = ce ? extractCompdbTuOpts(ce, repoRoot, tmp) : { std: undefined, includeDirs: [], defines: [] };
             const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
             const deps = cacheDir ? tuClosure(f.path, transitiveFiles, byBase) : null;
-            const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), existsSync(d)]), local_dir: existsSync("/usr/local/include"), env: TU_ENV.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").map((d) => existsSync(d))]) })); // `tree`: an added file can shadow an include or flip __has_include
+            const envKeys = [...new Set([...TU_ENV, ...Object.keys(process.env).filter((k) => k.endsWith("_DEPLOYMENT_TARGET"))])].sort(cmpCodeUnit);
+            const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), d.startsWith(tmp) ? existsSync(d) : statSig(d)]), local_dir: statSig("/usr/local/include"), env: envKeys.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").filter(Boolean).map((d) => statSig(resolve(realTmp, d)))]) }));
             const hit = key ? readTuCache(cacheDir!, key) : null; if (hit) { hits++; results[i] = { file: f.path, extraction: hit }; continue; }
             const { dep_files, ...raw } = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs });
             const { extraction } = (results[i] = { file: f.path, extraction: JSON.parse(relTmp(JSON.stringify(raw))) as ClangExtraction });

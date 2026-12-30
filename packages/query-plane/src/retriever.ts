@@ -165,7 +165,7 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq, repoSeqs: await this.overlay.getRepoMaxSeqs() });
     if (!wm.ok) return wm;
 
-    const limit = opts.limit ?? 10, budget = Math.max(limit * 5, 50);
+    const limit = opts.limit !== undefined && Number.isFinite(opts.limit) ? Math.max(1, Math.floor(opts.limit)) : 10, budget = Math.max(limit * 5, 50);
     const qTokens = [...new Set(tokenize(query))];
     const [lexRaw, exactFacts] = await Promise.all([this.factIndex.searchLexical(query, budget), this.factIndex.findExactIdentifierNodes(qTokens, budget * 4)]);
     const ovMap = new Map<string, OverlayNode>(), visibleFacts = new Map<string, FactNodeRecord>();
@@ -190,11 +190,10 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     const skew = await admit([...exactFacts, ...(await this.factIndex.getNodesByIds(lexRaw.map((h) => h.logical_node_id).filter((id) => !exactIds.has(id))))]);
     if (skew) return skew;
 
-    const lexMatchedSet = new Set(lexRaw.map((h) => h.logical_node_id));
-    let excluded = 0;
+    const lexMatchedSet = new Set(lexRaw.map((h) => h.logical_node_id)), excludedIds = new Set<string>();
     for (const [id, f] of visibleFacts) {
       const hay = `${f.logical_node_id} ${f.symbol_name} ${f.summary_text}`.toLowerCase();
-      if (FAIL_CLOSED_STATES.has(ovMap.get(id)!.state) && (lexMatchedSet.has(id) || qTokens.some((t) => hay.includes(t)))) excluded++;
+      if (FAIL_CLOSED_STATES.has(ovMap.get(id)!.state) && (lexMatchedSet.has(id) || qTokens.some((t) => hay.includes(t)))) excludedIds.add(id);
     }
 
     const lexScored: Array<{ id: string; s: number }> = [];
@@ -217,7 +216,8 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     const neighbors = await this.factIndex.semanticNeighbors(lexIds.slice(0, 5), 2, budget * 4);
     const nSkew = await admit(await this.factIndex.getNodesByIds(neighbors.map((n) => n.node_id).filter((id) => !ovMap.has(id))));
     if (nSkew) return nSkew;
-    const graphIds = neighbors.filter((n) => visibleFacts.has(n.node_id) && !FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)).map((n) => n.node_id);
+    for (const n of neighbors) if (visibleFacts.has(n.node_id) && FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)) excludedIds.add(n.node_id);
+    const excluded = excludedIds.size, graphIds = neighbors.filter((n) => visibleFacts.has(n.node_id) && !FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)).map((n) => n.node_id);
 
     const fused = reciprocalRankFusion([lexIds, graphIds]);
     const rankOf = (ids: string[], id: string) => { const i = ids.indexOf(id); return i < 0 ? null : i + 1; };
