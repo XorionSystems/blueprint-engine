@@ -183,7 +183,7 @@ export class PgFactIndex {
         VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${node.file_path}, ${node.symbol_name},
                 ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${node.summary_text}, ${JSON.stringify(node.handles)}::jsonb, ${node.embedding ?? null})
         ON CONFLICT (logical_node_id) DO UPDATE SET
-          snapshot_id = EXCLUDED.snapshot_id, git_commit_sha = EXCLUDED.git_commit_sha, file_path = EXCLUDED.file_path,
+          snapshot_id = EXCLUDED.snapshot_id, repo_id = EXCLUDED.repo_id, git_commit_sha = EXCLUDED.git_commit_sha, file_path = EXCLUDED.file_path,
           symbol_name = EXCLUDED.symbol_name, dep_closure_sha = EXCLUDED.dep_closure_sha, ir_schema_version = EXCLUDED.ir_schema_version,
           canonical_sha256 = EXCLUDED.canonical_sha256, summary_text = EXCLUDED.summary_text, handles_json = EXCLUDED.handles_json, embedding = EXCLUDED.embedding
       `;
@@ -192,6 +192,49 @@ export class PgFactIndex {
                  VALUES (${e.from_node_id}, ${e.to_node_id}, ${e.edge_kind}, ${e.precision_tier}) ON CONFLICT DO NOTHING`;
       }
     });
+  }
+
+  async upsertSnapshotBatch(
+    snap: { snapshot_id: string; repo_id: string; git_commit_sha: string; tree_sha: string; overlay_cursor?: OverlayCursor },
+    nodes: FactSnapshotInput["nodes"],
+    edges: FactSnapshotInput["edges"] = [],
+  ): Promise<{ nodes: number; edges: number }> {
+    let insertedEdges = 0;
+    await this.sql.begin(async (tx) => {
+      await tx`
+        INSERT INTO fact_snapshots (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq)
+        VALUES (${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${snap.tree_sha},
+                ${snap.overlay_cursor?.overlay_epoch_uuid ?? null}::uuid, ${snap.overlay_cursor?.logical_seq ?? 0})
+        ON CONFLICT (snapshot_id) DO UPDATE SET
+          overlay_epoch_uuid = COALESCE(EXCLUDED.overlay_epoch_uuid, fact_snapshots.overlay_epoch_uuid),
+          synced_logical_seq = CASE
+            WHEN EXCLUDED.overlay_epoch_uuid IS NOT NULL AND fact_snapshots.overlay_epoch_uuid IS DISTINCT FROM EXCLUDED.overlay_epoch_uuid
+              THEN EXCLUDED.synced_logical_seq
+            ELSE GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq)
+          END
+      `;
+      for (const node of nodes) {
+        await tx`
+          INSERT INTO fact_nodes (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
+          VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${node.file_path}, ${node.symbol_name},
+                  ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${node.summary_text}, ${JSON.stringify(node.handles)}::jsonb, ${node.embedding ?? null})
+          ON CONFLICT (logical_node_id) DO UPDATE SET
+            snapshot_id = EXCLUDED.snapshot_id, repo_id = EXCLUDED.repo_id, git_commit_sha = EXCLUDED.git_commit_sha, file_path = EXCLUDED.file_path,
+            symbol_name = EXCLUDED.symbol_name, dep_closure_sha = EXCLUDED.dep_closure_sha, ir_schema_version = EXCLUDED.ir_schema_version,
+            canonical_sha256 = EXCLUDED.canonical_sha256, summary_text = EXCLUDED.summary_text, handles_json = EXCLUDED.handles_json, embedding = EXCLUDED.embedding
+        `;
+      }
+      const keepIds = nodes.map((n) => n.logical_node_id);
+      await tx`DELETE FROM fact_nodes WHERE repo_id = ${snap.repo_id} AND NOT (logical_node_id = ANY(${keepIds}::text[]))`;
+      await tx`DELETE FROM fact_edges WHERE from_node_id IN (SELECT logical_node_id FROM fact_nodes WHERE repo_id = ${snap.repo_id})`;
+      await tx`DELETE FROM fact_snapshots WHERE repo_id = ${snap.repo_id} AND snapshot_id <> ${snap.snapshot_id}`;
+      for (const e of edges) {
+        const ins = (await tx`INSERT INTO fact_edges (from_node_id, to_node_id, edge_kind, precision_tier)
+                 VALUES (${e.from_node_id}, ${e.to_node_id}, ${e.edge_kind}, ${e.precision_tier}) ON CONFLICT DO NOTHING RETURNING from_node_id`) as Array<{ from_node_id: string }>;
+        insertedEdges += ins.length;
+      }
+    });
+    return { nodes: nodes.length, edges: insertedEdges };
   }
 
   async getWatermark(): Promise<OverlayCursor | null> {
@@ -205,7 +248,7 @@ export class PgFactIndex {
   async verifyWatermark(
     expectedCursor: OverlayCursor,
     expectedClosures?: Readonly<Record<string, string>>,
-    opts: { maxOverlaySeq?: number } = {},
+    opts: { maxOverlaySeq?: number; repoSeqs?: ReadonlyMap<string, number> } = {},
   ): Promise<{ ok: true } | { ok: false; code: "FACT_INDEX_SKEW"; detail: string }> {
     const agg = (await this.sql`
       SELECT
@@ -218,20 +261,20 @@ export class PgFactIndex {
     `) as Array<{ total_cnt: number; null_ep_cnt: number; wrong_ep_cnt: number; min_seq: string | number | null; max_seq: string | number | null }>;
     const a = agg[0]!;
     if (Number(a.total_cnt) > 0) {
-      if (Number(a.null_ep_cnt) > 0) {
-        return { ok: false, code: "FACT_INDEX_SKEW", detail: "fact_snapshots present without overlay_epoch_uuid watermark" };
-      }
-      if (Number(a.wrong_ep_cnt) > 0) {
-        return { ok: false, code: "FACT_INDEX_SKEW", detail: `epoch mismatch across ${a.wrong_ep_cnt} fact_snapshots row(s)` };
-      }
-      const minSeq = Number(a.min_seq ?? 0);
-      const maxSeq = Number(a.max_seq ?? 0);
-      const maxAllowed = opts.maxOverlaySeq ?? expectedCursor.logical_seq;
-      if (minSeq < expectedCursor.logical_seq) {
-        return { ok: false, code: "FACT_INDEX_SKEW", detail: `index lag: min_synced_seq=${minSeq} < overlay_seq=${expectedCursor.logical_seq}` };
-      }
-      if (maxSeq > maxAllowed) {
-        return { ok: false, code: "FACT_INDEX_SKEW", detail: `index ahead of overlay: max_synced_seq=${maxSeq} > overlay_seq=${maxAllowed}` };
+      if (Number(a.null_ep_cnt) > 0) return { ok: false, code: "FACT_INDEX_SKEW", detail: "fact_snapshots present without overlay_epoch_uuid watermark" };
+      if (Number(a.wrong_ep_cnt) > 0) return { ok: false, code: "FACT_INDEX_SKEW", detail: `epoch mismatch across ${a.wrong_ep_cnt} fact_snapshots row(s)` };
+      const minSeq = Number(a.min_seq ?? 0), maxSeq = Number(a.max_seq ?? 0), maxAllowed = opts.maxOverlaySeq ?? expectedCursor.logical_seq;
+      if (maxSeq < expectedCursor.logical_seq) return { ok: false, code: "FACT_INDEX_SKEW", detail: `index lag: max_synced_seq=${maxSeq} < overlay_seq=${expectedCursor.logical_seq}` };
+      if (maxSeq > maxAllowed) return { ok: false, code: "FACT_INDEX_SKEW", detail: `index ahead of overlay: max_synced_seq=${maxSeq} > overlay_seq=${maxAllowed}` };
+      if (!opts.repoSeqs) {
+        if (minSeq < expectedCursor.logical_seq) return { ok: false, code: "FACT_INDEX_SKEW", detail: `index lag: min_synced_seq=${minSeq} < overlay_seq=${expectedCursor.logical_seq}` };
+      } else {
+        const byRepo = (await this.sql`SELECT repo_id, MIN(synced_logical_seq) AS min_seq, MAX(synced_logical_seq) AS max_seq FROM fact_snapshots GROUP BY repo_id`) as Array<{ repo_id: string; min_seq: string | number; max_seq: string | number }>;
+        for (const r of byRepo) {
+          const rMin = Number(r.min_seq), rMax = Number(r.max_seq);
+          const reqSeq = Math.min(opts.repoSeqs.get(r.repo_id) ?? expectedCursor.logical_seq, expectedCursor.logical_seq);
+          if (rMin < rMax || rMin < reqSeq) return { ok: false, code: "FACT_INDEX_SKEW", detail: `repo ${r.repo_id} lag: min_synced_seq=${rMin} < required=${reqSeq}` };
+        }
       }
     }
     if (expectedClosures && Object.keys(expectedClosures).length > 0) {

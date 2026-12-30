@@ -1,19 +1,7 @@
 import type { SQL } from "bun";
 import { createPgPool } from "../../shared/src/pg-pool.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
-import type {
-  CrossPlaneCasRequest,
-  IngestNodeInput,
-  IsolationTier,
-  LeaseLevel,
-  NodeVerdict,
-  NonOmittableRisk,
-  OverlayCursor,
-  OverlayNode,
-  RiskTier,
-  TrustState,
-  VerificationLease,
-} from "./types.ts";
+import type { CrossPlaneCasRequest, IngestNodeInput, IsolationTier, LeaseLevel, NodeVerdict, NonOmittableRisk, OverlayCursor, OverlayNode, RiskTier, TrustState, VerificationLease } from "./types.ts";
 import { FAIL_CLOSED_STATES } from "./types.ts";
 
 export interface RuntimeDriftInput {
@@ -107,6 +95,8 @@ export class PgOverlayStore {
   }
 
   private async bumpEpochTx(tx: SQL): Promise<{ epUuid: string; seq: number }> {
+    const ep = await this.readEpochFenceTx(tx, " FOR UPDATE");
+    if (isFenceBad(ep)) throw new Error("STALE_EPOCH: restore timeline/db_oid changed; rotateEpoch() required");
     const r = (await tx`
       UPDATE overlay_epoch SET logical_seq = logical_seq + 1, updated_at = clock_timestamp()
       WHERE id = 1 RETURNING overlay_epoch_uuid::text AS ep, logical_seq
@@ -114,11 +104,11 @@ export class PgOverlayStore {
     return { epUuid: r[0]!.ep, seq: Number(r[0]!.logical_seq) };
   }
 
-  private async readEpochFenceTx(tx: SQL, forUpdate = false): Promise<EpochFenceRow> {
+  private async readEpochFenceTx(tx: SQL, lock: "" | " FOR SHARE" | " FOR UPDATE" = ""): Promise<EpochFenceRow> {
     const q = `SELECT overlay_epoch_uuid::text AS overlay_epoch_uuid, logical_seq, pg_timeline_id, db_oid::text AS db_oid,
       public.bp_timeline_id() AS live_timeline_id,
       (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS live_db_oid
-      FROM overlay_epoch WHERE id = 1${forUpdate ? " FOR UPDATE" : ""}`;
+      FROM overlay_epoch WHERE id = 1${lock}`;
     const rows = (await tx.unsafe(q)) as EpochFenceRow[];
     if (rows.length === 0) throw new Error("OVERLAY_EPOCH_NOT_INITIALIZED");
     return rows[0]!;
@@ -242,6 +232,23 @@ export class PgOverlayStore {
     const rows = (await this.sql`SELECT * FROM v_node_verdict WHERE logical_node_id = ANY(${[...logicalNodeIds]}::text[])`) as VerdictNodeRow[];
     for (const r of rows) out.set(r.logical_node_id, mapVerdictRow(r));
     return out;
+  }
+
+  async getRetractedOutputShas(shas: ReadonlyArray<string>): Promise<Set<string>> {
+    const uniq = [...new Set(shas.filter(Boolean))];
+    if (uniq.length === 0) return new Set();
+    const subjects = uniq.map((s) => `retracted_output:${s}`);
+    const rows = (await this.sql`
+      SELECT retracted_output_sha256 AS sha FROM bp_overlay_nodes WHERE retracted_output_sha256 = ANY(${uniq}::text[])
+      UNION
+      SELECT substring(subject_id FROM 18) AS sha FROM bp_ledger WHERE kind = 'AUDIT' AND state = 'TAINTED' AND subject_id = ANY(${subjects}::text[])
+    `) as Array<{ sha: string }>;
+    return new Set(rows.map((r) => r.sha));
+  }
+
+  async getRepoMaxSeqs(): Promise<Map<string, number>> {
+    const rows = (await this.sql`SELECT repo_id, MAX(overlay_seq) AS max_seq FROM bp_overlay_nodes GROUP BY repo_id`) as Array<{ repo_id: string; max_seq: string | number }>;
+    return new Map(rows.map((r) => [r.repo_id, Number(r.max_seq)]));
   }
 
   async attachLease(
@@ -384,6 +391,26 @@ export class PgOverlayStore {
     return this.sql.begin(async (tx) => this.ingestNodeTx(tx, input, actorId));
   }
 
+  /** Atomic batch ingest + optional Truth 2 drift transition returning the resulting live cursor from the same transaction. */
+  async ingestBatchWithDrift(nodes: ReadonlyArray<IngestNodeInput>, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string): Promise<OverlayCursor> {
+    return this.sql.begin(async (tx) => {
+      let lastSeq = 0;
+      for (const n of nodes) lastSeq = (await this.ingestNodeTx(tx, n, actorId)).overlay_seq;
+      for (const n of nodes) {
+        for (const dep of n.deps) {
+          await tx`INSERT INTO bp_overlay_edges (from_node_id, to_node_id, kind, precision_tier, created_seq)
+                   SELECT ${n.logical_node_id}, ${dep.to_node_id}, 'DEPENDS_ON'::edge_kind, ${dep.precision}, ${lastSeq}
+                   WHERE EXISTS (SELECT 1 FROM bp_overlay_nodes WHERE logical_node_id = ${dep.to_node_id}) ON CONFLICT DO NOTHING`;
+        }
+      }
+      if (driftEvents.length > 0) {
+        for (const n of nodes) lastSeq = (await this.recordRuntimeDriftTx(tx, n.logical_node_id, driftEvents, actorId)).overlay_seq;
+      }
+      const ep = await this.readEpochFenceTx(tx);
+      return { overlay_epoch_uuid: ep.overlay_epoch_uuid, logical_seq: Math.max(lastSeq, Number(ep.logical_seq)) };
+    });
+  }
+
   private async ingestNodeTx(tx: SQL, input: IngestNodeInput, actorId: string): Promise<OverlayNode> {
     const { epUuid, seq } = await this.bumpEpochTx(tx);
     const prevRows = (await tx`SELECT state, canonical_sha256, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${input.logical_node_id} FOR UPDATE`) as Array<{
@@ -489,31 +516,31 @@ export class PgOverlayStore {
       if (!existing) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
       return existing;
     }
-    return this.sql.begin(async (tx) => {
-      const { epUuid, seq } = await this.bumpEpochTx(tx);
-      const curRows = (await tx`SELECT state, drift_flags FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{
-        state: TrustState; drift_flags: string[] | null;
-      }>;
-      if (curRows.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
-      const cur = curRows[0]!;
-      const mergedFlags = [...new Set([...(cur.drift_flags ?? []), ...driftEvents.map((e) => e.kind)])].sort(cmpCodeUnit);
-      const hasHigh = driftEvents.some((e) => e.severity === "HIGH");
-      let nextState = cur.state;
-      if (hasHigh && (cur.state === "FRESH" || cur.state === "SUSPECTED" || cur.state === "PENDING_SUPERSESSION")) nextState = "DISPUTED";
-      else if (!hasHigh && cur.state === "FRESH") nextState = "SUSPECTED";
-      await tx`UPDATE bp_overlay_nodes SET state = ${nextState}::trust_state, drift_flags = ${mergedFlags}, overlay_seq = ${seq} WHERE logical_node_id = ${logicalNodeId}`;
-      await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
-               VALUES (${seq}, ${epUuid}::uuid, 'RUNTIME_DRIFT', ${logicalNodeId}, ${actorId}, ${JSON.stringify({ next_state: nextState, events: driftEvents })}::jsonb)`;
-      const viewRows = (await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as VerdictNodeRow[];
-      return mapVerdictRow(viewRows[0]!);
-    });
+    return this.sql.begin(async (tx) => this.recordRuntimeDriftTx(tx, logicalNodeId, driftEvents, actorId));
+  }
+
+  private async recordRuntimeDriftTx(tx: SQL, logicalNodeId: string, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string): Promise<OverlayNode> {
+    const { epUuid, seq } = await this.bumpEpochTx(tx);
+    const curRows = (await tx`SELECT state, drift_flags FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{ state: TrustState; drift_flags: string[] | null }>;
+    if (curRows.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
+    const cur = curRows[0]!;
+    const mergedFlags = [...new Set([...(cur.drift_flags ?? []), ...driftEvents.map((e) => e.kind)])].sort(cmpCodeUnit);
+    const hasHigh = driftEvents.some((e) => e.severity === "HIGH");
+    let nextState = cur.state;
+    if (hasHigh && (cur.state === "FRESH" || cur.state === "SUSPECTED" || cur.state === "PENDING_SUPERSESSION")) nextState = "DISPUTED";
+    else if (!hasHigh && cur.state === "FRESH") nextState = "SUSPECTED";
+    await tx`UPDATE bp_overlay_nodes SET state = ${nextState}::trust_state, drift_flags = ${mergedFlags}, overlay_seq = ${seq} WHERE logical_node_id = ${logicalNodeId}`;
+    await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
+             VALUES (${seq}, ${epUuid}::uuid, 'RUNTIME_DRIFT', ${logicalNodeId}, ${actorId}, ${JSON.stringify({ next_state: nextState, events: driftEvents })}::jsonb)`;
+    const viewRows = (await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as VerdictNodeRow[];
+    return mapVerdictRow(viewRows[0]!);
   }
 
   async commitWithCrossPlaneCas(
     req: CrossPlaneCasRequest,
   ): Promise<{ ok: true; node: OverlayNode; cursor: OverlayCursor } | { ok: false; code: string; detail: string }> {
     return this.sql.begin(async (tx) => {
-      const ep = await this.readEpochFenceTx(tx, true);
+      const ep = await this.readEpochFenceTx(tx, " FOR UPDATE");
       if (isFenceBad(ep)) return { ok: false as const, code: "STALE_EPOCH", detail: "restore timeline/db_oid changed; rotateEpoch() required" };
       const curSeq = Number(ep.logical_seq);
       if (req.expected_cursor.overlay_epoch_uuid !== ep.overlay_epoch_uuid) {
@@ -540,11 +567,13 @@ export class PgOverlayStore {
   }
 
   async retractError(logicalNodeId: string, actorId: string, replacementNodeId: string | null = null): Promise<string[]> {
+    if (replacementNodeId !== null && (!replacementNodeId.trim() || replacementNodeId === logicalNodeId)) throw new Error(`CANNOT_SELF_REPLACE: ${logicalNodeId}`);
     return this.sql.begin(async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(732003)`;
       const { epUuid, seq } = await this.bumpEpochTx(tx);
-      const target = (await tx`SELECT logical_node_id, canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{ logical_node_id: string; canonical_sha256: string }>;
+      const target = (await tx`SELECT logical_node_id, state, canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{ logical_node_id: string; state: TrustState; canonical_sha256: string }>;
       if (target.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
+      if (target[0]!.state === "RETRACTED_NO_REPLACEMENT" && replacementNodeId !== null) throw new Error(`CANNOT_DOWNGRADE_RETRACTED_NODE: ${logicalNodeId}`);
       const nextState: TrustState = replacementNodeId !== null ? "STALE" : "RETRACTED_NO_REPLACEMENT";
       await tx`
         UPDATE bp_overlay_nodes
@@ -611,7 +640,8 @@ export class PgOverlayStore {
     if (!params.shown_order || params.shown_order.length === 0) throw new Error("SHOWN_ORDER_REQUIRED");
     if (!params.author_model_family?.trim()) throw new Error("AUTHOR_MODEL_FAMILY_REQUIRED");
     return this.sql.begin(async (tx) => {
-      await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR SHARE`;
+      const ep = await this.readEpochFenceTx(tx, " FOR SHARE");
+      if (isFenceBad(ep)) throw new Error("STALE_EPOCH: restore timeline/db_oid changed; rotateEpoch() required");
       await this.assertContractEligibleTx(tx, params.approved_contract_sha256);
       // Automatically bind EVERY live DEPENDS_ON dependency SHA from bp_overlay_edges so callers cannot omit dep bindings.
       const graphDeps = (await tx`
@@ -662,7 +692,8 @@ export class PgOverlayStore {
     worst_downside_ack?: boolean;
   }): Promise<{ pause_status: string; receipt_id: string }> {
     return this.sql.begin(async (tx) => {
-      await tx`SELECT logical_seq FROM overlay_epoch WHERE id = 1 FOR UPDATE`;
+      const ep = await this.readEpochFenceTx(tx, " FOR UPDATE");
+      if (isFenceBad(ep)) throw new Error("STALE_EPOCH: restore timeline/db_oid changed; rotateEpoch() required");
       const pending = (await tx`
         SELECT approved_ir_schema_version, approved_contract_sha256, risk, render_sha256, shown_order, expected_dep_shas_json, author_model_family
         FROM approval_pauses WHERE decision_id = ${params.decision_id} AND status = 'PENDING' FOR UPDATE
@@ -735,26 +766,23 @@ export class PgOverlayStore {
       if (isFenceBad(ep) || ep.overlay_epoch_uuid !== params.base_cursor.overlay_epoch_uuid) {
         return { ok: false as const, code: "STALE_EPOCH", conflicts: [{ kind: "STALE_EPOCH", node_id: "__epoch__", via: "overlay_epoch" }] };
       }
-      const conflicts: Array<{ kind: string; node_id: string; via: string }> = [];
-      const bWrites = new Set(params.branch_b.write_set);
-      for (const w of params.branch_a.write_set) {
-        if (bWrites.has(w)) conflicts.push({ kind: "WRITE_WRITE", node_id: w, via: `${params.branch_a.name}<->${params.branch_b.name}` });
+      const curSeq = Number(ep.logical_seq);
+      if (!Number.isSafeInteger(params.base_cursor.logical_seq) || params.base_cursor.logical_seq < 0 || !Number.isSafeInteger(curSeq) || params.base_cursor.logical_seq > curSeq) {
+        return { ok: false as const, code: "FUTURE_CURSOR", conflicts: [{ kind: "FUTURE_CURSOR", node_id: "__epoch__", via: "overlay_epoch" }] };
       }
+      const conflicts: Array<{ kind: string; node_id: string; via: string }> = [];
+      const aWrites = new Set(params.branch_a.write_set), bWrites = new Set(params.branch_b.write_set);
+      for (const w of params.branch_a.write_set) if (bWrites.has(w)) conflicts.push({ kind: "WRITE_WRITE", node_id: w, via: `${params.branch_a.name}<->${params.branch_b.name}` });
       const impactedOf = async (writes: ReadonlyArray<string>): Promise<Set<string>> => {
         if (writes.length === 0) return new Set();
-        const rows = (await tx`
-          WITH RECURSIVE impacted(node_id) AS (
-            SELECT unnest(${[...writes]}::text[])
-            UNION
-            SELECT e.from_node_id FROM bp_overlay_edges e JOIN impacted i ON e.to_node_id = i.node_id WHERE e.kind = 'DEPENDS_ON'
-          )
-          SELECT node_id FROM impacted
-        `) as Array<{ node_id: string }>;
+        const rows = (await tx`WITH RECURSIVE impacted(node_id) AS (SELECT unnest(${[...writes]}::text[]) UNION SELECT e.from_node_id FROM bp_overlay_edges e JOIN impacted i ON e.to_node_id = i.node_id WHERE e.kind = 'DEPENDS_ON') SELECT node_id FROM impacted`) as Array<{ node_id: string }>;
         return new Set(rows.map((r) => r.node_id));
       };
       const [impactA, impactB] = await Promise.all([impactedOf(params.branch_a.write_set), impactedOf(params.branch_b.write_set)]);
       for (const r of params.branch_b.read_set) if (impactA.has(r)) conflicts.push({ kind: "SEMANTIC_RW_CONFLICT", node_id: r, via: `${params.branch_a.name}->${params.branch_b.name}` });
       for (const r of params.branch_a.read_set) if (impactB.has(r)) conflicts.push({ kind: "SEMANTIC_RW_CONFLICT", node_id: r, via: `${params.branch_b.name}->${params.branch_a.name}` });
+      for (const w of params.branch_b.write_set) if (!aWrites.has(w) && impactA.has(w)) conflicts.push({ kind: "SEMANTIC_WW_CONFLICT", node_id: w, via: `${params.branch_a.name}->${params.branch_b.name}` });
+      for (const w of params.branch_a.write_set) if (!bWrites.has(w) && impactB.has(w)) conflicts.push({ kind: "SEMANTIC_WW_CONFLICT", node_id: w, via: `${params.branch_b.name}->${params.branch_a.name}` });
       if (conflicts.length > 0) {
         conflicts.sort((x, y) => cmpCodeUnit(`${x.kind}|${x.node_id}|${x.via}`, `${y.kind}|${y.node_id}|${y.via}`));
         return { ok: false as const, code: "SEMANTIC_MERGE_CONFLICT", conflicts };

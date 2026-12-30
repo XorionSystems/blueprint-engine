@@ -33,7 +33,7 @@ export interface RedactionReport {
   secret_patterns_scrubbed: number;
 }
 
-const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
+export const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
   "HTTP_CALL",
   "SQL_QUERY",
   "SYSCALL_IO",
@@ -85,9 +85,9 @@ export function scrubLiteral(raw: string): { value: string; scrubbed: number } {
 
 /** Normalize dynamic URLs/paths to structural route shapes (strips query strings, userinfo, UUIDs, numbers). */
 export function normalizeTargetShape(raw: string): { shape: string; scrubbed: number } {
-  const withoutQuery = raw.split("?")[0]!.split("#")[0]!;
-  const s1 = scrubLiteral(withoutQuery);
-  const shape = s1.value
+  const s1 = scrubLiteral(raw);
+  const withoutQuery = s1.value.split("?")[0]!.split("#")[0]!;
+  const shape = withoutQuery
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ":uuid")
     .replace(/\/\d+(?=\/|$)/g, "/:id")
     .replace(/\b\d{4,}\b/g, ":num")

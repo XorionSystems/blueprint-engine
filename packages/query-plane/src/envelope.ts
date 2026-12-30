@@ -1,4 +1,4 @@
-import type { NonOmittableRisk, OverlayCursor, TrustState } from "../../overlay/src/types.ts";
+import type { NodeVerdict, NonOmittableRisk, OverlayCursor, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
 import { cmpCodeUnit } from "../../shared/src/canonical.ts";
 import { getReadContractAction, validateEnvelopeJson } from "../../shared/src/receipt-policy.ts";
@@ -37,6 +37,7 @@ export function evaluateReadContract(
   state: TrustState,
   override?: OverrideAuthorization,
   nowMs = Date.now(),
+  verdict?: NodeVerdict,
 ): ReadContractOutcome {
   const baseAction = getReadContractAction(state);
   if (baseAction === "SERVE_NORMAL") return { action: "SERVE_NORMAL", header: null };
@@ -46,6 +47,7 @@ export function evaluateReadContract(
   if (baseAction === "SERVE_WITH_CHALLENGE_HEADER") {
     return { action: "SERVE_WITH_CHALLENGE_HEADER", header: `X-Blueprint-Trust: ${state}` };
   }
+  if (verdict === "RETRACTED") return { action: "FAIL_CLOSED", header: `X-Blueprint-Blocked: ${state}` };
   // Retracted facts can NEVER be overridden.
   if (
     override &&
