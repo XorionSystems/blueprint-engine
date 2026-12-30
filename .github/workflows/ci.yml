@@ -35,26 +35,11 @@ jobs:
           rm -rf "$tmp"
 
       - name: Scan working tree for secrets
-        run: betterleaks dir . --config .gitleaks.toml --redact --no-banner
+        run: betterleaks dir --config .gitleaks.toml --redact --no-banner .
 
   test-and-gate:
     name: PG16 Tests & Governance Gate
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: bpforge
-          POSTGRES_PASSWORD: bpforge_test_only
-          POSTGRES_DB: bp_overlay
-          POSTGRES_INITDB_ARGS: "--data-checksums"
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd="pg_isready -U bpforge -d bp_overlay"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=12
     env:
       BP_TEST_ADMIN_URL: postgres://bpforge:bpforge_test_only@127.0.0.1:55432/postgres
       BP_TEST_OVERLAY_URL: postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay
@@ -67,10 +52,27 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install clang++ & psql client
+      - name: Install clang++, psql client & scipy
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang postgresql-client
+          sudo apt-get install -y --no-install-recommends clang postgresql-client python3-scipy
+
+      - name: Start PG16 test container (bp-forge-pg-test)
+        run: |
+          set -euo pipefail
+          docker run -d --name bp-forge-pg-test \
+            -e POSTGRES_USER=bpforge \
+            -e POSTGRES_PASSWORD=bpforge_test_only \
+            -e POSTGRES_DB=bp_overlay \
+            -p 55432:5432 \
+            postgres:16
+          for i in $(seq 1 30); do
+            if pg_isready -h 127.0.0.1 -p 55432 -U bpforge -d bp_overlay >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          pg_isready -h 127.0.0.1 -p 55432 -U bpforge -d bp_overlay
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
