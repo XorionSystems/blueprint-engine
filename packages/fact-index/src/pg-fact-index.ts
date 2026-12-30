@@ -1,66 +1,31 @@
 import { randomBytes } from "node:crypto";
 import type { SQL } from "bun";
-import { createPgPool } from "../../shared/src/pg-pool.ts";
-import { sanitizeUntrustedText, splitIdentifierTokens } from "../../shared/src/canonical.ts";
 import type { OverlayCursor, PrecisionTier } from "../../overlay/src/types.ts";
+import { sanitizeUntrustedText, splitIdentifierTokens } from "../../shared/src/canonical.ts";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 
 export interface FactSnapshotInput {
-  snapshot_id: string;
-  repo_id: string;
-  git_commit_sha: string;
-  tree_sha: string;
-  overlay_cursor?: OverlayCursor;
-  nodes: ReadonlyArray<{
-    logical_node_id: string;
-    file_path: string;
-    symbol_name: string;
-    dep_closure_sha: string;
-    ir_schema_version: string;
-    canonical_sha256: string;
-    summary_text: string;
-    handles: Record<string, string>;
-    embedding?: number[];
-  }>;
+  snapshot_id: string; repo_id: string; git_commit_sha: string; tree_sha: string; overlay_cursor?: OverlayCursor;
+  nodes: ReadonlyArray<{ logical_node_id: string; file_path: string; symbol_name: string; dep_closure_sha: string; ir_schema_version: string; canonical_sha256: string; summary_text: string; handles: Record<string, string>; embedding?: number[] }>;
   edges: ReadonlyArray<{ from_node_id: string; to_node_id: string; edge_kind: string; precision_tier: PrecisionTier }>;
 }
-
 export type FactNodeRecord = Omit<FactSnapshotInput["nodes"][number], "embedding"> & { snapshot_id: string; repo_id: string; git_commit_sha: string; embedding: number[] | null };
-
 export type FactSearchHit = Pick<FactNodeRecord, "logical_node_id" | "symbol_name" | "file_path" | "canonical_sha256" | "summary_text" | "handles"> & { rank_score: number };
-
-export interface FactBlastDependent {
-  node_id: string;
-  hop: number;
-  via_precision: PrecisionTier;
-}
+export interface FactBlastDependent { node_id: string; hop: number; via_precision: PrecisionTier; }
 
 const parseHandles = (v: unknown): Record<string, string> => (!v ? {} : typeof v === "string" ? JSON.parse(v) : (v as Record<string, string>));
-const mapFactRow = (r: Omit<FactNodeRecord, "handles"> & { handles_json: unknown }): FactNodeRecord => ({
-  ...r,
-  handles: parseHandles(r.handles_json),
-  embedding: r.embedding ?? null,
-});
+const mapFactRow = (r: Omit<FactNodeRecord, "handles"> & { handles_json: unknown }): FactNodeRecord => ({ ...r, handles: parseHandles(r.handles_json), embedding: r.embedding ?? null });
 
-/**
- * Rebuildable Git-anchored Fact Index (separate Postgres DB: bp_fact_index).
- * Zero-blackout shadow-table atomic swap (W3E-04 / S24-01), watermark parity checks,
- * total-order tie-breaks, and LEXICAL_CANDIDATE quarantine on semantic traversal.
- */
 const SIMPLE_TSV_EXPR = `to_tsvector('simple', coalesce(logical_node_id,'') || ' ' || coalesce(symbol_name,'') || ' ' || coalesce(summary_text,'') || ' ' || regexp_replace(regexp_replace(regexp_replace(coalesce(logical_node_id,'') || ' ' || coalesce(symbol_name,'') || ' ' || coalesce(summary_text,''), '([a-z0-9])([A-Z])', E'\\\\1 \\\\2', 'g'), '([A-Z]+)([A-Z][a-z])', E'\\\\1 \\\\2', 'g'), '[_:./\\\\#-]+', ' ', 'g'))`;
 const sanSummary = (s: string) => sanitizeUntrustedText(s).text;
 const sanMeta = (s: string) => sanitizeUntrustedText(s, { redactPii: false }).text;
-const sanHandles = (h: Record<string, string>) => {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(h)) out[sanMeta(k)] = sanSummary(v);
-  return out;
-};
+const sanHandles = (h: Record<string, string>) => Object.fromEntries(Object.entries(h).map(([k, v]) => [sanMeta(k), sanSummary(v)]));
 
 type SnapshotRef = Omit<FactSnapshotInput, "nodes" | "edges">;
 type SqlRunner = Pick<SQL, "unsafe">;
 const NODE_COLS = ["logical_node_id", "file_path", "symbol_name", "dep_closure_sha", "ir_schema_version", "canonical_sha256", "summary_text", "handles_json", "embedding", "snapshot_id", "repo_id", "git_commit_sha"];
 const NODE_UPSERT = `ON CONFLICT (logical_node_id) DO UPDATE SET ${NODE_COLS.slice(1).map((c) => `${c} = EXCLUDED.${c}`).join(", ")}`;
 
-/** Single bulk node writer: one unnest() round trip. jsonb / array cells travel as text and are cast server-side. */
 async function writeNodes(q: SqlRunner, table: string, snap: SnapshotRef, nodes: FactSnapshotInput["nodes"], onConflict = ""): Promise<void> {
   if (nodes.length === 0) return;
   const cols = [
@@ -77,93 +42,60 @@ async function writeNodes(q: SqlRunner, table: string, snap: SnapshotRef, nodes:
   );
 }
 
-/** Single bulk edge writer; returns the number of edges actually inserted. */
 async function writeEdges(q: SqlRunner, table: string, edges: FactSnapshotInput["edges"]): Promise<number> {
   if (edges.length === 0) return 0;
-  const rows = (await q.unsafe(
+  return ((await q.unsafe(
     `INSERT INTO ${table} (from_node_id, to_node_id, edge_kind, precision_tier)
      SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) ON CONFLICT DO NOTHING RETURNING from_node_id`,
     [edges.map((e) => e.from_node_id), edges.map((e) => e.to_node_id), edges.map((e) => e.edge_kind), edges.map((e) => e.precision_tier)],
-  )) as unknown[];
-  return rows.length;
+  )) as unknown[]).length;
 }
 
 async function upsertSnapshot(tx: SQL, snap: SnapshotRef): Promise<void> {
   await tx`
     INSERT INTO fact_snapshots (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq)
-    VALUES (${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${snap.tree_sha},
-            ${snap.overlay_cursor?.overlay_epoch_uuid ?? null}::uuid, ${snap.overlay_cursor?.logical_seq ?? 0})
+    VALUES (${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${snap.tree_sha}, ${snap.overlay_cursor?.overlay_epoch_uuid ?? null}::uuid, ${snap.overlay_cursor?.logical_seq ?? 0})
     ON CONFLICT (snapshot_id) DO UPDATE SET
       overlay_epoch_uuid = COALESCE(EXCLUDED.overlay_epoch_uuid, fact_snapshots.overlay_epoch_uuid),
-      synced_logical_seq = CASE
-        WHEN EXCLUDED.overlay_epoch_uuid IS NOT NULL AND fact_snapshots.overlay_epoch_uuid IS DISTINCT FROM EXCLUDED.overlay_epoch_uuid
-          THEN EXCLUDED.synced_logical_seq
-        ELSE GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq)
-      END
+      synced_logical_seq = CASE WHEN EXCLUDED.overlay_epoch_uuid IS NOT NULL AND fact_snapshots.overlay_epoch_uuid IS DISTINCT FROM EXCLUDED.overlay_epoch_uuid
+        THEN EXCLUDED.synced_logical_seq ELSE GREATEST(fact_snapshots.synced_logical_seq, EXCLUDED.synced_logical_seq) END
   `;
 }
 
+/** Rebuildable Git-anchored Fact Index (separate Postgres DB: bp_fact_index). */
 export class PgFactIndex {
   readonly sql: SQL;
   private trgmConfirmed = false;
+  constructor(connectionUrl: string, poolMax?: number) { this.sql = createPgPool(connectionUrl, poolMax); }
+  async close(): Promise<void> { await this.sql.close(); }
 
-  constructor(connectionUrl: string, poolMax?: number) {
-    this.sql = createPgPool(connectionUrl, poolMax);
-  }
   private async hasPgTrgm(): Promise<boolean> {
     if (this.trgmConfirmed) return true;
     const r = (await this.sql`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS ok`) as Array<{ ok: boolean }>;
     if (r[0]?.ok) this.trgmConfirmed = true;
     return Boolean(r[0]?.ok);
   }
-  async close(): Promise<void> {
-    await this.sql.close();
-  }
 
-  async rebuildFromSnapshots(
-    snapshots: ReadonlyArray<FactSnapshotInput>,
-    opts: { overlayCursor?: OverlayCursor; lockTimeoutMs?: number } = {},
-  ): Promise<{ snapshots: number; nodes: number; edges: number }> {
+  async rebuildFromSnapshots(snapshots: ReadonlyArray<FactSnapshotInput>, opts: { overlayCursor?: OverlayCursor; lockTimeoutMs?: number } = {}) {
     const tag = randomBytes(4).toString("hex");
     const [sSnap, sNode, sEdge] = [`fact_snapshots_sh_${tag}`, `fact_nodes_sh_${tag}`, `fact_edges_sh_${tag}`];
     const rawLock = opts.lockTimeoutMs ?? 2000;
     const lockMs = Number.isFinite(rawLock) ? Math.max(200, Math.min(10_000, Math.floor(rawLock))) : 2000;
-    let totalNodes = 0;
-    let totalEdges = 0;
+    let totalNodes = 0, totalEdges = 0;
 
     try {
       await this.sql.unsafe(`
-        CREATE TABLE ${sSnap} (
-          snapshot_id text PRIMARY KEY, repo_id text NOT NULL, git_commit_sha text NOT NULL, tree_sha text NOT NULL,
-          indexed_at timestamptz NOT NULL DEFAULT clock_timestamp(), overlay_epoch_uuid uuid, synced_logical_seq bigint NOT NULL DEFAULT 0
-        );
-        CREATE TABLE ${sNode} (
-          logical_node_id text PRIMARY KEY, snapshot_id text NOT NULL REFERENCES ${sSnap}(snapshot_id) ON DELETE CASCADE,
-          repo_id text NOT NULL, git_commit_sha text NOT NULL, file_path text NOT NULL, symbol_name text NOT NULL,
-          dep_closure_sha text NOT NULL, ir_schema_version text NOT NULL, canonical_sha256 text NOT NULL,
-          summary_text text NOT NULL, handles_json jsonb NOT NULL DEFAULT '{}'::jsonb, embedding double precision[],
-          tsv tsvector GENERATED ALWAYS AS (${SIMPLE_TSV_EXPR}) STORED
-        );
-        CREATE TABLE ${sEdge} (
-          from_node_id text NOT NULL REFERENCES ${sNode}(logical_node_id) ON DELETE CASCADE,
-          to_node_id text NOT NULL, edge_kind text NOT NULL,
-          precision_tier text NOT NULL CHECK (precision_tier IN ('COMPILER_EXACT','SCHEMA_VERIFIED','RUNTIME_TRACE_VERIFIED','LEXICAL_CANDIDATE')),
-          PRIMARY KEY (from_node_id, to_node_id, edge_kind, precision_tier)
-        );
+        CREATE TABLE ${sSnap} (snapshot_id text PRIMARY KEY, repo_id text NOT NULL, git_commit_sha text NOT NULL, tree_sha text NOT NULL, indexed_at timestamptz NOT NULL DEFAULT clock_timestamp(), overlay_epoch_uuid uuid, synced_logical_seq bigint NOT NULL DEFAULT 0);
+        CREATE TABLE ${sNode} (logical_node_id text PRIMARY KEY, snapshot_id text NOT NULL REFERENCES ${sSnap}(snapshot_id) ON DELETE CASCADE, repo_id text NOT NULL, git_commit_sha text NOT NULL, file_path text NOT NULL, symbol_name text NOT NULL, dep_closure_sha text NOT NULL, ir_schema_version text NOT NULL, canonical_sha256 text NOT NULL, summary_text text NOT NULL, handles_json jsonb NOT NULL DEFAULT '{}'::jsonb, embedding double precision[], tsv tsvector GENERATED ALWAYS AS (${SIMPLE_TSV_EXPR}) STORED);
+        CREATE TABLE ${sEdge} (from_node_id text NOT NULL REFERENCES ${sNode}(logical_node_id) ON DELETE CASCADE, to_node_id text NOT NULL, edge_kind text NOT NULL, precision_tier text NOT NULL CHECK (precision_tier IN ('COMPILER_EXACT','SCHEMA_VERIFIED','RUNTIME_TRACE_VERIFIED','LEXICAL_CANDIDATE')), PRIMARY KEY (from_node_id, to_node_id, edge_kind, precision_tier));
       `);
-
       for (const snap of snapshots) {
         const cur = snap.overlay_cursor ?? opts.overlayCursor;
-        await this.sql.unsafe(
-          `INSERT INTO ${sSnap} (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq) VALUES ($1,$2,$3,$4,$5::uuid,$6)`,
-          [snap.snapshot_id, snap.repo_id, snap.git_commit_sha, snap.tree_sha, cur?.overlay_epoch_uuid ?? null, cur?.logical_seq ?? 0],
-        );
+        await this.sql.unsafe(`INSERT INTO ${sSnap} (snapshot_id, repo_id, git_commit_sha, tree_sha, overlay_epoch_uuid, synced_logical_seq) VALUES ($1,$2,$3,$4,$5::uuid,$6)`, [snap.snapshot_id, snap.repo_id, snap.git_commit_sha, snap.tree_sha, cur?.overlay_epoch_uuid ?? null, cur?.logical_seq ?? 0]);
         await writeNodes(this.sql, sNode, snap, snap.nodes);
         totalNodes += snap.nodes.length;
         totalEdges += await writeEdges(this.sql, sEdge, snap.edges);
       }
-
-      const trgm = await this.hasPgTrgm();
       const indexes: Array<[string, string]> = [
         ["idx_fact_snapshots_watermark", `${sSnap} (overlay_epoch_uuid, synced_logical_seq DESC)`],
         ["idx_fact_nodes_tsv", `${sNode} USING GIN (tsv)`],
@@ -171,18 +103,12 @@ export class PgFactIndex {
         ["idx_fact_nodes_snapshot", `${sNode} (snapshot_id)`],
         ["idx_fact_edges_to", `${sEdge} (to_node_id, precision_tier)`],
       ];
-      if (trgm) indexes.push(["idx_fact_nodes_symbol_trgm", `${sNode} USING GIN (symbol_name gin_trgm_ops)`], ["idx_fact_nodes_id_trgm", `${sNode} USING GIN (logical_node_id gin_trgm_ops)`]);
+      if (await this.hasPgTrgm()) indexes.push(["idx_fact_nodes_symbol_trgm", `${sNode} USING GIN (symbol_name gin_trgm_ops)`], ["idx_fact_nodes_id_trgm", `${sNode} USING GIN (logical_node_id gin_trgm_ops)`]);
       await this.sql.unsafe(indexes.map(([name, on]) => `CREATE INDEX ${name}_${tag} ON ${on};`).join("\n"));
-
       await this.sql.begin(async (tx) => {
         await tx.unsafe(`SET LOCAL lock_timeout = '${lockMs}ms'`);
         await tx.unsafe(`DROP TABLE IF EXISTS fact_edges, fact_nodes, fact_snapshots CASCADE`);
-        await tx.unsafe(`
-          ALTER TABLE ${sSnap} RENAME TO fact_snapshots;
-          ALTER TABLE ${sNode} RENAME TO fact_nodes;
-          ALTER TABLE ${sEdge} RENAME TO fact_edges;
-          ${indexes.map(([name]) => `ALTER INDEX ${name}_${tag} RENAME TO ${name};`).join("\n")}
-        `);
+        await tx.unsafe(`ALTER TABLE ${sSnap} RENAME TO fact_snapshots; ALTER TABLE ${sNode} RENAME TO fact_nodes; ALTER TABLE ${sEdge} RENAME TO fact_edges;\n${indexes.map(([name]) => `ALTER INDEX ${name}_${tag} RENAME TO ${name};`).join("\n")}`);
       });
       return { snapshots: snapshots.length, nodes: totalNodes, edges: totalEdges };
     } catch (err) {
@@ -192,22 +118,16 @@ export class PgFactIndex {
   }
 
   async upsertNode(snap: SnapshotRef, node: FactSnapshotInput["nodes"][number], edges: FactSnapshotInput["edges"] = []): Promise<void> {
-    await this.sql.begin(async (tx) => {
-      await upsertSnapshot(tx, snap);
-      await writeNodes(tx, "fact_nodes", snap, [node], NODE_UPSERT);
-      await writeEdges(tx, "fact_edges", edges);
-    });
+    await this.sql.begin(async (tx) => { await upsertSnapshot(tx, snap); await writeNodes(tx, "fact_nodes", snap, [node], NODE_UPSERT); await writeEdges(tx, "fact_edges", edges); });
   }
 
-  async upsertSnapshotBatch(snap: SnapshotRef, nodes: FactSnapshotInput["nodes"], edges: FactSnapshotInput["edges"] = []): Promise<{ nodes: number; edges: number }> {
-    // ON CONFLICT DO UPDATE cannot touch one row twice per statement: last duplicate wins, as the row-by-row writer did.
+  async upsertSnapshotBatch(snap: SnapshotRef, nodes: FactSnapshotInput["nodes"], edges: FactSnapshotInput["edges"] = []) {
     const unique = [...new Map(nodes.map((n) => [n.logical_node_id, n])).values()];
     let insertedEdges = 0;
     await this.sql.begin(async (tx) => {
       await upsertSnapshot(tx, snap);
       await writeNodes(tx, "fact_nodes", snap, unique, NODE_UPSERT);
-      const keepIds = unique.map((n) => n.logical_node_id);
-      await tx`DELETE FROM fact_nodes WHERE repo_id = ${snap.repo_id} AND NOT (logical_node_id = ANY(${keepIds}::text[]))`;
+      await tx`DELETE FROM fact_nodes WHERE repo_id = ${snap.repo_id} AND NOT (logical_node_id = ANY(${unique.map((n) => n.logical_node_id)}::text[]))`;
       await tx`DELETE FROM fact_edges WHERE from_node_id IN (SELECT logical_node_id FROM fact_nodes WHERE repo_id = ${snap.repo_id})`;
       await tx`DELETE FROM fact_snapshots WHERE repo_id = ${snap.repo_id} AND snapshot_id <> ${snap.snapshot_id}`;
       insertedEdges = await writeEdges(tx, "fact_edges", edges);
@@ -216,10 +136,7 @@ export class PgFactIndex {
   }
 
   async getWatermark(): Promise<OverlayCursor | null> {
-    const rows = (await this.sql`
-      SELECT overlay_epoch_uuid::text AS ep, synced_logical_seq FROM fact_snapshots
-      WHERE overlay_epoch_uuid IS NOT NULL ORDER BY synced_logical_seq DESC, snapshot_id ASC LIMIT 1
-    `) as Array<{ ep: string; synced_logical_seq: string | number }>;
+    const rows = (await this.sql`SELECT overlay_epoch_uuid::text AS ep, synced_logical_seq FROM fact_snapshots WHERE overlay_epoch_uuid IS NOT NULL ORDER BY synced_logical_seq DESC, snapshot_id ASC LIMIT 1`) as Array<{ ep: string; synced_logical_seq: string | number }>;
     return rows.length === 0 ? null : { overlay_epoch_uuid: rows[0]!.ep, logical_seq: Number(rows[0]!.synced_logical_seq) };
   }
 
@@ -229,58 +146,44 @@ export class PgFactIndex {
     opts: { maxOverlaySeq?: number; repoSeqs?: ReadonlyMap<string, number> } = {},
   ): Promise<{ ok: true } | { ok: false; code: "FACT_INDEX_SKEW"; detail: string }> {
     const agg = (await this.sql`
-      SELECT
-        count(*)::int AS total_cnt,
-        count(*) FILTER (WHERE overlay_epoch_uuid IS NULL)::int AS null_ep_cnt,
-        count(*) FILTER (WHERE overlay_epoch_uuid IS NOT NULL AND overlay_epoch_uuid::text <> ${expectedCursor.overlay_epoch_uuid})::int AS wrong_ep_cnt,
-        MIN(synced_logical_seq) AS min_seq,
-        MAX(synced_logical_seq) AS max_seq
-      FROM fact_snapshots
+      SELECT count(*)::int AS total_cnt, count(*) FILTER (WHERE overlay_epoch_uuid IS NULL)::int AS null_ep_cnt,
+             count(*) FILTER (WHERE overlay_epoch_uuid IS NOT NULL AND overlay_epoch_uuid::text <> ${expectedCursor.overlay_epoch_uuid})::int AS wrong_ep_cnt,
+             MIN(synced_logical_seq) AS min_seq, MAX(synced_logical_seq) AS max_seq FROM fact_snapshots
     `) as Array<{ total_cnt: number; null_ep_cnt: number; wrong_ep_cnt: number; min_seq: string | number | null; max_seq: string | number | null }>;
     const a = agg[0]!;
+    const skew = (detail: string) => ({ ok: false as const, code: "FACT_INDEX_SKEW" as const, detail });
     if (Number(a.total_cnt) > 0) {
-      if (Number(a.null_ep_cnt) > 0) return { ok: false, code: "FACT_INDEX_SKEW", detail: "fact_snapshots present without overlay_epoch_uuid watermark" };
-      if (Number(a.wrong_ep_cnt) > 0) return { ok: false, code: "FACT_INDEX_SKEW", detail: `epoch mismatch across ${a.wrong_ep_cnt} fact_snapshots row(s)` };
+      if (Number(a.null_ep_cnt) > 0) return skew("fact_snapshots present without overlay_epoch_uuid watermark");
+      if (Number(a.wrong_ep_cnt) > 0) return skew(`epoch mismatch across ${a.wrong_ep_cnt} fact_snapshots row(s)`);
       const minSeq = Number(a.min_seq ?? 0), maxSeq = Number(a.max_seq ?? 0), maxAllowed = opts.maxOverlaySeq ?? expectedCursor.logical_seq;
-      if (maxSeq < expectedCursor.logical_seq) return { ok: false, code: "FACT_INDEX_SKEW", detail: `index lag: max_synced_seq=${maxSeq} < overlay_seq=${expectedCursor.logical_seq}` };
-      if (maxSeq > maxAllowed) return { ok: false, code: "FACT_INDEX_SKEW", detail: `index ahead of overlay: max_synced_seq=${maxSeq} > overlay_seq=${maxAllowed}` };
+      if (maxSeq < expectedCursor.logical_seq) return skew(`index lag: max_synced_seq=${maxSeq} < overlay_seq=${expectedCursor.logical_seq}`);
+      if (maxSeq > maxAllowed) return skew(`index ahead of overlay: max_synced_seq=${maxSeq} > overlay_seq=${maxAllowed}`);
       if (!opts.repoSeqs) {
-        if (minSeq < expectedCursor.logical_seq) return { ok: false, code: "FACT_INDEX_SKEW", detail: `index lag: min_synced_seq=${minSeq} < overlay_seq=${expectedCursor.logical_seq}` };
+        if (minSeq < expectedCursor.logical_seq) return skew(`index lag: min_synced_seq=${minSeq} < overlay_seq=${expectedCursor.logical_seq}`);
       } else {
         const byRepo = (await this.sql`SELECT repo_id, MIN(synced_logical_seq) AS min_seq, MAX(synced_logical_seq) AS max_seq FROM fact_snapshots GROUP BY repo_id`) as Array<{ repo_id: string; min_seq: string | number; max_seq: string | number }>;
         for (const r of byRepo) {
-          const rMin = Number(r.min_seq), rMax = Number(r.max_seq);
-          const reqSeq = Math.min(opts.repoSeqs.get(r.repo_id) ?? expectedCursor.logical_seq, expectedCursor.logical_seq);
-          if (rMin < rMax || rMin < reqSeq) return { ok: false, code: "FACT_INDEX_SKEW", detail: `repo ${r.repo_id} lag: min_synced_seq=${rMin} < required=${reqSeq}` };
+          const rMin = Number(r.min_seq), rMax = Number(r.max_seq), reqSeq = Math.min(opts.repoSeqs.get(r.repo_id) ?? expectedCursor.logical_seq, expectedCursor.logical_seq);
+          if (rMin < rMax || rMin < reqSeq) return skew(`repo ${r.repo_id} lag: min_synced_seq=${rMin} < required=${reqSeq}`);
         }
       }
     }
     if (expectedClosures && Object.keys(expectedClosures).length > 0) {
-      const rows = (await this.sql`SELECT logical_node_id, dep_closure_sha FROM fact_nodes WHERE logical_node_id = ANY(${Object.keys(expectedClosures)}::text[])`) as Array<{
-        logical_node_id: string; dep_closure_sha: string;
-      }>;
+      const rows = (await this.sql`SELECT logical_node_id, dep_closure_sha FROM fact_nodes WHERE logical_node_id = ANY(${Object.keys(expectedClosures)}::text[])`) as Array<{ logical_node_id: string; dep_closure_sha: string }>;
       const byId = new Map(rows.map((r) => [r.logical_node_id, r.dep_closure_sha]));
-      for (const [id, want] of Object.entries(expectedClosures)) {
-        if (byId.get(id) !== want) return { ok: false, code: "FACT_INDEX_SKEW", detail: `closure skew for ${id}` };
-      }
+      for (const [id, want] of Object.entries(expectedClosures)) if (byId.get(id) !== want) return skew(`closure skew for ${id}`);
     }
     return { ok: true };
   }
 
-  async getNode(logicalNodeId: string): Promise<FactNodeRecord | undefined> {
-    return (await this.getNodesByIds([logicalNodeId]))[0];
-  }
+  async getNode(logicalNodeId: string): Promise<FactNodeRecord | undefined> { return (await this.getNodesByIds([logicalNodeId]))[0]; }
 
   async getNodesByIds(ids: ReadonlyArray<string>): Promise<FactNodeRecord[]> {
     if (ids.length === 0) return [];
-    const rows = (await this.sql`
-      SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding
-      FROM fact_nodes WHERE logical_node_id = ANY(${[...new Set(ids)]}::text[]) ORDER BY logical_node_id ASC
-    `) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown }>;
+    const rows = (await this.sql`SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding FROM fact_nodes WHERE logical_node_id = ANY(${[...new Set(ids)]}::text[]) ORDER BY logical_node_id ASC`) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown }>;
     return rows.map(mapFactRow);
   }
 
-  /** Bounded OR-token candidates: GIN(tsv) prefilter, then whole-token regex (= JS tokenize()) before the cap; ranked by matched-token count. */
   async findExactIdentifierNodes(tokens: ReadonlyArray<string>, cap: number): Promise<FactNodeRecord[]> {
     const safe = [...new Set(tokens)].filter((t) => /^[a-z0-9]+$/.test(t)).slice(0, 32);
     if (safe.length === 0) return [];
@@ -299,26 +202,20 @@ export class PgFactIndex {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const expanded = splitIdentifierTokens(trimmed);
-    const trgm = await this.hasPgTrgm();
-    const rows = (trgm
+    const rows = ((await this.hasPgTrgm())
       ? await this.sql`
           SELECT logical_node_id, symbol_name, file_path, canonical_sha256, summary_text, handles_json,
-                 (GREATEST(ts_rank_cd(tsv, plainto_tsquery('simple', ${expanded})), ts_rank_cd(tsv, plainto_tsquery('simple', ${trimmed})))
-                  + GREATEST(word_similarity(${trimmed}, symbol_name), word_similarity(${trimmed}, logical_node_id)) * 0.5) AS rank_score
+                 (GREATEST(ts_rank_cd(tsv, plainto_tsquery('simple', ${expanded})), ts_rank_cd(tsv, plainto_tsquery('simple', ${trimmed}))) + GREATEST(word_similarity(${trimmed}, symbol_name), word_similarity(${trimmed}, logical_node_id)) * 0.5) AS rank_score
           FROM fact_nodes
-          WHERE tsv @@ plainto_tsquery('simple', ${expanded})
-             OR tsv @@ plainto_tsquery('simple', ${trimmed})
+          WHERE tsv @@ plainto_tsquery('simple', ${expanded}) OR tsv @@ plainto_tsquery('simple', ${trimmed})
              OR (${trimmed} <% symbol_name AND word_similarity(${trimmed}, symbol_name) >= 0.6)
              OR (${trimmed} <% logical_node_id AND word_similarity(${trimmed}, logical_node_id) >= 0.6)
-          ORDER BY rank_score DESC, logical_node_id ASC LIMIT ${limit}
-        `
+          ORDER BY rank_score DESC, logical_node_id ASC LIMIT ${limit}`
       : await this.sql`
           SELECT logical_node_id, symbol_name, file_path, canonical_sha256, summary_text, handles_json,
                  GREATEST(ts_rank_cd(tsv, plainto_tsquery('simple', ${expanded})), ts_rank_cd(tsv, plainto_tsquery('simple', ${trimmed}))) AS rank_score
-          FROM fact_nodes
-          WHERE tsv @@ plainto_tsquery('simple', ${expanded}) OR tsv @@ plainto_tsquery('simple', ${trimmed})
-          ORDER BY rank_score DESC, logical_node_id ASC LIMIT ${limit}
-        `) as Array<{ logical_node_id: string; symbol_name: string; file_path: string; canonical_sha256: string; summary_text: string; handles_json: unknown; rank_score: number }>;
+          FROM fact_nodes WHERE tsv @@ plainto_tsquery('simple', ${expanded}) OR tsv @@ plainto_tsquery('simple', ${trimmed})
+          ORDER BY rank_score DESC, logical_node_id ASC LIMIT ${limit}`) as Array<{ logical_node_id: string; symbol_name: string; file_path: string; canonical_sha256: string; summary_text: string; handles_json: unknown; rank_score: number }>;
     return rows.map((r) => ({ ...r, handles: parseHandles(r.handles_json), rank_score: Number(r.rank_score) }));
   }
 
@@ -328,8 +225,7 @@ export class PgFactIndex {
     const safeCap = Number.isFinite(cap) ? Math.max(1, Math.floor(cap)) : 1000;
     const rows = (await this.sql`
       WITH RECURSIVE reach(node_id, hop) AS (
-        SELECT unnest(${[...seedIds]}::text[]), 0
-        UNION
+        SELECT unnest(${[...seedIds]}::text[]), 0 UNION
         SELECT CASE WHEN e.from_node_id = r.node_id THEN e.to_node_id ELSE e.from_node_id END, r.hop + 1
         FROM fact_edges e JOIN reach r ON (e.from_node_id = r.node_id OR e.to_node_id = r.node_id)
         WHERE r.hop < ${safeDepth} AND e.precision_tier <> 'LEXICAL_CANDIDATE'
@@ -348,21 +244,14 @@ export class PgFactIndex {
     const safeMaxDepth = Math.max(1, Math.min(64, Math.floor(maxDepth)));
     const rows = (await this.sql`
       WITH RECURSIVE impacted(node_id, depth, via_precision) AS (
-        SELECT e.from_node_id, 1, e.precision_tier FROM fact_edges e
-        WHERE e.to_node_id = ${targetNodeId} AND e.precision_tier <> 'LEXICAL_CANDIDATE' AND e.from_node_id <> ${targetNodeId}
+        SELECT e.from_node_id, 1, e.precision_tier FROM fact_edges e WHERE e.to_node_id = ${targetNodeId} AND e.precision_tier <> 'LEXICAL_CANDIDATE' AND e.from_node_id <> ${targetNodeId}
         UNION
-        SELECT e.from_node_id, i.depth + 1, e.precision_tier FROM fact_edges e JOIN impacted i ON e.to_node_id = i.node_id
-        WHERE i.depth < ${safeMaxDepth} AND e.precision_tier <> 'LEXICAL_CANDIDATE' AND e.from_node_id <> ${targetNodeId}
+        SELECT e.from_node_id, i.depth + 1, e.precision_tier FROM fact_edges e JOIN impacted i ON e.to_node_id = i.node_id WHERE i.depth < ${safeMaxDepth} AND e.precision_tier <> 'LEXICAL_CANDIDATE' AND e.from_node_id <> ${targetNodeId}
       )
       SELECT DISTINCT ON (node_id) node_id, depth, via_precision FROM impacted ORDER BY node_id ASC, depth ASC, via_precision ASC
     `) as Array<{ node_id: string; depth: number; via_precision: PrecisionTier }>;
-    const lex = (await this.sql`
-      SELECT count(*)::int AS cnt FROM fact_edges
-      WHERE to_node_id = ANY(${[targetNodeId, ...rows.map((r) => r.node_id)]}::text[]) AND precision_tier = 'LEXICAL_CANDIDATE'
-    `) as Array<{ cnt: number }>;
-    const dependents = rows
-      .map((r) => ({ node_id: r.node_id, hop: Number(r.depth), via_precision: r.via_precision }))
-      .sort((a, b) => a.hop - b.hop || (a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0));
+    const lex = (await this.sql`SELECT count(*)::int AS cnt FROM fact_edges WHERE to_node_id = ANY(${[targetNodeId, ...rows.map((r) => r.node_id)]}::text[]) AND precision_tier = 'LEXICAL_CANDIDATE'`) as Array<{ cnt: number }>;
+    const dependents = rows.map((r) => ({ node_id: r.node_id, hop: Number(r.depth), via_precision: r.via_precision })).sort((a, b) => a.hop - b.hop || (a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0));
     return { dependents, ignored_lexical_edges: Number(lex[0]?.cnt ?? 0) };
   }
 }

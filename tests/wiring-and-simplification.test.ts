@@ -3,10 +3,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ingestExplainPlan, ingestStraceLog } from "../forge/truth2-traces/adapters.ts";
 import { runBpGateCli } from "../packages/governance/src/bp-gate-cli.ts";
 import { PgFetchTicketLimiter } from "../packages/grounding/src/policy.ts";
 import { PgProvisionalHoldStore } from "../packages/grounding/src/provisional-holds.ts";
 import { PgS2QuarantineStore } from "../packages/grounding/src/s2-exa-broker.ts";
+import { createQueryPlaneServer } from "../packages/query-plane/src/server.ts";
 import { auditNoPublicDatabaseGrants } from "../packages/tenancy/src/db-per-tenant.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -48,6 +50,7 @@ describe("Wiring & Simplification Regressions", () => {
     expect(spawnSync(BP_INGEST, ["--tu-cache-dir", "   "], { encoding: "utf8" }).status).toBe(2);
     expect(spawnSync(BP_INGEST, ["--tu-cache-dir", "--json"], { encoding: "utf8" }).status).toBe(2);
     expect(spawnSync(BP_INGEST, ["--frontend-timeout-ms", "0"], { encoding: "utf8" }).status).toBe(2);
+    expect(spawnSync(BP_INGEST, ["--frontend-timeout-ms", "3000000000"], { encoding: "utf8" }).status).toBe(2);
   }, 60_000);
 
   test("bp-gate check-truth --kind trace wires all 4 Truth 2 adapters (otel, strace, explain, sanitizer) and surfaces truncated count", async () => {
@@ -82,9 +85,13 @@ describe("Wiring & Simplification Regressions", () => {
     const okRes = await runBpGateCli(["check-truth", "--kind", "trace", "--input", passIn]);
     expect(okRes.exitCode).toBe(0);
     const okJson = JSON.parse(okRes.output.replace(/^PASS observed: /, ""));
-    expect([okJson.ok, okJson.drift_count, okJson.truncated]).toEqual([true, 0, 0]);
+    expect([okJson.ok, okJson.observed_edges, okJson.drift_count, okJson.truncated]).toEqual([true, 4, 0, 0]);
 
-    // 2. Seq Scan EXPLAIN plan triggers SQL_SEQ_SCAN_RISK (positive control complementing clean Index Scan above)
+    // 2. SQLite INDEX plans (TABLE/alias/schema) stay clean while PG Seq Scan triggers SQL_SEQ_SCAN_RISK
+    for (const plan of ["SCAN TABLE orders AS o USING INDEX idx_o", "SCAN main.orders USING COVERING INDEX idx_o"]) {
+      const rep = ingestExplainPlan("api", "SELECT id FROM orders", plan);
+      expect(rep.edges[0]?.metadata_shape.plan_has_seq_scan, plan).toBe(false);
+    }
     const seqIn = mkInput("adapters-seqscan", {
       declared_static: [{ edge_kind: "SQL_QUERY", source_component: "api", target_shape: "SELECT orders" }],
       explain_plan: { service: "api", sql: "SELECT id FROM orders", plan: "Seq Scan on orders (actual time=0.10..5.20 rows=20000 loops=1)" },
@@ -118,11 +125,19 @@ describe("Wiring & Simplification Regressions", () => {
       { declared_static: [], strace_log: { service: "api", log: 123 } },
       { declared_static: [], explain_plan: { service: "api", sql: "SELECT 1" } },
       { declared_static: [], sanitizer_log: { service: "", stderr: "x" } },
+      { declared_static: [], explain_plan: { service: "api", sql: "SELECT 1", plan: "x".repeat(256 * 1024 + 1) } },
+      { declared_static: [], strace_log: { service: "api", log: "x".repeat(256 * 1024 + 1) } },
     ]) {
       const r = await runBpGateCli(["check-truth", "--kind", "trace", "--input", mkInput(`bad-${Math.random().toString(36).slice(2)}`, bad)]);
       expect(r.exitCode).toBe(1);
       expect(r.output).toContain("INVALID_TRACE_INPUT");
     }
+
+    // 5. ReDoS timing guard: hostile 40KB explain dots & 50K strace port repeats finish linearly (< 100ms)
+    const t0 = performance.now();
+    ingestExplainPlan("s", "SELECT 1", `actual time=${".".repeat(40_000)}`);
+    ingestStraceLog("s", `connect(3, {${"sin_port=htons(1)".repeat(50_000)}`);
+    expect(performance.now() - t0).toBeLessThan(200);
   });
 
   test("bp-gate verify-receipt and check-merge reject unknown, missing, and mismatched flags with exit 2", async () => {
@@ -144,7 +159,7 @@ describe("Wiring & Simplification Regressions", () => {
     expect(subRes.status).toBe(2);
   });
 
-  test("grounding and tenancy PG stores honor BP_PG_POOL_MAX fail-closed validation via createPgPool", async () => {
+  test("grounding PG stores honor BP_PG_POOL_MAX fail-closed validation and createQueryPlaneServer accepts hostname 0.0.0.0", async () => {
     const prev = process.env.BP_PG_POOL_MAX;
     process.env.BP_PG_POOL_MAX = "not-a-number";
     try {
@@ -154,9 +169,13 @@ describe("Wiring & Simplification Regressions", () => {
     } finally {
       if (prev === undefined) delete process.env.BP_PG_POOL_MAX; else process.env.BP_PG_POOL_MAX = prev;
     }
-    // Tenancy helper exports stay intact and bounded (admin uses max: 1 cleanly even with default env)
     expect(typeof auditNoPublicDatabaseGrants).toBe("function");
     expect(existsSync(join(ROOT, "deploy/self-hosted/bp-server.ts"))).toBe(true);
+    const srv = createQueryPlaneServer({ retriever: {} as never }, { hostname: "0.0.0.0", port: 0 });
+    try {
+      expect(srv.hostname).toBe("0.0.0.0");
+      expect((await fetch(`http://127.0.0.1:${srv.port}/healthz`)).status).toBe(200);
+    } finally { srv.stop(true); }
   });
 
   test("bp-server fails closed at boot on half-configured BP_OVERRIDE_KEY_ID / BP_OVERRIDE_KEY_SECRET before touching Postgres", () => {

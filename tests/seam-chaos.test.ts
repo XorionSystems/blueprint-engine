@@ -5,257 +5,118 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OverlayCursor, OverlayNode } from "../packages/overlay/src/types.ts";
 import { handleMcpRequest, MCP_MAX_BODY_BYTES, type QueryPlaneDeps } from "../packages/query-plane/src/mcp.ts";
-import type { ContractDocument, QueryRetrieverPort } from "../packages/query-plane/src/retriever.ts";
+import type { QueryRetrieverPort } from "../packages/query-plane/src/retriever.ts";
 import { createQueryPlaneServer } from "../packages/query-plane/src/server.ts";
 
-const ROOT = join(import.meta.dir, "..");
-const BP_INGEST = join(ROOT, "bin", "bp-ingest");
-const BP_GATE = join(ROOT, "bin", "bp-gate");
+const ROOT = join(import.meta.dir, ".."), BP_INGEST = join(ROOT, "bin", "bp-ingest"), BP_GATE = join(ROOT, "bin", "bp-gate");
 const SELF_HOSTED_DOCKERFILE = join(ROOT, "deploy", "self-hosted", "Dockerfile");
-
 // Canary secret assembled dynamically (zero literal secrets in source) to verify no error leaks it.
 const CANARY_SECRET = ["sk", "live", "seamchaoscanary9988776655443322"].join("_");
 const STACK_LEAK_RE = /\bat\s+(?:(?:async|new)\s+)?[A-Za-z0-9_$.<>]+\s*\(|node_modules|packages\/query-plane\/src|\/app\/|\/Users\/|\/home\/|\.(?:ts|js):\d+:\d+/;
-
-const CURSOR: OverlayCursor = {
-  overlay_epoch_uuid: "00000000-0000-4000-8000-000000000001",
-  logical_seq: 7,
-};
-
+const N = "node-alpha", CURSOR: OverlayCursor = { overlay_epoch_uuid: "00000000-0000-4000-8000-000000000001", logical_seq: 7 };
+const EMPTY_FLAGS = { non_omittable_risks: [], drift_flags: [], taint_flags: [] };
 const FRESH_NODE: OverlayNode = {
-  logical_node_id: "node-alpha",
-  repo_id: "seam-repo",
-  git_commit_sha: "abc1234",
-  dep_closure_sha: "cl-alpha",
-  ir_schema_version: "1.0.0",
-  canonical_sha256: `sha256:${"1".repeat(64)}`,
-  is_confirmed: true,
-  state: "FRESH",
-  verdict: "PASS",
-  source_time: "2026-12-30T00:00:00Z",
-  updated_seq: 7,
-  closure_complete: true,
-  non_omittable_risks: [],
-  drift_flags: [],
-  taint_flags: [],
-  replaced_by_node_id: null,
-};
-
-const FRESH_DOC: ContractDocument = {
-  node_id: "node-alpha",
-  text: "verified alpha contract",
-  summary: "verified alpha contract",
-  handles: {},
-  non_omittable_risks: [],
-  drift_flags: [],
-  taint_flags: [],
+  logical_node_id: N, repo_id: "seam-repo", git_commit_sha: "abc1234", dep_closure_sha: "cl-alpha", ir_schema_version: "1.0.0",
+  canonical_sha256: `sha256:${"1".repeat(64)}`, is_confirmed: true, state: "FRESH", verdict: "PASS", source_time: "2026-12-30T00:00:00Z",
+  updated_seq: 7, closure_complete: true, replaced_by_node_id: null, ...EMPTY_FLAGS,
 };
 
 function makeChaosDeps(): QueryPlaneDeps {
-  const overlay = {
-    getCursor: async () => CURSOR,
-    getNode: async (id: string) => {
-      if (id === "boom-throw") throw new Error(`db failure token=${CANARY_SECRET}`);
-      return id === "node-alpha" ? FRESH_NODE : undefined;
-    },
-    getNodesBatch: async (ids: ReadonlyArray<string>) => {
-      const m = new Map<string, OverlayNode>();
-      for (const id of ids) {
-        if (id === "node-alpha") m.set(id, FRESH_NODE);
-      }
-      return m;
-    },
-  };
-  const retriever: QueryRetrieverPort = {
-    overlay,
-    getDocument: async (id) => (id === "node-alpha" ? FRESH_DOC : undefined),
-    search: async () => ({ cursor: CURSOR, hits: [], excluded_fail_closed: 0, excluded_after_pin: 0 }),
-    blastRadius: async () => ({
-      cursor: CURSOR,
-      dependents: [],
-      ignored_lexical_edges: 0,
-      excluded_after_pin: 0,
-    }),
-  };
   return {
-    retriever,
-    overrideKeys: { k1: CANARY_SECRET },
-    sessionSecret: CANARY_SECRET,
-    nowMs: () => 1_767_100_000_000,
+    retriever: {
+      overlay: {
+        getCursor: async () => CURSOR,
+        getNode: async (id: string) => { if (id === "boom-throw") throw new Error(`db failure token=${CANARY_SECRET}`); return id === N ? FRESH_NODE : undefined; },
+        getNodesBatch: async (ids: ReadonlyArray<string>) => new Map(ids.filter((id) => id === N).map((id) => [id, FRESH_NODE] as const)),
+      },
+      getDocument: async (id) => (id === N ? { node_id: N, text: "verified alpha contract", summary: "verified alpha contract", handles: {}, ...EMPTY_FLAGS } : undefined),
+      search: async () => ({ cursor: CURSOR, hits: [], excluded_fail_closed: 0, excluded_after_pin: 0 }),
+      blastRadius: async () => ({ cursor: CURSOR, dependents: [], ignored_lexical_edges: 0, excluded_after_pin: 0 }),
+    } satisfies QueryRetrieverPort,
+    overrideKeys: { k1: CANARY_SECRET }, sessionSecret: CANARY_SECRET, nowMs: () => 1_767_100_000_000,
   };
 }
-
-function assertNoLeak(text: string): void {
-  expect(text).not.toContain(CANARY_SECRET);
-  expect(STACK_LEAK_RE.test(text)).toBe(false);
-}
+const assertNoLeak = (text: string) => { expect(text).not.toContain(CANARY_SECRET); expect(STACK_LEAK_RE.test(text)).toBe(false); };
+const rpc = (id: unknown, method: unknown, params?: unknown) => JSON.stringify({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) });
 
 describe("Backend & Engine Seam Chaos", () => {
   describe("1. Self-hosted Dockerfile Git >= 2.50.1 floor (CVE-2025-48384 / GIT-G1)", () => {
     test("pins SHA-256-verified upstream Git >= 2.50.1, bans Debian apt git, and locks git hooks/protocol", () => {
-      const df = readFileSync(SELF_HOSTED_DOCKERFILE, "utf8")
-        .split("\n")
-        .filter((l) => !/^\s*#/.test(l))
-        .join("\n");
-      const verMatch = /^ARG\s+GIT_VERSION=(\d+)\.(\d+)\.(\d+)\s*$/m.exec(df);
-      expect(verMatch).not.toBeNull();
-      const [major, minor, patch] = [Number(verMatch![1]), Number(verMatch![2]), Number(verMatch![3])];
-      const geFloor = major > 2 || (major === 2 && (minor > 50 || (minor === 50 && patch >= 1)));
-      expect(geFloor).toBe(true);
-
+      const df = readFileSync(SELF_HOSTED_DOCKERFILE, "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+      const ver = /^ARG\s+GIT_VERSION=(\d+)\.(\d+)\.(\d+)\s*$/m.exec(df);
+      expect(ver).not.toBeNull();
+      const [maj, min, pat] = ver!.slice(1, 4).map(Number) as [number, number, number];
+      expect(maj > 2 || (maj === 2 && (min > 50 || (min === 50 && pat >= 1)))).toBe(true);
       expect(df).toMatch(/^ARG\s+GIT_TARBALL_SHA256=[0-9a-f]{64}\s*$/m);
-      expect(df).toContain("sha256sum -c -");
-      expect(df).toContain("sysconfdir=/etc");
-      expect(df).toContain("FROM oven/bun:1-debian@sha256:");
-      expect(df).toContain("COPY --from=git-builder /usr/local/bin/git* /usr/local/bin/");
-      expect(df).toContain("git --version | grep -E");
-      expect(df).toContain("git config --system core.hooksPath /dev/null");
-      expect(df).toContain("git config --system protocol.file.allow never");
-      expect(df).toContain("GIT_CONFIG_KEY_0=core.hooksPath");
-      expect(df).toContain("GIT_CONFIG_KEY_1=protocol.file.allow");
-      expect(df).toContain('PATH="/app/bin:${PATH}"');
-      expect(df).toContain("USER bpforge");
-
-      // Must NEVER install Debian apt `git` (or git=ver / git-all / git-core) in any apt-get install command
+      for (const req of [
+        "sha256sum -c -", "sysconfdir=/etc", "FROM oven/bun:1-debian@sha256:", "COPY --from=git-builder /usr/local/bin/git* /usr/local/bin/",
+        "git --version | grep -E", "git config --system core.hooksPath /dev/null", "git config --system protocol.file.allow never",
+        "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_KEY_1=protocol.file.allow", 'PATH="/app/bin:${PATH}"', "USER bpforge",
+      ]) expect(df).toContain(req);
       const aptBlocks = df.match(/apt-get\b[^&;]*\binstall\b[\s\S]*?(?:&&|$)/g) ?? [];
       expect(aptBlocks.length).toBeGreaterThanOrEqual(2);
-      for (const blk of aptBlocks) {
-        const tokens = blk.replace(/\\\n/g, " ").split(/\s+/);
-        for (const tok of tokens) {
-          expect(/^git(?:=.*|-all|-core)?$/.test(tok)).toBe(false);
-        }
-      }
+      for (const blk of aptBlocks) for (const tok of blk.replace(/\\\n/g, " ").split(/\s+/)) expect(/^git(?:=.*|-all|-core)?$/.test(tok)).toBe(false);
     });
   });
 
   describe("2. Hostile MCP JSON-RPC & HTTP query-plane seam chaos", () => {
     const deps = makeChaosDeps();
-    let server: ReturnType<typeof createQueryPlaneServer>;
-    let baseUrl = "";
-
-    beforeAll(() => {
-      server = createQueryPlaneServer(deps, { port: 0 });
-      baseUrl = `http://127.0.0.1:${server.port}`;
-    });
-
-    afterAll(() => {
-      server.stop(true);
-    });
+    let server: ReturnType<typeof createQueryPlaneServer>, baseUrl = "";
+    beforeAll(() => { server = createQueryPlaneServer(deps, { port: 0 }); baseUrl = `http://127.0.0.1:${server.port}`; });
+    afterAll(() => server.stop(true));
 
     test("malformed JSON-RPC frames, oversized payloads, invalid UTF-8, and unknown methods fail closed with 0 leaks", async () => {
-      const malformed: Array<{ body: string; expectedStatus: number; expectedCode: number }> = [
-        { body: "", expectedStatus: 400, expectedCode: -32700 },
-        { body: "{not json", expectedStatus: 400, expectedCode: -32700 },
-        { body: '{"jsonrpc":"2.0","id":1,"method":"ping"', expectedStatus: 400, expectedCode: -32700 },
-        { body: "null", expectedStatus: 400, expectedCode: -32600 },
-        { body: "[]", expectedStatus: 400, expectedCode: -32600 },
-        { body: '[{"jsonrpc":"2.0","id":1,"method":"ping"}]', expectedStatus: 400, expectedCode: -32600 },
-        { body: '{"jsonrpc":"1.0","id":1,"method":"ping"}', expectedStatus: 400, expectedCode: -32600 },
-        { body: '{"jsonrpc":"2.0","id":1,"method":123}', expectedStatus: 400, expectedCode: -32600 },
-        { body: JSON.stringify({ jsonrpc: "2.0", id: "x".repeat(200), method: "ping" }), expectedStatus: 400, expectedCode: -32600 },
-        { body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "evil/../../etc/passwd\u0000" }), expectedStatus: 200, expectedCode: -32601 },
-        { body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: "not-an-object" }), expectedStatus: 200, expectedCode: -32602 },
-        { body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: 999 } }), expectedStatus: 200, expectedCode: -32602 },
-      ];
-
-      for (const c of malformed) {
-        const res = await handleMcpRequest(deps, c.body);
-        expect(res.status).toBe(c.expectedStatus);
+      const ping = '{"jsonrpc":"2.0","id":1,"method":"ping"}', jsonCt = { "content-type": "application/json" };
+      for (const [body, status, code] of [
+        ["", 400, -32700], ["{not json", 400, -32700], ['{"jsonrpc":"2.0","id":1,"method":"ping"', 400, -32700],
+        ["null", 400, -32600], ["[]", 400, -32600], [`[${ping}]`, 400, -32600], ['{"jsonrpc":"1.0","id":1,"method":"ping"}', 400, -32600],
+        ['{"jsonrpc":"2.0","id":1,"method":123}', 400, -32600], [rpc("x".repeat(200), "ping"), 400, -32600],
+        [rpc(2, "evil/../../etc/passwd\u0000"), 200, -32601], [rpc(3, "tools/call", "not-an-object"), 200, -32602], [rpc(4, "tools/call", { name: 999 }), 200, -32602],
+      ] as Array<[string, number, number]>) {
+        const res = await handleMcpRequest(deps, body);
+        expect(res.status).toBe(status);
         assertNoLeak(res.body);
-        const parsed = JSON.parse(res.body);
-        expect(parsed.error.code).toBe(c.expectedCode);
+        expect(JSON.parse(res.body).error.code).toBe(code);
       }
-
-      // Oversized direct handleMcpRequest payload (> MCP_MAX_BODY_BYTES)
       const huge = `{"jsonrpc":"2.0","id":9,"method":"ping","pad":"${"A".repeat(MCP_MAX_BODY_BYTES + 32)}"}`;
       const hugeRes = await handleMcpRequest(deps, huge);
       expect(hugeRes.status).toBe(413);
       assertNoLeak(hugeRes.body);
-
-      // Oversized live HTTP payload + invalid UTF-8 + wrong Content-Type + hostile Host/Origin
-      const httpTooBig = await fetch(`${baseUrl}/mcp`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: huge,
-      });
-      expect(httpTooBig.status).toBe(413);
-      assertNoLeak(await httpTooBig.text());
-
-      // Invalid UTF-8 byte embedded inside an otherwise valid JSON-RPC ping frame (defeats lossy U+FFFD decoding)
-      const prefix = Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"', "utf8");
-      const suffix = Buffer.from('"}}', "utf8");
-      const badUtf8 = await fetch(`${baseUrl}/mcp`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: Buffer.concat([prefix, Buffer.from([0xff, 0xfe]), suffix]),
-      });
-      expect(badUtf8.status).toBe(400);
-      assertNoLeak(await badUtf8.text());
-
-      const wrongCt = await fetch(`${baseUrl}/mcp`, {
-        method: "POST",
-        headers: { "content-type": "text/plain" },
-        body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
-      });
-      expect(wrongCt.status).toBe(415);
-      assertNoLeak(await wrongCt.text());
-
-      const evilOrigin = await fetch(`${baseUrl}/mcp`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: "https://evil.example" },
-        body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
-      });
-      expect(evilOrigin.status).toBe(403);
-      assertNoLeak(await evilOrigin.text());
+      const badUtf8 = Buffer.concat([Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"', "utf8"), Buffer.from([0xff, 0xfe]), Buffer.from('"}}', "utf8")]);
+      for (const [headers, body, status] of [
+        [jsonCt, huge, 413], [jsonCt, badUtf8, 400], [{ "content-type": "text/plain" }, ping, 415], [{ ...jsonCt, origin: "https://evil.example" }, ping, 403],
+      ] as Array<[Record<string, string>, string | Buffer, number]>) {
+        const r = await fetch(`${baseUrl}/mcp`, { method: "POST", headers, body });
+        expect(r.status).toBe(status);
+        assertNoLeak(await r.text());
+      }
     });
 
     test("unexpected arg types, unknown tools, path traversal/NUL bytes, duplicate/extra fields, and internal throws fail closed with 0 secret/stack leaks", async () => {
-      const hostileCalls: Array<{ name: string; args: unknown; expectStatus: number }> = [
-        { name: "unknown_tool_xyz", args: {}, expectStatus: 400 },
-        { name: "bp_get_contract", args: "not-an-object", expectStatus: 400 },
-        { name: "bp_get_contract", args: ["array"], expectStatus: 400 },
-        { name: "bp_get_contract", args: { node_id: 12345 }, expectStatus: 400 },
-        { name: "bp_get_contract", args: { node_id: "" }, expectStatus: 400 },
-        { name: "bp_get_contract", args: { node_id: "../../etc/passwd\u0000" }, expectStatus: 404 },
-        { name: "bp_get_contract", args: { node_id: "node-alpha", session_id: 42 }, expectStatus: 400 },
-        { name: "bp_get_contract", args: { node_id: "node-alpha", session_id: "../bad\u0000sid" }, expectStatus: 400 },
-        { name: "bp_get_contract", args: { node_id: "node-alpha", snapshot: "invalid" }, expectStatus: 400 },
-        { name: "bp_get_contract", args: { node_id: "node-alpha", override: [] }, expectStatus: 400 },
-        { name: "bp_search_contracts", args: { query: 999 }, expectStatus: 400 },
-        { name: "bp_search_contracts", args: { query: "ok", limit: "10" }, expectStatus: 400 },
-        { name: "bp_search_contracts", args: { query: "ok", limit: 99999 }, expectStatus: 400 },
-        { name: "bp_search_contracts", args: { query: "ok", query_vector: ["nan"] }, expectStatus: 400 },
-        { name: "bp_blast_radius", args: { node_id: null }, expectStatus: 400 },
-        { name: "bp_blast_radius", args: { node_id: "node-alpha", max_depth: "deep" }, expectStatus: 400 },
-        { name: "bp_blast_radius", args: { node_id: "node-alpha", max_depth: 999 }, expectStatus: 400 },
-        { name: "bp_get_handle", args: { handle: "file:///etc/passwd" }, expectStatus: 400 },
-        { name: "bp_get_handle", args: { handle: "bp://handle/contract/%E0%A4%A" }, expectStatus: 400 },
-        // Internal retriever exception carrying CANARY_SECRET must fail closed 500 with zero leak
-        { name: "bp_get_contract", args: { node_id: "boom-throw" }, expectStatus: 500 },
+      const byTool: Array<[string, Array<[unknown, number]>]> = [
+        ["unknown_tool_xyz", [[{}, 400]]],
+        ["bp_get_contract", [
+          ["not-an-object", 400], [["array"], 400], [{ node_id: 12345 }, 400], [{ node_id: "" }, 400], [{ node_id: "../../etc/passwd\u0000" }, 404],
+          [{ node_id: N, session_id: 42 }, 400], [{ node_id: N, session_id: "../bad\u0000sid" }, 400], [{ node_id: N, snapshot: "invalid" }, 400],
+          [{ node_id: N, override: [] }, 400], [{ node_id: "boom-throw" }, 500],
+        ]],
+        ["bp_search_contracts", [[{ query: 999 }, 400], [{ query: "ok", limit: "10" }, 400], [{ query: "ok", limit: 99999 }, 400], [{ query: "ok", query_vector: ["nan"] }, 400]]],
+        ["bp_blast_radius", [[{ node_id: null }, 400], [{ node_id: N, max_depth: "deep" }, 400], [{ node_id: N, max_depth: 999 }, 400]]],
+        ["bp_get_handle", [[{ handle: "file:///etc/passwd" }, 400], [{ handle: "bp://handle/contract/%E0%A4%A" }, 400]]],
       ];
-
-      for (const c of hostileCalls) {
-        const res = await handleMcpRequest(
-          deps,
-          JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: c.name, arguments: c.args } }),
-        );
+      for (const [name, entries] of byTool) for (const [args, status] of entries) {
+        const res = await handleMcpRequest(deps, rpc(10, "tools/call", { name, arguments: args }));
         expect(res.status).toBe(200);
         assertNoLeak(res.body);
         const parsed = JSON.parse(res.body);
         expect(parsed.result.isError).toBe(true);
-        expect(parsed.result._meta.http_status).toBe(c.expectStatus);
+        expect(parsed.result._meta.http_status).toBe(status);
       }
-
-      // Duplicate JSON keys + extra/prototype-pollution keys must never crash or corrupt Object.prototype
-      const dupRaw =
-        '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bp_get_contract","arguments":{"node_id":"node-alpha","node_id":"../../etc/passwd","__proto__":{"polluted":true},"extra_bogus":123}}}';
-      const dupRes = await handleMcpRequest(deps, dupRaw);
+      const dupRes = await handleMcpRequest(deps, '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bp_get_contract","arguments":{"node_id":"node-alpha","node_id":"../../etc/passwd","__proto__":{"polluted":true},"extra_bogus":123}}}');
       expect(dupRes.status).toBe(200);
       assertNoLeak(dupRes.body);
       expect(({} as Record<string, unknown>).polluted).toBeUndefined();
       expect(JSON.parse(dupRes.body).result.isError).toBe(true);
-
-      // HTTP path traversal, malformed percent-encoding, and NUL segment
       for (const p of ["/v1/contracts/%E0%A4%A", "/v1/contracts/..%2F..%2Fetc%2Fpasswd%00", "/v1/blast-radius/%ZZ", "/v1/handles?handle=../../etc/passwd"]) {
         const r = await fetch(`${baseUrl}${p}`);
         expect(r.status).toBeGreaterThanOrEqual(400);
@@ -269,85 +130,36 @@ describe("Backend & Engine Seam Chaos", () => {
     test("unknown flags, missing values, path traversal/nonexistent dirs, and malformed JSON fail closed with exact non-zero exits and 0 hangs/leaks", () => {
       const tmp = mkdtempSync(join(tmpdir(), "bp-seam-cli-"));
       try {
-        const badJson = join(tmp, "corrupt.json");
-        writeFileSync(badJson, '{"declared_static": [broken');
-        const validPass = join(tmp, "valid-pass.json");
-        writeFileSync(
-          validPass,
-          JSON.stringify({
-            declared_static: [{ edge_kind: "HTTP_CALL", source_component: "a", target_shape: "/x" }],
-            raw_records: [{ edge_kind: "HTTP_CALL", source_component: "a", target_shape: "/x", observation_count: 1 }],
-          }),
-        );
-        const wrongTypes = join(tmp, "wrong-types.json");
-        writeFileSync(wrongTypes, JSON.stringify({ declared_static: "not-an-array", raw_records: 12345 }));
-        const safeRepo = join(tmp, "repo");
+        const wf = (name: string, val: unknown) => { const p = join(tmp, name); writeFileSync(p, typeof val === "string" ? val : JSON.stringify(val)); return p; };
+        const rec = { edge_kind: "HTTP_CALL", source_component: "a", target_shape: "/x" }, safeRepo = join(tmp, "repo");
+        const badJson = wf("corrupt.json", '{"declared_static": [broken'), validPass = wf("valid-pass.json", { declared_static: [rec], raw_records: [{ ...rec, observation_count: 1 }] }), wrongTypes = wf("wrong-types.json", { declared_static: "not-an-array", raw_records: 12345 });
         mkdirSync(safeRepo, { recursive: true });
         writeFileSync(join(safeRepo, "a.ts"), "export const v = 1;\n");
-
-        // Positive controls: valid CLI invocations succeed (exit 0)
-        const ctrlIngest = spawnSync(BP_INGEST, ["--repo", safeRepo, "--json"], {
-          encoding: "utf8",
-          timeout: 15_000,
-          env: { ...process.env, BP_OVERLAY_URL: "", BP_FACT_URL: "" },
-        });
-        expect(ctrlIngest.error).toBeUndefined();
-        expect(ctrlIngest.status).toBe(0);
-
-        const ctrlGate = spawnSync(BP_GATE, ["check-truth", "--kind", "trace", "--input", validPass], {
-          encoding: "utf8",
-          timeout: 15_000,
-        });
-        expect(ctrlGate.error).toBeUndefined();
-        expect(ctrlGate.status).toBe(0);
-
-        const rawTraversal = `${tmp}/sub/../../../nonexistent-seam-chaos-9999`;
-        const ingestCases: Array<{ args: string[]; expectedCode: number; env?: Record<string, string> }> = [
-          { args: ["--unknown-chaos-flag"], expectedCode: 2 },
-          { args: ["--repo"], expectedCode: 2 },
-          { args: ["--repo", rawTraversal], expectedCode: 1 },
-          { args: ["--repo", safeRepo, "--max-graph-nodes", "NaN"], expectedCode: 2 },
-          { args: ["--repo", safeRepo, "--max-graph-edges", "-999999"], expectedCode: 2 },
-          { args: ["--repo", safeRepo, "--max-clang-files", "1.5"], expectedCode: 2 },
-          // Canary secret in DB URL password must never appear in CLI error output
-          {
-            args: ["--repo", safeRepo, "--json"],
-            expectedCode: 1,
-            env: { BP_OVERLAY_URL: `postgres://bpforge:${CANARY_SECRET}@127.0.0.1:1/bp_overlay`, BP_FACT_URL: "" },
-          },
-        ];
-        for (const c of ingestCases) {
-          const r = spawnSync(BP_INGEST, c.args, {
-            encoding: "utf8",
-            timeout: 15_000,
-            env: { ...process.env, BP_OVERLAY_URL: "", BP_FACT_URL: "", ...(c.env ?? {}) },
-          });
+        const ingestEnv = (extra: Record<string, string> = {}) => ({ ...process.env, BP_OVERLAY_URL: "", BP_FACT_URL: "", ...extra });
+        const runCli = (bin: string, args: string[], env?: Record<string, string>) => spawnSync(bin, args, { encoding: "utf8", timeout: 15_000, ...(env ? { env } : {}) });
+        const ir = (...a: string[]) => ["--repo", safeRepo, ...a], ct = (...a: string[]) => ["check-truth", "--kind", "trace", "--input", ...a];
+        for (const r of [runCli(BP_INGEST, ir("--json"), ingestEnv()), runCli(BP_GATE, ct(validPass))]) {
+          expect(r.error).toBeUndefined();
+          expect(r.status).toBe(0);
+        }
+        for (const [bin, useEnv, cases] of [
+          [BP_INGEST, true, [
+            [["--unknown-chaos-flag"], 2], [["--repo"], 2], [["--repo", `${tmp}/sub/../../../nonexistent-seam-chaos-9999`], 1],
+            [ir("--max-graph-nodes", "NaN"), 2], [ir("--max-graph-edges", "-999999"), 2], [ir("--max-clang-files", "1.5"), 2],
+            [ir("--json"), 1, { BP_OVERLAY_URL: `postgres://bpforge:${CANARY_SECRET}@127.0.0.1:1/bp_overlay`, BP_FACT_URL: "" }],
+          ]],
+          [BP_GATE, false, [
+            [["--unknown-chaos-flag"], 2], [["unknown-subcommand"], 2], [["check-truth"], 2], [["check-truth", "--kind", "bogus", "--input", validPass], 2],
+            [ct(badJson), 1], [ct(join(tmp, "missing-file.json")), 1], [ct(wrongTypes), 1], [ct(validPass, "--mode", "invalid-mode"), 2],
+          ]],
+        ] as Array<[string, boolean, Array<[string[], number, Record<string, string>?]>]>) for (const [args, code, env] of cases) {
+          const r = runCli(bin, args, useEnv ? ingestEnv(env) : env);
           expect(r.error).toBeUndefined();
           expect(r.signal).toBeNull();
-          expect(r.status).toBe(c.expectedCode);
+          expect(r.status).toBe(code);
           assertNoLeak(`${r.stdout}\n${r.stderr}`);
         }
-
-        const gateCases: Array<{ args: string[]; expectedCode: number }> = [
-          { args: ["--unknown-chaos-flag"], expectedCode: 2 },
-          { args: ["unknown-subcommand"], expectedCode: 2 },
-          { args: ["check-truth"], expectedCode: 2 },
-          { args: ["check-truth", "--kind", "bogus", "--input", validPass], expectedCode: 2 },
-          { args: ["check-truth", "--kind", "trace", "--input", badJson], expectedCode: 1 },
-          { args: ["check-truth", "--kind", "trace", "--input", join(tmp, "missing-file.json")], expectedCode: 1 },
-          { args: ["check-truth", "--kind", "trace", "--input", wrongTypes], expectedCode: 1 },
-          { args: ["check-truth", "--kind", "trace", "--input", validPass, "--mode", "invalid-mode"], expectedCode: 2 },
-        ];
-        for (const c of gateCases) {
-          const r = spawnSync(BP_GATE, c.args, { encoding: "utf8", timeout: 15_000 });
-          expect(r.error).toBeUndefined();
-          expect(r.signal).toBeNull();
-          expect(r.status).toBe(c.expectedCode);
-          assertNoLeak(`${r.stdout}\n${r.stderr}`);
-        }
-      } finally {
-        rmSync(tmp, { recursive: true, force: true });
-      }
+      } finally { rmSync(tmp, { recursive: true, force: true }); }
     }, 30_000);
   });
 });

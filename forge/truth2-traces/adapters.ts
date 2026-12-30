@@ -60,49 +60,33 @@ export function ingestOtelSpans(spans: ReadonlyArray<OtelSpanInput>): RedactionR
   return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed, truncated };
 }
 
+const MAX_STRACE_LINE = 4096;
+
 /** Parse strace lines for I/O durability (fsync), dynamic libraries (dlopen/openat *.so), and sockets (connect). */
 export function ingestStraceLog(service: string, logText: string): RedactionReport {
   const edges: SanitizedTraceEdge[] = [];
-  let dropped = 0;
-  let scrubbed = 0, truncated = 0;
+  let dropped = 0, scrubbed = 0, truncated = 0;
+  const push = (r: ReturnType<typeof sanitizeRawTraceRecord>) => { edges.push(r.edge); dropped += r.droppedFields; scrubbed += r.scrubbed; truncated += r.truncated; };
 
-  for (const line of logText.split("\n")) {
+  for (const rawLine of logText.split("\n")) {
+    const line = rawLine.length > MAX_STRACE_LINE ? rawLine.slice(0, MAX_STRACE_LINE) : rawLine;
     // Strip optional strace -f / -t / -tt PID & timestamp prefixes (`[pid 123] 12:34:56.789 ...` or `12345 ...`).
     const trimmed = line.trim().replace(/^(?:\[pid\s+\d+\]\s+|\d+\s+)?(?:\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)?/, "");
     if (!trimmed) continue;
 
-    // IPv4 (sin_port) and IPv6 (sin6_port) outbound socket connects
-    const conn = /^connect\([^,]+,\s*\{[^}]*sin6?_port=htons\((\d+)\)[^}]*\}.*=\s*(-?\d+)/.exec(trimmed);
-    if (conn) {
-      const res = sanitizeRawTraceRecord({
-        edge_kind: "SYSCALL_NET",
-        source_component: service,
-        target: `tcp:port_${conn[1]}`,
-        operation: "connect",
-        status_class: Number(conn[2]) >= 0 ? "OK" : "ERROR",
-        metadata: { syscall_name: "connect" },
-      });
-      edges.push(res.edge);
-      dropped += res.droppedFields;
-      scrubbed += res.scrubbed, truncated += res.truncated;
+    // IPv4 (sin_port) and IPv6 (sin6_port) outbound socket connects (linear non-backtracking match)
+    const conn = /^connect\([^,]+,\s*\{([^}]*)\}[^=\n]*=\s*(-?\d+)/.exec(trimmed);
+    const portM = conn ? /sin6?_port=htons\((\d+)\)/.exec(conn[1]!) : null;
+    if (conn && portM) {
+      push(sanitizeRawTraceRecord({ edge_kind: "SYSCALL_NET", source_component: service, target: `tcp:port_${portM[1]}`, operation: "connect", status_class: Number(conn[2]) >= 0 ? "OK" : "ERROR", metadata: { syscall_name: "connect" } }));
       continue;
     }
 
     // openat(AT_FDCWD, "/usr/lib/libplugin.so", O_RDONLY) = 3 -> only emit OK when fd >= 0 (skip ENOENT probes!)
-    const openSo = /^openat\([^,]+,\s*"([^"]+\.(?:so|dylib|dll)(?:\.\d+)*)"[^)]*\)\s*=\s*(-?\d+)/.exec(trimmed);
-    if (openSo && Number(openSo[2]) >= 0) {
+    const openSo = /^openat\([^,]+,\s*"([^"]+)"[^)]*\)\s*=\s*(-?\d+)/.exec(trimmed);
+    if (openSo && Number(openSo[2]) >= 0 && /\.(?:so|dylib|dll)(?:\.\d+)*$/.test(openSo[1]!)) {
       const libName = openSo[1]!.split("/").pop() ?? "unknown.so";
-      const res = sanitizeRawTraceRecord({
-        edge_kind: "DLOPEN_LOAD",
-        source_component: service,
-        target: libName,
-        operation: "dlopen_runtime_so",
-        status_class: "OK",
-        metadata: { syscall_name: "openat" },
-      });
-      edges.push(res.edge);
-      dropped += res.droppedFields;
-      scrubbed += res.scrubbed, truncated += res.truncated;
+      push(sanitizeRawTraceRecord({ edge_kind: "DLOPEN_LOAD", source_component: service, target: libName, operation: "dlopen_runtime_so", status_class: "OK", metadata: { syscall_name: "openat" } }));
       continue;
     }
 
@@ -110,55 +94,38 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
     const syncM = /^(fsync|fdatasync|fcntl)\(([^)]*)\)\s*=\s*(-?\d+)/.exec(trimmed);
     if (syncM && (syncM[1] !== "fcntl" || syncM[2]!.includes("F_FULLFSYNC"))) {
       const op = syncM[1] === "fcntl" ? "F_FULLFSYNC" : syncM[1]!;
-      const res = sanitizeRawTraceRecord({
-        edge_kind: "SYSCALL_IO",
-        source_component: service,
-        target: "durable_sync",
-        operation: op,
-        status_class: Number(syncM[3]) === 0 ? "OK" : "ERROR",
-        metadata: { syscall_name: op },
-      });
-      edges.push(res.edge);
-      dropped += res.droppedFields;
-      scrubbed += res.scrubbed, truncated += res.truncated;
+      push(sanitizeRawTraceRecord({ edge_kind: "SYSCALL_IO", source_component: service, target: "durable_sync", operation: op, status_class: Number(syncM[3]) === 0 ? "OK" : "ERROR", metadata: { syscall_name: op } }));
     }
   }
 
   return { edges, dropped_fields_count: dropped, secret_patterns_scrubbed: scrubbed, truncated };
 }
 
+function isSqliteFullScan(planText: string): boolean {
+  for (const line of planText.split("\n")) {
+    const m = /\bSCAN\b(.*)$/.exec(line);
+    if (!m) continue;
+    const rest = m[1]!.trim();
+    if (/^(?:CONSTANT[ \t]+ROW|SUBQUERY)\b/.test(rest) || /\bUSING[ \t]+(?:COVERING[ \t]+)?INDEX\b/.test(rest)) continue;
+    if (/^(?:TABLE[ \t]+)?(?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*\b/.test(rest)) return true;
+  }
+  return false;
+}
+
 /** Parse Postgres EXPLAIN (ANALYZE, BUFFERS) or SQLite EXPLAIN QUERY PLAN output for table scans & shapes. */
 export function ingestExplainPlan(service: string, sqlQuery: string, planText: string): RedactionReport {
-  const hasSeqScan =
-    /\bSeq Scan\b/i.test(planText) ||
-    /\bSCAN[ \t]+(?:TABLE[ \t]+)?(?:[A-Za-z_]\w*\.)?(?!CONSTANT[ \t]+ROW\b|SUBQUERY\b)[A-Za-z_]\w*\b(?![ \t]+(?:(?:AS[ \t]+)?[A-Za-z_]\w*[ \t]+)?USING[ \t]+(?:COVERING[ \t]+)?INDEX)/.test(planText);
+  const hasSeqScan = /\bSeq Scan\b/i.test(planText) || isSqliteFullScan(planText);
   // Find maximum (rows * loops) across ALL plan nodes (never stop at an outer Limit node!).
   let maxRows = 0;
-  const rowRe = /actual time=[\d.]+\.\.[\d.]+\s+rows=(\d+)\s+loops=(\d+)/gi;
+  const rowRe = /actual time=\d+(?:\.\d+)?\.\.\d+(?:\.\d+)?\s+rows=(\d+)\s+loops=(\d+)/gi;
   let rm: RegExpExecArray | null;
   while ((rm = rowRe.exec(planText)) !== null) {
     const total = Number(rm[1]) * Math.max(1, Number(rm[2]));
     if (total > maxRows) maxRows = total;
   }
   const rowsBucket = maxRows >= 100_000 ? "100k+" : maxRows >= 10_000 ? "10k-100k" : maxRows >= 1_000 ? "1k-10k" : "<1k";
-
-  const res = sanitizeRawTraceRecord({
-    edge_kind: "SQL_QUERY",
-    source_component: service,
-    target: sqlQuery,
-    operation: "explain_plan",
-    status_class: "OK",
-    metadata: {
-      plan_has_seq_scan: hasSeqScan,
-      plan_rows_bucket: rowsBucket,
-    },
-  });
-  return {
-    edges: [res.edge],
-    dropped_fields_count: res.droppedFields,
-    secret_patterns_scrubbed: res.scrubbed,
-    truncated: res.truncated,
-  };
+  const res = sanitizeRawTraceRecord({ edge_kind: "SQL_QUERY", source_component: service, target: sqlQuery, operation: "explain_plan", status_class: "OK", metadata: { plan_has_seq_scan: hasSeqScan, plan_rows_bucket: rowsBucket } });
+  return { edges: [res.edge], dropped_fields_count: res.droppedFields, secret_patterns_scrubbed: res.scrubbed, truncated: res.truncated };
 }
 
 /** Parse ASan / UBSan / TSan / LSan sanitizer stderr into sanitized runtime findings (zero raw ASLR addresses). */

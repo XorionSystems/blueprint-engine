@@ -131,9 +131,10 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
       if (doc.declared_static.some((d) => !isPlainObj(d) || !isNonEmptyStr(d.edge_kind) || !VALID_EDGE_KINDS.has(d.edge_kind as TraceEdgeKind) || !isNonEmptyStr(d.source_component) || !isNonEmptyStr(d.target_shape))) return failTruth("INVALID_TRACE_INPUT");
       if (hasRaw && (!Array.isArray(doc.raw_records) || doc.raw_records.some((r) => !isPlainObj(r) || !isNonEmptyStr(r.edge_kind) || !VALID_EDGE_KINDS.has(r.edge_kind as TraceEdgeKind) || (r.observation_count !== undefined && !isPosInt(r.observation_count))))) return failTruth("INVALID_TRACE_INPUT");
       if (hasOtel && (!Array.isArray(doc.otel_spans) || doc.otel_spans.some((s) => !isPlainObj(s) || !isNonEmptyStr(s.service) || !isNonEmptyStr(s.name) || (s.attributes !== undefined && !isPlainObj(s.attributes)) || (s.status !== undefined && s.status !== "OK" && s.status !== "ERROR") || (s.kind !== undefined && s.kind !== "CLIENT" && s.kind !== "SERVER" && s.kind !== "INTERNAL")))) return failTruth("INVALID_TRACE_INPUT");
-      if (hasStrace && (!isPlainObj(doc.strace_log) || !isNonEmptyStr(doc.strace_log.service) || typeof doc.strace_log.log !== "string")) return failTruth("INVALID_TRACE_INPUT");
-      if (hasExplain && (!isPlainObj(doc.explain_plan) || !isNonEmptyStr(doc.explain_plan.service) || typeof doc.explain_plan.sql !== "string" || typeof doc.explain_plan.plan !== "string")) return failTruth("INVALID_TRACE_INPUT");
-      if (hasSan && (!isPlainObj(doc.sanitizer_log) || !isNonEmptyStr(doc.sanitizer_log.service) || typeof doc.sanitizer_log.stderr !== "string")) return failTruth("INVALID_TRACE_INPUT");
+      const MAX_ADAPTER_CHARS = 256 * 1024;
+      if (hasStrace && (!isPlainObj(doc.strace_log) || !isNonEmptyStr(doc.strace_log.service) || typeof doc.strace_log.log !== "string" || doc.strace_log.log.length > MAX_ADAPTER_CHARS)) return failTruth("INVALID_TRACE_INPUT");
+      if (hasExplain && (!isPlainObj(doc.explain_plan) || !isNonEmptyStr(doc.explain_plan.service) || typeof doc.explain_plan.sql !== "string" || typeof doc.explain_plan.plan !== "string" || doc.explain_plan.sql.length > MAX_ADAPTER_CHARS || doc.explain_plan.plan.length > MAX_ADAPTER_CHARS)) return failTruth("INVALID_TRACE_INPUT");
+      if (hasSan && (!isPlainObj(doc.sanitizer_log) || !isNonEmptyStr(doc.sanitizer_log.service) || typeof doc.sanitizer_log.stderr !== "string" || doc.sanitizer_log.stderr.length > MAX_ADAPTER_CHARS)) return failTruth("INVALID_TRACE_INPUT");
       let scrubbed = 0, dropped = 0, truncated = 0;
       const edges: SanitizedTraceEdge[] = [];
       const addReport = (rep: { edges: SanitizedTraceEdge[]; dropped_fields_count: number; secret_patterns_scrubbed: number; truncated: number }) => { edges.push(...rep.edges); dropped += rep.dropped_fields_count; scrubbed += rep.secret_patterns_scrubbed; truncated += rep.truncated; };
@@ -144,7 +145,7 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
       if (hasSan) addReport(ingestSanitizerLog(doc.sanitizer_log.service as string, doc.sanitizer_log.stderr as string));
       const drift = detectContractDrift(doc.declared_static as DeclaredStaticEdge[], edges, doc.min_observations !== undefined ? { minObservationsForDrift: doc.min_observations as number } : {});
       const ok = drift.drift_events.length === 0;
-      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, scrubbed, dropped, truncated, drift_count: drift.drift_events.length, drift_events: drift.drift_events, cold_static_preserved_count: drift.cold_static_preserved_count }))}` };
+      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, observed_edges: edges.length, scrubbed, dropped, truncated, drift_count: drift.drift_events.length, drift_events: drift.drift_events, cold_static_preserved_count: drift.cold_static_preserved_count }))}` };
     }
     if (kind === "formal") {
       if (!Array.isArray(doc.clauses) || !isPlainObj(doc.spec_files)) return failTruth("INVALID_FORMAL_INPUT");
