@@ -12,6 +12,7 @@ matchesAny(finding["match"], [
   `postgres://[^@\s]+@db/`,
   `postgres://[^@\s]+@db\b`,
   `postgres://[^@\s]+@127\.0\.0\.1:1/x`,
+  `postgres://secret:leak@127\.0\.0\.1/db`,
   `postgres://user:pass@host/db`,
   `"password":\s*"hunter2"`,
   `secret="hunter2"`,

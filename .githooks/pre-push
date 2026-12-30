@@ -2,4 +2,8 @@
 # Tracked pre-push governance hook (install via scripts/install-hooks.sh).
 set -euo pipefail
 repo_root=$(git rev-parse --show-toplevel)
+# Clear hook-injected GIT_DIR/GIT_WORK_TREE/etc. so temp git repos inside bun test stay isolated.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+cd "$repo_root"
 exec "$repo_root/bin/gate"
