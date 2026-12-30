@@ -97,22 +97,29 @@ const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.is
 const failTruth = (code: string, extra: Record<string, unknown> = {}) => ({ exitCode: 1, output: `FAIL observed: ${stripControlAndBidi(JSON.stringify({ ok: false, code, ...extra }))}` });
 
 async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output: string }> {
-  let kind = "", inputArg = "";
+  let kind = "", layer = "", inputArg = "";
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--kind") kind = argv[++i] ?? "";
+    else if (a === "--layer") layer = argv[++i] ?? "";
     else if (a === "--input") inputArg = argv[++i] ?? "";
     else return { exitCode: 2, output: `FAIL observed: unknown flag: ${cleanDetail(a)}` };
   }
-  if (!inputArg || !["trace", "formal", "physics", "grounding"].includes(kind)) {
-    return { exitCode: 2, output: "FAIL observed: usage: bp-gate check-truth --kind <trace|formal|physics|grounding> --input <FILE|->" };
-  }
+  if (layer === "static") return { exitCode: 2, output: "FAIL observed: Static Check runs in bp ingest" };
+  if (kind && layer) return { exitCode: 2, output: "FAIL observed: pass --kind or --layer, not both" };
+  if (!kind) kind = layer === "runtime" ? "trace" : layer === "build" ? "physics" : "";
+  if (!inputArg || (kind ? !["trace", "formal", "physics", "grounding"].includes(kind) : layer !== "review")) return { exitCode: 2, output: "FAIL observed: usage: bp-gate check-truth (--kind <trace|formal|physics|grounding> | --layer <runtime|review|build>) --input <FILE|->" };
   let doc: Record<string, unknown>;
   try {
     const parsed = readJsonArg(inputArg);
     if (!isPlainObj(parsed)) return failTruth("INVALID_TRUTH_INPUT", { detail: "input must be a JSON object" });
     doc = parsed;
   } catch (e) { return failTruth("INVALID_TRUTH_INPUT", { detail: cleanDetail((e as Error).message) }); }
+  if (!kind && layer === "review") {
+    const hasF = doc.clauses !== undefined || doc.spec_files !== undefined, hasG = doc.r0_check !== undefined || doc.semver_fix !== undefined || doc.advisory_scan !== undefined;
+    if (hasF && hasG) return { exitCode: 2, output: "FAIL observed: ambiguous --layer review input (both formal and grounding keys present; pass --kind)" };
+    if (!(kind = hasF ? "formal" : hasG ? "grounding" : "")) return failTruth("INVALID_TRUTH_INPUT", { detail: "could not infer formal or grounding from --layer review input" });
+  }
   try {
     if (kind === "trace") {
       if (!Array.isArray(doc.declared_static) || !Array.isArray(doc.raw_records)) return failTruth("INVALID_TRACE_INPUT");
@@ -163,9 +170,9 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
   } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
 }
 
-const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--run] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL]";
+const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--run] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
 
-export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; output: string }> {
+async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output: string }> {
   const cmd = argv[0];
   if (cmd === "--help" || cmd === "-h") return { exitCode: 0, output: BP_GATE_USAGE };
   if (cmd === "test-impact") return runTestImpact(argv);
@@ -176,38 +183,41 @@ export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; 
     if (a === "--overlay-url") overlayUrl = argv[++i] ?? "";
     else if (a === "--receipt" || a === "--plan") fileArg = argv[++i] ?? "";
   }
-  if (!overlayUrl || !fileArg || (cmd !== "verify-receipt" && cmd !== "check-merge")) {
-    return { exitCode: 2, output: `FAIL observed: ${BP_GATE_USAGE}` };
-  }
+  if (!overlayUrl || !fileArg || (cmd !== "verify-receipt" && cmd !== "check-merge")) return { exitCode: 2, output: `FAIL observed: ${BP_GATE_USAGE}` };
   if (cmd === "verify-receipt") {
     let receipt: ActuationReceipt;
     try {
       receipt = readJsonArg(fileArg) as ActuationReceipt;
       const badItem = !Array.isArray(receipt?.read_set) || receipt.read_set.some((it) => !it || typeof it !== "object" || Array.isArray(it) || typeof it.logical_node_id !== "string" || !it.logical_node_id || typeof it.canonical_sha256 !== "string" || !it.canonical_sha256 || typeof it.dep_closure_sha !== "string" || !it.dep_closure_sha);
-      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || typeof receipt.overlay_epoch_uuid !== "string" || typeof receipt.read_seq !== "number" || badItem) {
-        return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_RECEIPT_JSON","detail":"malformed actuation receipt"}' };
-      }
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || typeof receipt.overlay_epoch_uuid !== "string" || typeof receipt.read_seq !== "number" || badItem) return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_RECEIPT_JSON","detail":"malformed actuation receipt"}' };
     } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_RECEIPT_JSON", detail: String((e as Error).message).slice(0, 160) })}` }; }
     const ledger = new GovernanceLedger(overlayUrl);
-    try {
-      const res = await ledger.verifyActuationReceipt(receipt);
-      return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` };
-    } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
+    try { const res = await ledger.verifyActuationReceipt(receipt); return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` }; }
+    catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
     finally { await ledger.close().catch(() => {}); }
   }
   let plan: Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
   try {
     plan = readJsonArg(fileArg) as Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
-    if (!plan || typeof plan !== "object" || !plan.base_cursor || !plan.branch_a || !plan.branch_b) {
-      return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_MERGE_PLAN_JSON","detail":"malformed merge plan"}' };
-    }
+    if (!plan || typeof plan !== "object" || !plan.base_cursor || !plan.branch_a || !plan.branch_b) return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_MERGE_PLAN_JSON","detail":"malformed merge plan"}' };
   } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_MERGE_PLAN_JSON", detail: String((e as Error).message).slice(0, 160) })}` }; }
   const overlay = new PgOverlayStore({ connectionUrl: overlayUrl });
-  try {
-    const res = await overlay.checkBranchMergeOcc(plan);
-    return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` };
-  } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
+  try { const res = await overlay.checkBranchMergeOcc(plan); return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` }; }
+  catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
   finally { await overlay.close().catch(() => {}); }
+}
+
+export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; output: string }> {
+  let mode = process.env.BP_GATE_MODE ?? "enforce", sarif = false;
+  const sub: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--sarif") sarif = true; else if (a === "--mode") mode = argv[++i] ?? ""; else if (a.startsWith("--mode=")) mode = a.slice(7); else sub.push(a);
+  }
+  if (mode !== "enforce" && mode !== "shadow") return { exitCode: 2, output: `FAIL observed: invalid --mode ${cleanDetail(mode)} (expected enforce|shadow)` };
+  const res = await runBpGateCore(sub), shadow = mode === "shadow", exitCode = shadow && res.exitCode === 1 ? 0 : res.exitCode;
+  if (sarif && res.exitCode !== 2) return { exitCode, output: JSON.stringify({ $schema: "https://json.schemastore.org/sarif-2.1.0.json", version: "2.1.0", runs: [{ tool: { driver: { name: "bp-gate", version: "1.0.0" } }, results: res.exitCode === 0 ? [] : [{ ruleId: `BP-GATE-${String(sub[0] ?? "CHECK").toUpperCase()}`, level: shadow ? "note" : "error", message: { text: cleanDetail(res.output) }, properties: { mode, hypothetical_verdict: "WOULD_BLOCK" } }] }] }) };
+  return { exitCode, output: shadow && res.exitCode === 1 ? `PASS [SHADOW_WOULD_BLOCK] ${res.output}` : res.output };
 }
 
 if (import.meta.main) {

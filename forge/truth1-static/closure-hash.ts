@@ -317,100 +317,111 @@ function isNumericDigitSeparator(src: string, idx: number): boolean {
   return /[0-9]/.test(src[j]!) && (j === 0 || !/[A-Za-z0-9_$]/.test(src[j - 1]!));
 }
 
+const STRIP_CACHE = new Map<string, string>();
+
 /** Language-aware fail-closed comment & string lexer preserving line numbers (C/C++, JS/TS/JSX/TSX, Python, Rust, Go). */
 export function stripCommentsAndStrings(src: string, keepStrings = false, allowBacktick = true, collapseCommentNl = false, allowRawStrings = true, langArg?: LexLang | boolean): string {
   const lang: LexLang = typeof langArg === "string" ? langArg : langArg === true ? "js" : allowRawStrings ? "cpp" : "c";
+  const cacheKey = `${lang}:${keepStrings ? 1 : 0}:${allowBacktick ? 1 : 0}:${collapseCommentNl ? 1 : 0}:${allowRawStrings ? 1 : 0}:${src}`;
+  const cached = STRIP_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
   const isJs = lang === "js" || lang === "jsx", isJsx = lang === "jsx", isPy = lang === "py", isRs = lang === "rs", isGo = lang === "go";
   const backtick = isJs || isGo || (allowBacktick && lang === "other");
   src = src.replace(/\r\n|\r/g, "\n");
-  let out = "", i = 0, lastCloseRegex = true, lastParen = "expr", tagAngles = 0;
+  const chunks: string[] = [];
+  let tail = "", i = 0, lastCloseRegex = true, lastParen = "expr", tagAngles = 0;
+  const emit = (s: string) => {
+    chunks.push(s);
+    if (!/\S/.test(s)) { if (tail.length > 0 && tail[tail.length - 1] !== " ") tail += " "; }
+    else { tail += s.length === 1 ? s : s.replace(/\s+/g, " "); if (tail.length > 1024) tail = tail.slice(tail.length - 512); }
+  };
   const n = src.length, owners: Array<"code" | "tpl" | "jsx_expr"> = [], pStack: string[] = [], bStack: boolean[] = [], jsxModes: Array<"jsx_text" | "jsx_tag" | "jsx_expr"> = [];
   const scanTpl = () => {
     while (i < n && src[i] !== "`") {
-      if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "; i += 2; continue; }
-      if (isJs && src[i] === "$" && src[i + 1] === "{") { out += "${"; i += 2; owners.push("tpl"); return; }
-      out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++;
+      if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; emit(keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "); i += 2; continue; }
+      if (isJs && src[i] === "$" && src[i + 1] === "{") { emit("${"); i += 2; owners.push("tpl"); return; }
+      emit(src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "); i++;
     }
-    if (i < n && src[i] === "`") { out += "`"; i++; }
+    if (i < n && src[i] === "`") { emit("`"); i++; }
   };
   while (i < n) {
     const c = src[i]!, d = src[i + 1], jMode = jsxModes[jsxModes.length - 1];
     if (jMode === "jsx_text") {
-      if (c === "{") { out += "{"; i++; owners.push("jsx_expr"); jsxModes.push("jsx_expr"); continue; }
+      if (c === "{") { emit("{"); i++; owners.push("jsx_expr"); jsxModes.push("jsx_expr"); continue; }
       if (c === "<" && d === "/") {
-        while (i < n && src[i] !== ">") { out += src[i]!; i++; }
-        if (i < n) { out += ">"; i++; }
+        while (i < n && src[i] !== ">") { emit(src[i]!); i++; }
+        if (i < n) { emit(">"); i++; }
         jsxModes.pop(); continue;
       }
       if (c === "<" && looksLikeJsxTag(src, i)) {
-        if (d === ">") { out += "<>"; i += 2; jsxModes.push("jsx_text"); continue; }
-        out += "<"; i++; tagAngles = 0; jsxModes.push("jsx_tag"); continue;
+        if (d === ">") { emit("<>"); i += 2; jsxModes.push("jsx_text"); continue; }
+        emit("<"); i++; tagAngles = 0; jsxModes.push("jsx_tag"); continue;
       }
-      out += c === "\n" ? "\n" : keepStrings ? c : " "; i++; continue;
+      emit(c === "\n" ? "\n" : keepStrings ? c : " "); i++; continue;
     }
     if (jMode === "jsx_tag") {
-      if (c === "{") { out += "{"; i++; owners.push("jsx_expr"); jsxModes.push("jsx_expr"); continue; }
-      if (c === "<") { tagAngles++; out += "<"; i++; continue; }
-      if (c === "/" && d === ">" && tagAngles === 0) { out += "/>"; i += 2; jsxModes.pop(); continue; }
-      if (c === ">") { if (tagAngles > 0) tagAngles--; else jsxModes[jsxModes.length - 1] = "jsx_text"; out += ">"; i++; continue; }
+      if (c === "{") { emit("{"); i++; owners.push("jsx_expr"); jsxModes.push("jsx_expr"); continue; }
+      if (c === "<") { tagAngles++; emit("<"); i++; continue; }
+      if (c === "/" && d === ">" && tagAngles === 0) { emit("/>"); i += 2; jsxModes.pop(); continue; }
+      if (c === ">") { if (tagAngles > 0) tagAngles--; else jsxModes[jsxModes.length - 1] = "jsx_text"; emit(">"); i++; continue; }
     }
     if (isPy) {
-      if (c === "#") { while (i < n && src[i] !== "\n") (out += " "), i++; continue; }
+      if (c === "#") { while (i < n && src[i] !== "\n") { emit(" "); i++; } continue; }
       if ((c === '"' || c === "'") && src[i + 1] === c && src[i + 2] === c) {
-        const q3 = c + c + c; out += q3; i += 3;
+        const q3 = c + c + c; emit(q3); i += 3;
         while (i < n && !src.startsWith(q3, i)) {
-          if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "; i += 2; continue; }
-          out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++;
+          if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; emit(keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "); i += 2; continue; }
+          emit(src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "); i++;
         }
-        if (src.startsWith(q3, i)) { out += q3; i += 3; }
+        if (src.startsWith(q3, i)) { emit(q3); i += 3; }
         continue;
       }
     } else {
       if (c === "/" && d === "/") {
-        while (i < n && src[i] !== "\n" && (!isJs || (src[i] !== "\u2028" && src[i] !== "\u2029"))) (out += " "), i++;
-        if (isJs && (src[i] === "\u2028" || src[i] === "\u2029")) { out += "\n"; i++; }
+        while (i < n && src[i] !== "\n" && (!isJs || (src[i] !== "\u2028" && src[i] !== "\u2029"))) { emit(" "); i++; }
+        if (isJs && (src[i] === "\u2028" || src[i] === "\u2029")) { emit("\n"); i++; }
         continue;
       }
       if (c === "/" && d === "*") {
-        out += "  "; i += 2;
+        emit("  "); i += 2;
         let depth = 1;
         while (i < n && depth > 0) {
-          if (isRs && src[i] === "/" && src[i + 1] === "*") { depth++; out += "  "; i += 2; continue; }
-          if (src[i] === "*" && src[i + 1] === "/") { depth--; out += "  "; i += 2; continue; }
-          out += src[i] === "\n" && !collapseCommentNl ? "\n" : " "; i++;
+          if (isRs && src[i] === "/" && src[i + 1] === "*") { depth++; emit("  "); i += 2; continue; }
+          if (src[i] === "*" && src[i + 1] === "/") { depth--; emit("  "); i += 2; continue; }
+          emit(src[i] === "\n" && !collapseCommentNl ? "\n" : " "); i++;
         }
         continue;
       }
     }
-    if (isJs && (c === "\u2028" || c === "\u2029")) { out += "\n"; i++; continue; }
+    if (isJs && (c === "\u2028" || c === "\u2029")) { emit("\n"); i++; continue; }
     if (isJsx && c === "<" && jMode !== "jsx_tag") {
-      const t = out.trimEnd();
+      const t = tail.trimEnd();
       if ((t.endsWith(")") || t.endsWith("}") ? lastCloseRegex : isJsRegexStart(t) || t.endsWith("=>")) && looksLikeJsxTag(src, i)) {
-        if (d === ">") { out += "<>"; i += 2; jsxModes.push("jsx_text"); continue; }
-        out += "<"; i++; tagAngles = 0; jsxModes.push("jsx_tag"); continue;
+        if (d === ">") { emit("<>"); i += 2; jsxModes.push("jsx_text"); continue; }
+        emit("<"); i++; tagAngles = 0; jsxModes.push("jsx_tag"); continue;
       }
     }
     if (isJs && c === "/" && d !== "/" && d !== "*" && jMode !== "jsx_tag") {
-      const t = out.trimEnd();
+      const t = tail.trimEnd();
       if (t.endsWith(")") || t.endsWith("}") ? lastCloseRegex : isJsRegexStart(t)) {
-        out += "/"; i++;
+        emit("/"); i++;
         let inClass = false;
         while (i < n && src[i] !== "\n" && src[i] !== "\u2028" && src[i] !== "\u2029") {
-          if (src[i] === "\\" && i + 1 < n) { out += keepStrings ? src[i]! + src[i + 1]! : "  "; i += 2; continue; }
+          if (src[i] === "\\" && i + 1 < n) { emit(keepStrings ? src[i]! + src[i + 1]! : "  "); i += 2; continue; }
           if (src[i] === "[") inClass = true;
           else if (src[i] === "]") inClass = false;
-          else if (src[i] === "/" && !inClass) { out += "/"; i++; break; }
-          out += keepStrings ? src[i]! : " "; i++;
+          else if (src[i] === "/" && !inClass) { emit("/"); i++; break; }
+          emit(keepStrings ? src[i]! : " "); i++;
         }
         continue;
       }
     }
     if (isRs && (c === "r" || ((c === "b" || c === "c") && d === "r")) && (i === 0 || !/[\p{ID_Continue}$]$/u.test(src.slice(Math.max(0, i - 2), i)))) {
-      const rm = /^(?:b|c)?r(#*)"/.exec(src.slice(i));
+      const rm = /^(?:b|c)?r(#*)"/.exec(src.slice(i, i + 64));
       if (rm) {
         const endM = `"${rm[1]!}`, closeIdx = src.indexOf(endM, i + rm[0].length);
         const endPos = closeIdx === -1 ? n : closeIdx + endM.length, slice = src.slice(i, endPos);
-        out += keepStrings ? slice : slice.replace(/[^\n]/g, " "); i = endPos; continue;
+        emit(keepStrings ? slice : slice.replace(/[^\n]/g, " ")); i = endPos; continue;
       }
     }
     if (allowRawStrings && !isJs && !isPy && !isRs && !isGo && c === "R" && d === '"' && isRawPrefix(src, i)) {
@@ -418,47 +429,50 @@ export function stripCommentsAndStrings(src: string, keepStrings = false, allowB
       if (openParen !== -1 && openParen - (i + 2) <= 16 && !/[\s)\\]/.test(src.slice(i + 2, openParen))) {
         const endMarker = `)${src.slice(i + 2, openParen)}"`, closeIdx = src.indexOf(endMarker, openParen + 1);
         const endPos = closeIdx === -1 ? n : closeIdx + endMarker.length, slice = src.slice(i, endPos);
-        out += keepStrings ? slice : slice.replace(/[^\n]/g, " "); i = endPos; continue;
+        emit(keepStrings ? slice : slice.replace(/[^\n]/g, " ")); i = endPos; continue;
       }
     }
     if (backtick && c === "`") {
-      out += "`"; i++;
-      if (isGo) { while (i < n && src[i] !== "`") { out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++; } if (i < n) { out += "`"; i++; } }
+      emit("`"); i++;
+      if (isGo) { while (i < n && src[i] !== "`") { emit(src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "); i++; } if (i < n) { emit("`"); i++; } }
       else scanTpl();
       continue;
     }
     if (isRs && c === "'") {
-      const cm = RS_CHAR_RE.exec(src.slice(i));
-      if (cm) { out += keepStrings ? cm[0] : `'${" ".repeat(cm[0].length - 2)}'`; i += cm[0].length; continue; }
-      out += c; i++; continue;
+      const cm = RS_CHAR_RE.exec(src.slice(i, i + 32));
+      if (cm) { emit(keepStrings ? cm[0] : `'${" ".repeat(cm[0].length - 2)}'`); i += cm[0].length; continue; }
+      emit(c); i++; continue;
     }
-    if (!isJs && !isPy && !isRs && c === "'" && isNumericDigitSeparator(src, i)) { out += c; i++; continue; }
+    if (!isJs && !isPy && !isRs && c === "'" && isNumericDigitSeparator(src, i)) { emit(c); i++; continue; }
     if (c === '"' || c === "'") {
-      const q = c; out += q; i++;
+      const q = c; emit(q); i++;
       while (i < n && src[i] !== q && (isRs || src[i] !== "\n")) {
-        if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; out += keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "; i += 2; continue; }
-        out += src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "; i++;
+        if (src[i] === "\\" && i + 1 < n) { const nxt = src[i + 1]!; emit(keepStrings ? src[i]! + nxt : nxt === "\n" ? " \n" : "  "); i += 2; continue; }
+        emit(src[i] === "\n" ? "\n" : keepStrings ? src[i]! : " "); i++;
       }
-      if (i < n && src[i] === q) (out += q), i++;
+      if (i < n && src[i] === q) { emit(q); i++; }
       continue;
     }
     if (isJs && c === "(") {
-      const t = out.trimEnd();
+      const t = tail.trimEnd();
       const fnM = /(?<!\.\s*)(?<![\p{ID_Continue}$])(?:async\s+)?function\b(?:\s*\*?\s*[\p{ID_Start}$_][\p{ID_Continue}$]*)?$/u.exec(t);
       pStack.push(/(?<!\.\s*)(?<![\p{ID_Continue}$])(?:if|while|for|with)$/u.test(t) ? "ctrl" : fnM ? (isJsExprPrefix(t.slice(0, fnM.index).trimEnd(), bStack) ? "fnexpr" : "fndecl") : "expr");
     } else if (isJs && c === ")") {
       lastParen = pStack.pop() ?? "expr"; lastCloseRegex = lastParen === "ctrl";
     } else if (c === "{") {
       owners.push("code");
-      if (isJs) bStack.push(isJsObjBrace(out.trimEnd(), bStack, lastParen));
+      if (isJs) bStack.push(isJsObjBrace(tail.trimEnd(), bStack, lastParen));
     } else if (c === "}") {
       const own = owners.pop();
-      if (own === "tpl") { out += "}"; i++; scanTpl(); continue; }
-      if (own === "jsx_expr") { jsxModes.pop(); out += "}"; i++; continue; }
+      if (own === "tpl") { emit("}"); i++; scanTpl(); continue; }
+      if (own === "jsx_expr") { jsxModes.pop(); emit("}"); i++; continue; }
       if (isJs) lastCloseRegex = bStack.length > 0 ? !bStack.pop()! : true;
     }
-    out += c; i++;
+    emit(c); i++;
   }
+  const out = chunks.join("");
+  if (STRIP_CACHE.size >= 24) STRIP_CACHE.clear();
+  STRIP_CACHE.set(cacheKey, out);
   return out;
 }
 

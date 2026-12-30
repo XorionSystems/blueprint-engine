@@ -1,9 +1,9 @@
-# Xorion Blueprint Engine (`blueprint-engine`)
+# Xorion Blueprint Core Engine (`blueprint-engine`)
 
-Decoupled **4-Truth Mechanical Verification Engine**, **S25 Verifying-Trace Hybrid Kernel**, and **Fast Progressive Agent Query Plane (HTTP + MCP)** for software code contracts.
+Decoupled **4-Layer Verification Engine** (Static Check, Runtime Check, Outside Review, Build Check), incremental memo verification kernel, and **Fast Progressive Agent Query Plane (HTTP + MCP)** for software code contracts.
 
-> **Zero runtime npm dependencies · 15 Postgres 16 SQL tables · C++23 Clang AST + Polyglot intake · Sub-2 KB MCP envelopes.**
-> Hosted SaaS & documentation: [https://xorionsystems.cloud](https://xorionsystems.cloud)
+> **Zero runtime npm dependencies · 15 Postgres 16 SQL tables · Clang 19 C++23 AST + Polyglot intake · Compact (< 2 KB) MCP responses.**
+> Hosted platform & documentation: [https://xorionsystems.cloud](https://xorionsystems.cloud)
 
 ---
 
@@ -13,9 +13,9 @@ Decoupled **4-Truth Mechanical Verification Engine**, **S25 Verifying-Trace Hybr
   - *Immutable Fact Plane (Git-only):* canonical IR anchored to `repo@commit_sha:path#symbol`.
   - *Durable Overlay Plane (Postgres 16 `bp_overlay`):* [`migrations/overlay/0001_init.sql`](migrations/overlay/0001_init.sql)–[`0005_hosted_hardening.sql`](migrations/overlay/0005_hosted_hardening.sql) — monotonic `(overlay_epoch_uuid, logical_seq)` cursor with restore-timeline/DB-OID fencing, `v_node_verdict` 3-valued verdict view, output-hash retraction, single-CTE `FOR SHARE` ancestor checks, `clock_timestamp()` leases, tamper-evident `bp_ledger`, fenced `bp_ops_job` queue, DB-enforced independent-family `decision_receipts`, and least-privilege `bp_timeline_id()`.
   - *Rebuildable Fact Index (Postgres 16 `bp_fact_index`):* [`migrations/fact-index/0001_init.sql`](migrations/fact-index/0001_init.sql)–[`0002_watermark_and_swap.sql`](migrations/fact-index/0002_watermark_and_swap.sql) — zero-blackout shadow-table atomic swap, overlay watermark parity (`FACT_INDEX_SKEW`), lexical + semantic symbol-graph retrieval, and `LEXICAL_CANDIDATE` quarantine.
-- **4-Truth Forge + S25 Hybrid Memo Kernel:** [`forge/`](forge/) & [`packages/memo-kernel/`](packages/memo-kernel/) — RFC 8785 JCS closure hashing, streaming `clang++` C++23 STL AST & ABI extraction (`compile_commands.json` aware + realpath confinement), polyglot TypeScript/Go/Python/Rust/non-git intake, Truth 2 runtime traces + drift detection, Truth 3 independent-family blind critic & witness verification, Truth 4 host-fingerprinted physics gate, and persistent `VerifyingMemoKernel`.
-- **Fast Progressive Query Plane (HTTP/JSON + Streamable HTTP MCP):** [`packages/query-plane/`](packages/query-plane/) — loopback-guarded server with deterministic `_prefix`-first `< 2 KB` envelopes validated against [`schemas/envelope.schema.json`](schemas/envelope.schema.json), `MCP_TOOLS_SHA256` pin, HMAC-SHA256 single-use-nonce overrides, and monotone post-compaction `SESSION_TAINT` ack tokens.
-- **Grounding, Tenancy & CLIs:** [`packages/grounding/`](packages/grounding/), [`packages/tenancy/`](packages/tenancy/), [`bin/bp-ingest`](bin/bp-ingest), [`bin/bp-gate`](bin/bp-gate) — fail-closed `503` advisory scanning, ICANN-only PSL Sybil defense, PG-backed `PROVISIONAL_HOLD` / `FetchTicketLimiter` / `S2` quarantine, DB-per-tenant SCRAM-SHA-256 isolation, actuation TOCTOU verification (`bp-gate verify-receipt`), cross-branch semantic OCC (`bp-gate check-merge`), test-impact routing (`bp-gate test-impact`), and truth verification (`bp-gate check-truth`).
+- **4-Layer Verification & Incremental Memo Kernel:** [`forge/`](forge/) & [`packages/memo-kernel/`](packages/memo-kernel/) — RFC 8785 JCS closure hashing, streaming Clang 19 `clang++` C++23 STL AST & ABI extraction (`compile_commands.json` aware + realpath confinement), polyglot TypeScript/Go/Python/Rust/non-git intake, Runtime Check trace drift detection, Outside Review independent-family blind critic & witness verification, Build Check host-fingerprinted performance gate, and persistent `VerifyingMemoKernel`.
+- **Fast Progressive Query Plane (HTTP/JSON + Streamable HTTP MCP):** [`packages/query-plane/`](packages/query-plane/) — loopback-guarded server with deterministic `_prefix`-first `< 2 KB` envelopes validated against [`schemas/envelope.schema.json`](schemas/envelope.schema.json), `MCP_TOOLS_SHA256` pin, HMAC-SHA256 single-use-nonce overrides, and monotone post-compaction session recheck tokens.
+- **Grounding, Tenancy & CLIs:** [`packages/grounding/`](packages/grounding/), [`packages/tenancy/`](packages/tenancy/), [`bin/bp-ingest`](bin/bp-ingest), [`bin/bp-gate`](bin/bp-gate) — fail-closed `503` advisory scanning, independent source validation, PG-backed holds & rate limiting, DB-per-tenant SCRAM-SHA-256 isolation, approval receipt verification (`bp-gate verify-receipt`), cross-branch conflict checking (`bp-gate check-merge`), test-impact routing (`bp-gate test-impact`), and check-layer enforcement (`bp-gate check-truth`).
 
 ---
 
@@ -82,8 +82,9 @@ bin/bp-gate check-merge --plan merge-plan.json --overlay-url "$BP_OVERLAY_URL"
 # Compute impacted test files from changed source files
 bin/bp-gate test-impact --repo . --changed src/foo.ts,src/bar.cpp [--run]
 
-# Check Truth 1/2/3/4 readiness for target contracts
-bin/bp-gate check-truth --repo . --overlay-url "$BP_OVERLAY_URL"
+# Run Runtime, Outside Review, or Build Check layers (supports --mode shadow and --sarif)
+bin/bp-gate check-truth --layer runtime --input trace-input.json [--mode shadow] [--sarif]
+bin/bp-gate check-truth --kind formal --input formal-input.json [--mode shadow] [--sarif]
 ```
 
 ---
@@ -123,4 +124,4 @@ On Linux hosts without macOS Xcode clang, set `BP_HOST_PROFILE=spark` when runni
 
 Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](LICENSE) for the full text.
 
-**Commercial License:** Teams and organizations that require non-copyleft commercial terms can use hosted **Xorion Blueprint Cloud** or request a commercial license from **Xorion Systems LLC** ([https://xorionsystems.cloud/pricing/](https://xorionsystems.cloud/pricing/) · `contact@xorionsystems.com`).
+**Commercial License:** Teams and organizations that require non-copyleft commercial terms can use hosted **Xorion Blueprint (Hosted)** or request a commercial license from **Xorion Systems LLC** ([https://xorionsystems.cloud/pricing/](https://xorionsystems.cloud/pricing/) · `contact@xorionsystems.com`).
