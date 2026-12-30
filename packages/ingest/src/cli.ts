@@ -204,17 +204,40 @@ function buildEnvelope(
   };
 }
 
+const INGEST_USAGE =
+  "usage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--max-clang-files N] [--max-graph-nodes N] [--max-graph-edges N] [--json] [--help]\n" +
+  "  env: BP_OVERLAY_URL, BP_FACT_URL (used when --overlay-url / --fact-url are omitted)";
+
+function parseIntFlag(flag: string, raw: string, min: number): number {
+  if (!/^\d+$/.test(raw)) throw new Error(`${flag} must be an integer >= ${min}`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min) throw new Error(`${flag} must be an integer >= ${min}`);
+  return n;
+}
+
 function parseArgs(argv: string[]) {
-  const o = { repo: process.cwd(), pg: [] as string[], sqlite: [] as string[], migrations: [] as string[], overlayUrl: undefined as string | undefined, factUrl: undefined as string | undefined, json: false };
+  const o = {
+    repo: process.cwd(), pg: [] as string[], sqlite: [] as string[], migrations: [] as string[],
+    overlayUrl: process.env.BP_OVERLAY_URL?.trim() || undefined,
+    factUrl: process.env.BP_FACT_URL?.trim() || undefined,
+    maxClangFiles: undefined as number | undefined,
+    maxGraphNodes: undefined as number | undefined,
+    maxGraphEdges: undefined as number | undefined,
+    json: false, help: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     const val = () => { const v = argv[++i]; if (v === undefined) throw new Error(`${a} requires a value`); return v; };
-    if (a === "--repo") o.repo = val();
+    if (a === "--help" || a === "-h") o.help = true;
+    else if (a === "--repo") o.repo = val();
     else if (a === "--pg") o.pg.push(val());
     else if (a === "--sqlite") o.sqlite.push(val());
     else if (a === "--migrations") o.migrations.push(val());
-    else if (a === "--overlay-url") o.overlayUrl = val();
-    else if (a === "--fact-url") o.factUrl = val();
+    else if (a === "--overlay-url") o.overlayUrl = val() || undefined;
+    else if (a === "--fact-url") o.factUrl = val() || undefined;
+    else if (a === "--max-clang-files") o.maxClangFiles = parseIntFlag(a, val(), 0);
+    else if (a === "--max-graph-nodes") o.maxGraphNodes = parseIntFlag(a, val(), 1);
+    else if (a === "--max-graph-edges") o.maxGraphEdges = parseIntFlag(a, val(), 1);
     else if (a === "--json") o.json = true;
     else throw new Error(`unknown argument: ${a}`);
   }
@@ -224,12 +247,17 @@ function parseArgs(argv: string[]) {
 export async function main(argv: string[]): Promise<number> {
   let args: ReturnType<typeof parseArgs>;
   try { args = parseArgs(argv); } catch (e) {
-    console.error(`bp-ingest: ${(e as Error).message}\nusage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--json]`);
+    console.error(`bp-ingest: ${(e as Error).message}\n${INGEST_USAGE}`);
     return 2;
   }
+  if (args.help) { console.log(INGEST_USAGE); return 0; }
+  const codebaseOpts: IngestCodebaseOptions | undefined =
+    args.maxClangFiles !== undefined || args.maxGraphNodes !== undefined || args.maxGraphEdges !== undefined
+      ? { maxClangFiles: args.maxClangFiles, maxGraphNodes: args.maxGraphNodes, maxGraphEdges: args.maxGraphEdges }
+      : undefined;
   let bundle: IngestBundle;
   try {
-    bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations, overlayUrl: args.overlayUrl, factUrl: args.factUrl });
+    bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations, overlayUrl: args.overlayUrl, factUrl: args.factUrl, codebaseOpts });
   } catch (e) { console.error(`bp-ingest failed: ${(e as Error).message}`); return 1; }
   if (args.json) {
     const { files, ...repoRest } = bundle.repo;

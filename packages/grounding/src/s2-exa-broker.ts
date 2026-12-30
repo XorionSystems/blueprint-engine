@@ -90,29 +90,66 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   );
 }
 
-function isPrivateOrReservedIpv6(host: string): boolean {
-  if (!host.includes(":")) return false;
-  const h = host.toLowerCase();
-  if (h === "::" || h === "::1") return true;
-  if (/^f[cd][0-9a-f]{2}:/.test(h)) return true;
-  if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
-  if (/^ff[0-9a-f]{2}:/.test(h)) return true;
-  if (/^64:ff9b:/.test(h)) return true;
-  if (/^2002:/.test(h) || /^2001:0?:/.test(h) || h.startsWith("2001::")) return true;
-  if (h.startsWith("::") && h !== "::1") {
-    const tail = h.startsWith("::ffff:") ? h.slice("::ffff:".length) : h.slice(2);
-    if (tail.includes(".")) return isPrivateOrReservedIpv4(tail);
-    const hexParts = tail.split(":");
-    if (hexParts.length === 2) {
-      const hi = Number.parseInt(hexParts[0]!, 16);
-      const lo = Number.parseInt(hexParts[1]!, 16);
-      if (Number.isFinite(hi) && Number.isFinite(lo)) {
-        return isPrivateOrReservedIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-      }
-    }
-    return true;
+/** Parses an IPv6 literal into exactly 8 hextets. Handles `::`, leading zeros and a dotted-quad IPv4 tail.
+ * Returns null for anything malformed, including zone IDs (`%eth0`). */
+function parseIpv6(input: string): number[] | null {
+  let s = input.toLowerCase();
+  if (!/^[0-9a-f:.]+$/.test(s)) return null;
+  if (s.includes(".")) {
+    const cut = s.lastIndexOf(":");
+    const q = parseIpv4Quad(s.slice(cut + 1));
+    if (cut < 0 || !q) return null;
+    s = `${s.slice(0, cut + 1)}${((q[0] << 8) | q[1]).toString(16)}:${((q[2] << 8) | q[3]).toString(16)}`;
   }
-  return false;
+  const hextets = (part: string): number[] | null => {
+    if (part === "") return [];
+    const groups = part.split(":");
+    return groups.every((g) => /^[0-9a-f]{1,4}$/.test(g)) ? groups.map((g) => Number.parseInt(g, 16)) : null;
+  };
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const head = hextets(halves[0]!);
+  if (!head) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const tail = hextets(halves[1]!);
+  if (!tail || head.length + tail.length > 7) return null;
+  return [...head, ...new Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+}
+
+function inIpv6Cidr(addr: readonly number[], net: readonly number[], prefixLen: number): boolean {
+  for (let i = 0, left = prefixLen; i < 8 && left > 0; i++, left -= 16) {
+    const mask = (0xffff << (16 - Math.min(16, left))) & 0xffff;
+    if ((addr[i]! & mask) !== (net[i]! & mask)) return false;
+  }
+  return true;
+}
+
+const cidr6 = (prefix: string, len: number): [number[], number] => [parseIpv6(prefix)!, len];
+const IPV4_MAPPED = cidr6("::ffff:0:0", 96);
+// Only global unicast (2000::/3) is reachable. Outside it, everything is blocked: ::/128, ::1/128,
+// ::/96 IPv4-compatible, ::ffff:0:0:0/96 IPv4-translated, 64:ff9b::/96 + 64:ff9b:1::/48 NAT64, 100::/64 discard,
+// 5f00::/16 SRv6 SIDs, fc00::/7 ULA, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast, all unassigned space.
+// IPv4-mapped ::ffff:0:0/96 is the one exception: it is judged by the embedded IPv4 address.
+const IPV6_GLOBAL_UNICAST = cidr6("2000::", 3);
+// IANA special-purpose blocks inside 2000::/3.
+const IPV6_RESERVED_IN_GLOBAL: ReadonlyArray<[number[], number]> = [
+  cidr6("2001::", 23), // IETF protocol assignments: Teredo 2001::/32, 2001:2::/48 benchmarking, 2001:3::/32 AMT, ORCHID(v2) 2001:10::/28 + 2001:20::/28
+  cidr6("2001:db8::", 32), // RFC 3849 documentation
+  cidr6("2002::", 16), // 6to4
+  cidr6("3fff::", 20), // RFC 9637 documentation
+];
+
+/** Fail closed: anything containing ':' that is not a parseable, public IPv6 address counts as reserved. */
+export function isPrivateOrReservedIpv6(host: string): boolean {
+  if (!host.includes(":")) return false;
+  const addr = parseIpv6(host);
+  if (!addr) return true;
+  if (inIpv6Cidr(addr, ...IPV4_MAPPED)) {
+    const [hi, lo] = [addr[6]!, addr[7]!];
+    return isPrivateOrReservedIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+  }
+  if (!inIpv6Cidr(addr, ...IPV6_GLOBAL_UNICAST)) return true;
+  return IPV6_RESERVED_IN_GLOBAL.some(([net, len]) => inIpv6Cidr(addr, net, len));
 }
 
 const LOOPBACK_REBIND_SUFFIXES = ["localtest.me", "lvh.me", "nip.io", "sslip.io", "xip.io"];

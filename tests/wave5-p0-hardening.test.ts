@@ -217,7 +217,8 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     const retriever = new PgQueryRetriever(store, factIdx);
     const deps = { retriever };
     try {
-      for (const origin of ["https://evil.example", "http://127.0.0.1.evil.test", "null", "file:///"]) {
+      // RT-W5-BP-01: a loopback Origin on another port/host (e.g. a local dev server) is cross-origin too.
+      for (const origin of ["https://evil.example", "http://127.0.0.1.evil.test", "null", "file:///", "http://localhost:3000", "http://127.0.0.1:9999"]) {
         const res = await handleQueryPlaneRequest(
           deps,
           new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin } }),
@@ -227,7 +228,7 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
       }
       const okRes = await handleQueryPlaneRequest(
         deps,
-        new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin: "http://localhost:3000" } }),
+        new Request("http://127.0.0.1/healthz", { headers: { host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" } }),
       );
       expect(okRes.status).toBe(200);
 
