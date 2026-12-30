@@ -15,7 +15,7 @@ const SELF_HOSTED_DOCKERFILE = join(ROOT, "deploy", "self-hosted", "Dockerfile")
 
 // Canary secret assembled dynamically (zero literal secrets in source) to verify no error leaks it.
 const CANARY_SECRET = ["sk", "live", "seamchaoscanary9988776655443322"].join("_");
-const STACK_LEAK_RE = /\bat\s+[A-Za-z0-9_$.<>]+\s*\(|node_modules|packages\/query-plane\/src|\/Users\/|\/home\//;
+const STACK_LEAK_RE = /\bat\s+(?:(?:async|new)\s+)?[A-Za-z0-9_$.<>]+\s*\(|node_modules|packages\/query-plane\/src|\/app\/|\/Users\/|\/home\/|\.(?:ts|js):\d+:\d+/;
 
 const CURSOR: OverlayCursor = {
   overlay_epoch_uuid: "00000000-0000-4000-8000-000000000001",
@@ -92,8 +92,11 @@ function assertNoLeak(text: string): void {
 
 describe("Backend & Engine Seam Chaos", () => {
   describe("1. Self-hosted Dockerfile Git >= 2.50.1 floor (CVE-2025-48384 / GIT-G1)", () => {
-    test("pins SHA-256-verified upstream Git >= 2.50.1, bans Debian apt git, and locks system git hooks", () => {
-      const df = readFileSync(SELF_HOSTED_DOCKERFILE, "utf8");
+    test("pins SHA-256-verified upstream Git >= 2.50.1, bans Debian apt git, and locks git hooks/protocol", () => {
+      const df = readFileSync(SELF_HOSTED_DOCKERFILE, "utf8")
+        .split("\n")
+        .filter((l) => !/^\s*#/.test(l))
+        .join("\n");
       const verMatch = /^ARG\s+GIT_VERSION=(\d+)\.(\d+)\.(\d+)\s*$/m.exec(df);
       expect(verMatch).not.toBeNull();
       const [major, minor, patch] = [Number(verMatch![1]), Number(verMatch![2]), Number(verMatch![3])];
@@ -102,19 +105,25 @@ describe("Backend & Engine Seam Chaos", () => {
 
       expect(df).toMatch(/^ARG\s+GIT_TARBALL_SHA256=[0-9a-f]{64}\s*$/m);
       expect(df).toContain("sha256sum -c -");
+      expect(df).toContain("sysconfdir=/etc");
       expect(df).toContain("FROM oven/bun:1-debian@sha256:");
       expect(df).toContain("COPY --from=git-builder /usr/local/bin/git* /usr/local/bin/");
       expect(df).toContain("git --version | grep -E");
       expect(df).toContain("git config --system core.hooksPath /dev/null");
       expect(df).toContain("git config --system protocol.file.allow never");
-      expect(df).toContain('git config --system credential.helper ""');
+      expect(df).toContain("GIT_CONFIG_KEY_0=core.hooksPath");
+      expect(df).toContain("GIT_CONFIG_KEY_1=protocol.file.allow");
+      expect(df).toContain('PATH="/app/bin:${PATH}"');
       expect(df).toContain("USER bpforge");
 
-      // Must NEVER install Debian apt `git` package in any apt-get install command
-      const aptBlocks = df.match(/apt-get install[\s\S]*?(?:&&|$)/g) ?? [];
+      // Must NEVER install Debian apt `git` (or git=ver / git-all / git-core) in any apt-get install command
+      const aptBlocks = df.match(/apt-get\b[^&;]*\binstall\b[\s\S]*?(?:&&|$)/g) ?? [];
       expect(aptBlocks.length).toBeGreaterThanOrEqual(2);
       for (const blk of aptBlocks) {
-        expect(/(?:^|\s)git(?:\s|\\|$)/.test(blk)).toBe(false);
+        const tokens = blk.replace(/\\\n/g, " ").split(/\s+/);
+        for (const tok of tokens) {
+          expect(/^git(?:=.*|-all|-core)?$/.test(tok)).toBe(false);
+        }
       }
     });
   });
@@ -172,10 +181,13 @@ describe("Backend & Engine Seam Chaos", () => {
       expect(httpTooBig.status).toBe(413);
       assertNoLeak(await httpTooBig.text());
 
+      // Invalid UTF-8 byte embedded inside an otherwise valid JSON-RPC ping frame (defeats lossy U+FFFD decoding)
+      const prefix = Buffer.from('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"', "utf8");
+      const suffix = Buffer.from('"}}', "utf8");
       const badUtf8 = await fetch(`${baseUrl}/mcp`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: new Uint8Array([0xff, 0xfe, 0x80, 0x00]),
+        body: Buffer.concat([prefix, Buffer.from([0xff, 0xfe]), suffix]),
       });
       expect(badUtf8.status).toBe(400);
       assertNoLeak(await badUtf8.text());
@@ -259,19 +271,50 @@ describe("Backend & Engine Seam Chaos", () => {
       try {
         const badJson = join(tmp, "corrupt.json");
         writeFileSync(badJson, '{"declared_static": [broken');
-        const hugeWrongTypes = join(tmp, "wrong-types.json");
-        writeFileSync(hugeWrongTypes, JSON.stringify({ declared_static: "not-an-array", raw_records: 12345 }));
+        const validPass = join(tmp, "valid-pass.json");
+        writeFileSync(
+          validPass,
+          JSON.stringify({
+            declared_static: [{ edge_kind: "HTTP_CALL", source_component: "a", target_shape: "/x" }],
+            raw_records: [{ edge_kind: "HTTP_CALL", source_component: "a", target_shape: "/x", observation_count: 1 }],
+          }),
+        );
+        const wrongTypes = join(tmp, "wrong-types.json");
+        writeFileSync(wrongTypes, JSON.stringify({ declared_static: "not-an-array", raw_records: 12345 }));
         const safeRepo = join(tmp, "repo");
         mkdirSync(safeRepo, { recursive: true });
         writeFileSync(join(safeRepo, "a.ts"), "export const v = 1;\n");
 
-        const ingestCases: Array<{ args: string[]; env?: Record<string, string> }> = [
-          { args: ["--unknown-chaos-flag"] },
-          { args: ["--repo"] },
-          { args: ["--repo", join(tmp, "does-not-exist", "..", "..", "missing-9999")] },
-          { args: ["--repo", safeRepo, "--max-graph-nodes", "NaN"] },
-          { args: ["--repo", safeRepo, "--max-graph-edges", "-999999"] },
-          { args: ["--repo", safeRepo, "--max-clang-files", "1.5"] },
+        // Positive controls: valid CLI invocations succeed (exit 0)
+        const ctrlIngest = spawnSync(BP_INGEST, ["--repo", safeRepo, "--json"], {
+          encoding: "utf8",
+          timeout: 15_000,
+          env: { ...process.env, BP_OVERLAY_URL: "", BP_FACT_URL: "" },
+        });
+        expect(ctrlIngest.error).toBeUndefined();
+        expect(ctrlIngest.status).toBe(0);
+
+        const ctrlGate = spawnSync(BP_GATE, ["check-truth", "--kind", "trace", "--input", validPass], {
+          encoding: "utf8",
+          timeout: 15_000,
+        });
+        expect(ctrlGate.error).toBeUndefined();
+        expect(ctrlGate.status).toBe(0);
+
+        const rawTraversal = `${tmp}/sub/../../../nonexistent-seam-chaos-9999`;
+        const ingestCases: Array<{ args: string[]; expectedCode: number; env?: Record<string, string> }> = [
+          { args: ["--unknown-chaos-flag"], expectedCode: 2 },
+          { args: ["--repo"], expectedCode: 2 },
+          { args: ["--repo", rawTraversal], expectedCode: 1 },
+          { args: ["--repo", safeRepo, "--max-graph-nodes", "NaN"], expectedCode: 2 },
+          { args: ["--repo", safeRepo, "--max-graph-edges", "-999999"], expectedCode: 2 },
+          { args: ["--repo", safeRepo, "--max-clang-files", "1.5"], expectedCode: 2 },
+          // Canary secret in DB URL password must never appear in CLI error output
+          {
+            args: ["--repo", safeRepo, "--json"],
+            expectedCode: 1,
+            env: { BP_OVERLAY_URL: `postgres://bpforge:${CANARY_SECRET}@127.0.0.1:1/bp_overlay`, BP_FACT_URL: "" },
+          },
         ];
         for (const c of ingestCases) {
           const r = spawnSync(BP_INGEST, c.args, {
@@ -279,30 +322,32 @@ describe("Backend & Engine Seam Chaos", () => {
             timeout: 15_000,
             env: { ...process.env, BP_OVERLAY_URL: "", BP_FACT_URL: "", ...(c.env ?? {}) },
           });
+          expect(r.error).toBeUndefined();
           expect(r.signal).toBeNull();
-          expect(r.status).not.toBe(0);
+          expect(r.status).toBe(c.expectedCode);
           assertNoLeak(`${r.stdout}\n${r.stderr}`);
         }
 
-        const gateCases: string[][] = [
-          ["--unknown-chaos-flag"],
-          ["unknown-subcommand"],
-          ["check-truth"],
-          ["check-truth", "--kind", "bogus", "--input", badJson],
-          ["check-truth", "--kind", "trace", "--input", badJson],
-          ["check-truth", "--kind", "trace", "--input", join(tmp, "missing-file.json")],
-          ["check-truth", "--kind", "trace", "--input", hugeWrongTypes],
-          ["check-truth", "--kind", "trace", "--input", badJson, "--mode", "invalid-mode"],
+        const gateCases: Array<{ args: string[]; expectedCode: number }> = [
+          { args: ["--unknown-chaos-flag"], expectedCode: 2 },
+          { args: ["unknown-subcommand"], expectedCode: 2 },
+          { args: ["check-truth"], expectedCode: 2 },
+          { args: ["check-truth", "--kind", "bogus", "--input", validPass], expectedCode: 2 },
+          { args: ["check-truth", "--kind", "trace", "--input", badJson], expectedCode: 1 },
+          { args: ["check-truth", "--kind", "trace", "--input", join(tmp, "missing-file.json")], expectedCode: 1 },
+          { args: ["check-truth", "--kind", "trace", "--input", wrongTypes], expectedCode: 1 },
+          { args: ["check-truth", "--kind", "trace", "--input", validPass, "--mode", "invalid-mode"], expectedCode: 2 },
         ];
-        for (const args of gateCases) {
-          const r = spawnSync(BP_GATE, args, { encoding: "utf8", timeout: 15_000 });
+        for (const c of gateCases) {
+          const r = spawnSync(BP_GATE, c.args, { encoding: "utf8", timeout: 15_000 });
+          expect(r.error).toBeUndefined();
           expect(r.signal).toBeNull();
-          expect(r.status).not.toBe(0);
+          expect(r.status).toBe(c.expectedCode);
           assertNoLeak(`${r.stdout}\n${r.stderr}`);
         }
       } finally {
         rmSync(tmp, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
   });
 });

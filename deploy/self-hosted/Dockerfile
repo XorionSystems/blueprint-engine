@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && echo "${GIT_TARBALL_SHA256}  /tmp/git.tar.xz" | sha256sum -c - \
     && mkdir -p /tmp/git-src \
     && tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1 \
-    && make -C /tmp/git-src -j"$(nproc)" prefix=/usr/local NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 install \
+    && make -C /tmp/git-src -j"$(nproc)" prefix=/usr/local sysconfdir=/etc NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 install \
     && /usr/local/bin/git --version \
     && rm -rf /tmp/git.tar.xz /tmp/git-src
 
@@ -62,7 +62,14 @@ USER bpforge
 ENV NODE_ENV=production \
     BP_PORT=4319 \
     BP_BIND_HOST=0.0.0.0 \
-    PATH="/app/bin:/usr/local/bin:/usr/bin:/bin"
+    GIT_CONFIG_COUNT=3 \
+    GIT_CONFIG_KEY_0=core.hooksPath \
+    GIT_CONFIG_VALUE_0=/dev/null \
+    GIT_CONFIG_KEY_1=protocol.file.allow \
+    GIT_CONFIG_VALUE_1=never \
+    GIT_CONFIG_KEY_2=credential.helper \
+    GIT_CONFIG_VALUE_2= \
+    PATH="/app/bin:${PATH}"
 
 EXPOSE 4319
 
