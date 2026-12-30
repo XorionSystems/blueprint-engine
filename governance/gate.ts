@@ -148,12 +148,14 @@ export function checkGlobalRegexStateLint(root: string): string[] {
       const names = lines.flatMap((l) => (([, n, a, b]) => (n && /[gy]/.test(a ?? b ?? "") ? [n] : []))(decl.exec(l) ?? []));
       for (const n of names) {
         const esc = n.replace(/\$/g, "\\$"), resetRe = new RegExp(`(?<![\\w$.])${esc}\\.lastIndex\\s*=\\s*0\\b`), callRe = new RegExp(`(?<![\\w$.])${esc}\\.(test|exec)\\(`, "g");
+        let lastCallLine = -1, lastCallCol = -1;
         lines.forEach((l, i) => {
-          let prev = -1;
           for (const call of l.matchAll(callRe)) {
-            const win = prev < 0 ? [...lines.slice(Math.max(0, i - 3), i), l.slice(0, call.index)].join("\n") : l.slice(prev, call.index);
+            const startLine = Math.max(0, i - 3, lastCallLine);
+            const win = startLine === i ? l.slice(lastCallLine === i ? lastCallCol : 0, call.index) : [lastCallLine === startLine ? lines[startLine]!.slice(lastCallCol) : lines[startLine]!, ...lines.slice(startLine + 1, i), l.slice(0, call.index)].join("\n");
             if (!resetRe.test(win)) errs.push(`GLOBAL_REGEX_STATEFUL_CALL: ${relative(root, full)}:${i + 1} ${n}.${call[1]}(`);
-            prev = call.index + call[0].length;
+            lastCallLine = i;
+            lastCallCol = call.index + call[0].length;
           }
         });
       }
@@ -300,7 +302,7 @@ export function runGate(
       if (m1 === "{}" || m2 === "{}") { for (const f of second.fails) if (!fails.includes(f)) fails.push(f); }
       else if (m2 !== m1) {
         fails.push(`TEST_FLAKY: run1 ${m1} run2 ${m2}`);
-        testMetrics = { ...first.metrics, pass: Math.min(first.metrics.pass!, second.metrics.pass!), fail: Math.max(first.metrics.fail!, second.metrics.fail!, second.metrics.exit !== 0 ? 1 : 0), skip: Math.max(first.metrics.skip!, second.metrics.skip!), todo: Math.max(first.metrics.todo!, second.metrics.todo!) };
+        testMetrics = { ...first.metrics, pass: Math.min(first.metrics.pass!, second.metrics.pass!), fail: Math.max(first.metrics.fail!, second.metrics.fail!, first.metrics.exit !== 0 || second.metrics.exit !== 0 ? 1 : 0), skip: Math.max(first.metrics.skip!, second.metrics.skip!), todo: Math.max(first.metrics.todo!, second.metrics.todo!) };
       }
     }
   }

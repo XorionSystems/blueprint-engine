@@ -117,12 +117,12 @@ function discoverInRepoIncludeDirs(tmpDir: string, tuRelPath: string): string[] 
 // ---- M4: repo-namespaced, content-addressed C++ TU cache (every failure falls open to a clang++ recompute) ----
 const TU_SCHEMA = "bp-tu-cache/1", TU_MAX_BYTES = 2 * 1024 * 1024, TU_MAX_ENTRIES = 512, TU_MAX_HEADERS = 256;
 const TU_ARRAYS = ["transitive_headers", "negative_dep_probes", "records", "header_records", "functions", "header_functions", "calls", "cache_line_warnings"] as const, TU_ENV = ["CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH", "GCC_EXEC_PREFIX"];
-const TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__/, TU_TIME_RE = /__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
+const TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__|##/, TU_TIME_RE = /__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
 const foldPath = (p: string) => p.normalize("NFC").toLowerCase(), statSig = (p: string) => { const st = statSync(p, { throwIfNoEntry: false }); return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "absent"; };
 function openTuCache(repoRoot: string, opt?: string): string | null {
   try {
     const picked = opt !== undefined && opt.trim() !== "" ? opt : process.env.BP_TU_CACHE_DIR;
-    const raw = picked?.trim() || join(homedir(), ".cache", "blueprint-engine", "tu"), root = realpathSync(repoRoot), rawBase = resolve(raw);
+    const raw = picked?.trim() || join(homedir(), ".cache", "blueprint-engine", "tu"), root = realpathSync(repoRoot), rootSt = statSync(root), rawBase = resolve(raw);
     const resolvedBase = safeRealpath(rawBase), foldBase = foldPath(resolvedBase), foldRoot = foldPath(root);
     if (/^(?:0|off)$/i.test(raw) || resolvedBase.startsWith("\0") || foldBase === foldRoot || foldBase.startsWith(`${foldRoot}/`) || confineResolvedPaths([rawBase], root, []).ok) return null;
     const normBase = process.platform === "darwin" ? rawBase.replace(/^\/(?:var|tmp)(?=\/|$)/, (m) => `/private${m}`) : rawBase, dir = join(normBase, sha256Hex(root).slice(0, 24));
@@ -130,17 +130,17 @@ function openTuCache(repoRoot: string, opt?: string): string | null {
     for (const seg of dir.split("/").filter(Boolean)) {
       cur = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
       const isLeaf = cur === normBase || cur === dir, st = lstatSync(cur, { throwIfNoEntry: false });
-      if (st) { if (st.isSymbolicLink() || !st.isDirectory() || (!isLeaf && (st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0)) return null; }
+      if (st) { if (st.isSymbolicLink() || !st.isDirectory() || (st.dev === rootSt.dev && st.ino === rootSt.ino) || (!isLeaf && (st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0)) return null; }
       else mkdirSync(cur, { mode: 0o700 });
     }
-    return [normBase, dir].every((d) => { const st = lstatSync(d); return st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid?.() && (st.mode & 0o077) === 0; }) ? dir : null;
+    return [normBase, dir].every((d) => { const st = lstatSync(d); return st.isDirectory() && !st.isSymbolicLink() && !(st.dev === rootSt.dev && st.ino === rootSt.ino) && st.uid === process.getuid?.() && (st.mode & 0o077) === 0; }) ? dir : null;
   } catch { return null; }
 }
-/** Over-approximates the include closure by basename after C++ Phase-2 line splicing; null = uncacheable. */
+/** Over-approximates the include closure by basename after C++ Phase-2 line splicing (incl. trailing spaces); null = uncacheable. */
 function tuClosure(file: string, files: Readonly<Record<string, string>>, byBase: ReadonlyMap<string, string[]>): string[] | null {
   const seen = new Set([file]);
   for (const f of seen) {
-    const src = files[f]!.replace(/\\\r?\n/g, "");
+    const src = files[f]!.replace(/\\[ \t]*\r?\n/g, "");
     if (TU_VOLATILE_RE.test(src)) return null;
     for (const m of src.matchAll(TU_INC_RE)) for (const c of byBase.get(foldPath(basename(m[1]!))) ?? []) if (seen.add(c).size > TU_MAX_HEADERS + 1) return null;
   }
@@ -160,7 +160,7 @@ function writeTuCache(dir: string, key: string, ex: ClangExtraction, deps: reado
   const tmpFile = join(dir, `.${key}.${crypto.randomUUID()}.tmp`), hashed = new Set(closure.map((p) => foldPath(`${realTmp}/${p}`)));
   try {
     const extPaths = deps.map((d) => resolve(realTmp, d)).filter((d) => !hashed.has(foldPath(realpathSync(d))));
-    if (extPaths.some((p) => TU_TIME_RE.test(readFileSync(p, "utf8").replace(/\\\r?\n/g, "")))) return;
+    if (extPaths.some((p) => TU_TIME_RE.test(readFileSync(p, "utf8").replace(/\\[ \t]*\r?\n/g, "")))) return;
     const external = [...extPaths, ...ex.negative_dep_probes.filter((p) => isAbsolute(p))].map((d) => [d, statSig(d)] as const);
     const body = JSON.stringify({ schema: TU_SCHEMA, key, sha256: sha256Hex(canonicalJson([ex, external])), external, extraction: ex });
     if (external.some(([d, sig]) => sig !== "absent" && realpathSync(d).startsWith(realTmp + "/")) || Buffer.byteLength(body) > TU_MAX_BYTES) return;
@@ -252,7 +252,8 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
             const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
             const deps = cacheDir ? tuClosure(f.path, transitiveFiles, byBase) : null;
             const envKeys = [...new Set([...TU_ENV, ...Object.keys(process.env).filter((k) => k.endsWith("_DEPLOYMENT_TARGET"))])].sort(cmpCodeUnit);
-            const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), d.startsWith(tmp) ? existsSync(d) : statSig(d)]), local_dir: statSig("/usr/local/include"), env: envKeys.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").filter(Boolean).map((d) => statSig(resolve(realTmp, d)))]) }));
+            const envDirSig = (d: string) => { const abs = resolve(realTmp, d); return abs === realTmp || abs.startsWith(`${realTmp}/`) ? existsSync(abs) : statSig(abs); };
+            const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), d.startsWith(tmp) ? existsSync(d) : statSig(d)]), local_dir: statSig("/usr/local/include"), env: envKeys.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").filter(Boolean).map(envDirSig)]) }));
             const hit = key ? readTuCache(cacheDir!, key) : null; if (hit) { hits++; results[i] = { file: f.path, extraction: hit }; continue; }
             const { dep_files, ...raw } = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs });
             const { extraction } = (results[i] = { file: f.path, extraction: JSON.parse(relTmp(JSON.stringify(raw))) as ClangExtraction });

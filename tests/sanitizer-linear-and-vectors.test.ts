@@ -271,6 +271,12 @@ describe("R2 critic redactor honesty regressions", () => {
       [`${skPre}_AB0123456789XYZSECRETKEY`, "XYZSECRETKEY"],
       ["postgres://admin:p%2Fssword@db/app", "ssword"],
       ["postgres://admin:p%252Fssword@db/app", "ssword"],
+      ["ssn_123-45-6789", "123-45-6789"],
+      ["SSN123-45-6789", "123-45-6789"],
+      ["card_4111111111111111", "4111111111111111"],
+      ["cc4111111111111111", "4111111111111111"],
+      ["tel_555-123-4567", "555-123-4567"],
+      ["555-123-4567x12", "555-123-4567"],
     ];
     for (const [input, forbidden] of mustRedact) {
       const r = scrubLiteral(input);

@@ -366,10 +366,16 @@ describe("M4 stale-hit regressions: inputs outside the hashed repo files", () =>
     process.env.BP_TU_CACHE_DIR = "off";
     expect((await ingest(repo, "")).hits).toBe(0);
 
-    // 6. Phase-2 line-spliced __has_include and __TIME__ are detected as volatile (never stale-cached)
+    // 6. Phase-2 line-spliced (incl. backslash-space-newline) & ## token-pasted __has_include / __TIME__ are detected as volatile (never stale-cached)
     const spliceRepo = mkRepo({ "a.cpp": ifdef("__has_\\\ninclude(<zzopt.h>)", "WithOpt", "NoOpt") }), extDir = mkTmp("bp-m4-sp-");
     process.env.CPATH = extDir;
     await expectNoStaleHit(spliceRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(extDir, "zzopt.h")), "WithOpt");
+    const wsSpliceRepo = mkRepo({ "a.cpp": ifdef("__has_\\  \ninclude(<zzopt.h>)", "WithOpt", "NoOpt") }), wsExt = mkTmp("bp-m4-wsp-");
+    process.env.CPATH = wsExt;
+    await expectNoStaleHit(wsSpliceRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(wsExt, "zzopt.h")), "WithOpt");
+    const pasteRepo = mkRepo({ "a.cpp": "#define CAT(a,b) a##b\n" + ifdef("CAT(__has_,include)(<zzopt.h>)", "WithOpt", "NoOpt") }), pExt = mkTmp("bp-m4-pst-");
+    process.env.CPATH = pExt;
+    await expectNoStaleHit(pasteRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(pExt, "zzopt.h")), "WithOpt");
     const timeRepo = mkRepo({ "a.cpp": "constexpr int t = (__TI\\\nME__[7] - '0') & 1;\nint f() { return t; }\n" }), tCache = mkTmp("bp-m4-tm-");
     await ingest(timeRepo, tCache);
     expect(entries(tCache, timeRepo)).toEqual([]);

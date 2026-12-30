@@ -15,9 +15,9 @@ const SECRET_PATTERNS: ReadonlyArray<RegExp> = [
   /<\/?(?:tool_call|tool_use|tool_result|function_calls?|system)>|<\|(?:im_start|im_end|system|endoftext|assistant|user)\|>|\[\/?INST\]|<<\/?SYS>>/gi,
 ];
 const PII_PATTERNS: ReadonlyArray<RegExp> = [
-  /(?<![A-Za-z0-9_])\d{3}-\d{2}-\d{4}(?![A-Za-z0-9_])/g, // SSN
-  /(?<![A-Za-z0-9_])(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?![A-Za-z0-9_])/g, // phone
-  /(?<![A-Za-z0-9_])\d(?:[ -]*\d){12,18}(?![A-Za-z0-9_])/g, // PAN, incl. 15-digit Amex
+  /(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)/g, // SSN (runs after RUN_RE so tokens are already redacted whole)
+  /(?<!\d)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)/g, // phone
+  /(?<!\d)\d(?:[ -]*\d){12,18}(?!\d)/g, // PAN, incl. 15-digit Amex
 ];
 const RUN_RE = /[A-Za-z0-9._+@-]+/g;
 const TOKEN_RE = /(?<![A-Za-z0-9])(?:(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8}|sk-(?:proj|ant|live|test)-[\w-]{8}|gh[pousr]_[A-Za-z0-9]{16}|github_pat_\w{20}|(?:AKIA|ASIA)[0-9A-Z]{16}|re_\w{16}|xox[baprs]-[A-Za-z0-9-]{10}|AIza[\w-]{35}|bp_(?:tok|git|mcp|ci|live|test)_(?:(?=[A-Za-z0-9-]{0,63}[A-Z0-9])[A-Za-z0-9-]{8}|(?=[a-z_-]{0,7}[A-Z0-9])[\w-]{8}|[a-z0-9-]{16}))|eyJ[\w-]{6,1024}\.[\w-]{6}/;
