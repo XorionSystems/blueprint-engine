@@ -1,0 +1,15 @@
+.git
+.github
+.githooks
+.env
+.env.*
+backups/
+node_modules/
+tests/
+benchmarks/
+tmp/
+artifacts/
+*.dump
+*.dump.enc
+*.sha256
+.DS_Store

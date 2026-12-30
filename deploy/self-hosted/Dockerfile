@@ -1,11 +1,12 @@
-# blueprint-forge self-hosted query-plane & ingest runtime (non-root, multi-stage)
-FROM oven/bun:1-debian AS base
+# blueprint-engine self-hosted query-plane & ingest runtime (non-root, multi-stage)
+FROM oven/bun:1-debian@sha256:5093ee12bc622d7a9bff71ead39a6f248e68d4161646ed6a208daa9464464709 AS base
 WORKDIR /app
 
 FROM base AS runtime
 RUN apt-get update \
   && apt-get install -y --no-install-recommends clang git ca-certificates postgresql-client \
   && rm -rf /var/lib/apt/lists/* \
+  && git config --system safe.directory '*' \
   && groupadd --gid 10001 bpforge \
   && useradd --uid 10001 --gid 10001 --home-dir /home/bpforge --create-home --shell /usr/sbin/nologin bpforge
 
@@ -20,7 +21,8 @@ COPY --chown=bpforge:bpforge deploy/self-hosted/bp-server.ts ./deploy/self-hoste
 USER bpforge
 ENV NODE_ENV=production \
     BP_PORT=4319 \
-    BP_BIND_HOST=0.0.0.0
+    BP_BIND_HOST=0.0.0.0 \
+    PATH="/app/bin:${PATH}"
 
 EXPOSE 4319
 

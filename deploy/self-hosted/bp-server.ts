@@ -1,5 +1,5 @@
 /**
- * blueprint-forge self-hosted query-plane daemon.
+ * blueprint-engine self-hosted query-plane daemon.
  * Wraps the live PgOverlayStore, PgFactIndex, GovernanceLedger, and createQueryPlaneServer / handleQueryPlaneRequest.
  * Applies migrations idempotently on startup and fails closed on missing PG16 data_checksums or tripped restore fence.
  */
@@ -37,19 +37,49 @@ async function ensureDatabaseExists(adminUrl: string, targetUrl: string): Promis
   }
 }
 
+function validateOptionalSecret(name: string, raw: string | undefined): string | undefined {
+  const val = raw?.trim();
+  if (!val) return undefined;
+  if (/^CHANGE_ME/i.test(val) || val.length < 32) {
+    throw new Error(
+      `INVALID_SECRET_PLACEHOLDER: ${name} must be empty (disabled) or >= 32 random characters without CHANGE_ME placeholder`,
+    );
+  }
+  return val;
+}
+
 async function applyDirMigrations(dbUrl: string, subdir: "overlay" | "fact-index", initTable: string): Promise<string[]> {
   const dir = join(MIGRATIONS_DIR, subdir);
   if (!existsSync(dir)) throw new Error(`MIGRATIONS_DIR_MISSING: ${dir}`);
-  const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  const files = readdirSync(dir).filter((f) => !f.startsWith(".") && f.endsWith(".sql")).sort();
   const sql = new SQL({ url: dbUrl, max: 1 });
   const applied: string[] = [];
   try {
-    const initRows = (await sql`SELECT to_regclass(${`public.${initTable}`}) IS NOT NULL AS init_done`) as Array<{ init_done: boolean }>;
+    const initRows = (await sql`
+      SELECT
+        to_regclass(${`public.${initTable}`}) IS NOT NULL AS init_done,
+        obj_description(to_regclass(${`public.${initTable}`}), 'pg_class') AS marker
+    `) as Array<{ init_done: boolean; marker: string | null }>;
     const initDone = initRows[0]?.init_done === true;
+    const marker = initRows[0]?.marker ?? "";
+    const recorded = new Set<string>(
+      marker.startsWith("bp_migrations:")
+        ? marker.slice("bp_migrations:".length).split(",").map((s) => s.trim()).filter(Boolean)
+        : [],
+    );
+    if (initDone) recorded.add("0001_init.sql");
+
     for (const file of files) {
-      if (initDone && file === "0001_init.sql") continue;
+      if (recorded.has(file)) continue;
       await sql.unsafe(readFileSync(join(dir, file), "utf8"));
+      recorded.add(file);
       applied.push(file);
+    }
+
+    if (applied.length > 0 || !marker.startsWith("bp_migrations:")) {
+      const nextMarker = `bp_migrations:${[...recorded].sort().join(",")}`;
+      const escaped = nextMarker.replace(/'/g, "''");
+      await sql.unsafe(`COMMENT ON TABLE public.${initTable} IS '${escaped}'`);
     }
   } finally {
     await sql.close();
@@ -101,8 +131,8 @@ export async function startSelfHostedServer(): Promise<void> {
 
   const retriever = new PgQueryRetriever(overlay, factIndex);
   const keyId = process.env.BP_OVERRIDE_KEY_ID?.trim();
-  const keySecret = process.env.BP_OVERRIDE_KEY_SECRET?.trim();
-  const sessionSecret = process.env.BP_SESSION_SECRET?.trim();
+  const keySecret = validateOptionalSecret("BP_OVERRIDE_KEY_SECRET", process.env.BP_OVERRIDE_KEY_SECRET);
+  const sessionSecret = validateOptionalSecret("BP_SESSION_SECRET", process.env.BP_SESSION_SECRET);
 
   const deps: QueryPlaneDeps = {
     retriever,

@@ -72,7 +72,7 @@ interface ArmTaskOutcome {
 function buildSharedCorpus(): RepoFile[] {
   const docPad = (moduleName: string, fnBody: string) =>
     [
-      `// Module: ${moduleName} — Blueprint Forge Benchmark Fixture`,
+      `// Module: ${moduleName} — Blueprint Engine Benchmark Fixture`,
       `// Ownership: systems-core | ABI: C++23/TS | Audit boundary: verified-seam`,
       ...Array.from({ length: 18 }, (_, i) => `export function helper_${moduleName}_${i}(x: number): number { return (x + ${i + 1}) >>> 0; }`),
       fnBody,

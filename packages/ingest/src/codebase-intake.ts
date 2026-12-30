@@ -2,7 +2,7 @@
  * Track 1 — codebase intake. Thin wrappers over real frontends via `spawnIsolatedGroup` (W3E-09)
  * and `Bun.which()` (SUB-10). Output is wall-clock independent.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
@@ -34,7 +34,7 @@ export interface CodebaseIntake {
 
 export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S)$/i;
 const CPP_SRC_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|mm|cu|hip|cppm|ccm|cxxm|mpp|ixx)$/i;
-export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sh|rb|php|kt|swift|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml)$/i;
+export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|pyi|java|go|rs|cs|sh|bash|zsh|rb|php|kt|kts|scala|swift|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml|tf|hcl|zig|dart|lua|ex|exs|vue|svelte|astro)$/i;
 
 const COMPDB_RO_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot", "-F", "-iframework"]);
 const COMPDB_SAFE_FLAG_RE = /^-(?:c|v|w|E|S|ansi|pipe|pthread|pedantic(?:-errors)?|nostdinc(?:\+\+)?|O[0-3sgzfast]*|g[0-3]?|ggdb[0-3]?|std=[A-Za-z0-9+._-]+|-std=[A-Za-z0-9+._-]+|stdlib=[A-Za-z0-9+._-]+|D[A-Za-z_][A-Za-z0-9_]*(?:=[^\0]*)?|U[A-Za-z_][A-Za-z0-9_]*|W(?!p,|l,|a,)[A-Za-z0-9_=+-]+|m[A-Za-z0-9_=.,+-]+|-?target=[A-Za-z0-9_.-]+|f(?:syntax-only|pic|PIC|pie|PIE|no-[A-Za-z0-9_-]+|exceptions|rtti|strict-aliasing|omit-frame-pointer|color-diagnostics|visibility=[a-z]+|diagnostics-[A-Za-z0-9_=-]+|sanitize=[A-Za-z0-9_,+-]+))$/;
@@ -84,6 +84,41 @@ function safeTmpDest(rootDir: string, relPath: string): string | null {
   return rel && !rel.startsWith("..") && !isAbsolute(rel) ? dest : null;
 }
 
+function extractCompdbTuOpts(entry: CompileCommand, repoRoot: string, tmpDir: string): { std?: string; includeDirs: string[]; defines: string[] } {
+  const realRoot = existsSync(repoRoot) ? realpathSync(repoRoot) : resolve(repoRoot);
+  const args = entry.arguments ?? [], includeDirs: string[] = [], defines: string[] = [];
+  let std: string | undefined;
+  const addInc = (raw: string) => {
+    const abs = resolve(entry.directory, raw), rel = relative(realRoot, existsSync(abs) ? realpathSync(abs) : abs).replace(/\\/g, "/");
+    if (rel === "" || rel === ".") includeDirs.push(tmpDir);
+    else if (!rel.startsWith("..") && !isAbsolute(rel)) { const mapped = safeTmpDest(tmpDir, rel); if (mapped) includeDirs.push(mapped); }
+    else if (confineResolvedPaths([abs], repoRoot, DEFAULT_ALLOWED_SYSROOTS, entry.directory).ok) includeDirs.push(abs);
+  };
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-I" || a === "-iquote" || a === "-isystem") { if (args[i + 1]) addInc(args[++i]!); }
+    else if (a === "-D") { if (args[i + 1]) defines.push(args[++i]!); }
+    else if (a.startsWith("-D") && a.length > 2) defines.push(a.slice(2));
+    else if (a.startsWith("-std=") || a.startsWith("--std=")) std = a.slice(a.indexOf("=") + 1);
+  }
+  return { std, includeDirs, defines };
+}
+
+function discoverInRepoIncludeDirs(tmpDir: string, tuRelPath: string): string[] {
+  const dirs = new Set<string>([tmpDir]);
+  let cur = dirname(safeTmpDest(tmpDir, tuRelPath) ?? tmpDir);
+  while (cur.startsWith(tmpDir)) {
+    dirs.add(cur);
+    const inc = join(cur, "include");
+    if (existsSync(inc)) dirs.add(inc);
+    if (cur === tmpDir) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return [...dirs];
+}
+
 export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts: IngestCodebaseOptions = {}): Promise<CodebaseIntake> {
   const maxClangFiles = opts.maxClangFiles !== undefined && Number.isFinite(opts.maxClangFiles) && opts.maxClangFiles >= 0 ? Math.floor(opts.maxClangFiles) : DEFAULT_MAX_CLANG_FILES;
   const frontendTimeoutMs = opts.frontendTimeoutMs !== undefined && Number.isFinite(opts.frontendTimeoutMs) && opts.frontendTimeoutMs > 0 ? Math.floor(opts.frontendTimeoutMs) : FRONTEND_TIMEOUT_MS;
@@ -101,127 +136,115 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     const clang = Bun.which("clang++");
     const facts: FrontendReport["facts"] = { cpp_files: cppFiles.length, scip_clang: scip.status, clang_present: clang !== null };
     let scipRunStatus = "";
+    const validatedCompdb = new Map<string, CompileCommand>();
     if (scip.status === "SCIP_CLANG_NOT_INSTALLED") {
       blocks.push(mkBlock("SCIP_CLANG_NOT_INSTALLED", "cpp", "scip-clang is not on PATH; C/C++ edges stay LEXICAL_CANDIDATE.", "Install scip-clang from https://github.com/sourcegraph/scip-clang/releases and add it to PATH, then re-run `bp-ingest`."));
-    } else if (hasFile(repo, "compile_commands.json")) {
+    }
+    if (hasFile(repo, "compile_commands.json")) {
       const compdbRaw = getRepoFileContent(repoRoot, repo, "compile_commands.json");
       if (compdbRaw !== undefined) {
         const scipTmp = mkdtempSync(join(tmpdir(), "bp-scip-"));
         try {
           const parsed = JSON.parse(compdbRaw) as CompileCommand[];
-          if (!Array.isArray(parsed) || parsed.some((e) => !e || typeof e !== "object" || typeof e.directory !== "string" || typeof e.file !== "string")) {
-            throw new Error("INVALID_COMPDB");
-          }
+          if (!Array.isArray(parsed) || parsed.some((e) => !e || typeof e !== "object" || typeof e.directory !== "string" || typeof e.file !== "string")) throw new Error("INVALID_COMPDB");
           const { entries: stripped, report } = stripPch(parsed, { projectRoot: repoRoot });
           const badEntry = !report.header_order_preserved || report.problems.length > 0 || parsed.some((e, idx) => compdbEntryUnsafe(e, stripped[idx]!, repoRoot, scipTmp));
           if (badEntry) {
-            scipRunStatus = "SCIP_CLANG_FAILED";
-            facts.scip_run_status = scipRunStatus;
-            blocks.push(mkBlock("SCIP_CLANG_FAILED", "cpp", "scip-clang rejected unsafe compile_commands.json entries.", "Remove unsafe compiler flags, disallowed binaries, or out-of-root paths from compile_commands.json and re-run `bp-ingest`."));
+            if (scip.status !== "SCIP_CLANG_NOT_INSTALLED") { scipRunStatus = "SCIP_CLANG_FAILED"; facts.scip_run_status = scipRunStatus; }
+            blocks.push(mkBlock(scip.status !== "SCIP_CLANG_NOT_INSTALLED" ? "SCIP_CLANG_FAILED" : "COMPDB_UNSAFE_REJECTED", "cpp", "Rejected unsafe compile_commands.json entries.", "Remove unsafe compiler flags, disallowed binaries, or out-of-root paths from compile_commands.json and re-run `bp-ingest`."));
           } else {
-            const compdbPath = join(scipTmp, "compile_commands.json");
-            writeFileSync(compdbPath, JSON.stringify(stripped, null, 2) + "\n");
-            const scipRes = await runScipClang(repoRoot, compdbPath, process.env.PATH, frontendTimeoutMs, join(scipTmp, "index.scip"));
-            scipRunStatus = scipRes.status;
-            facts.scip_run_status = scipRunStatus;
-            if (scipRes.status === "SCIP_CLANG_FAILED") {
-              blocks.push(mkBlock("SCIP_CLANG_FAILED", "cpp", `scip-clang failed: ${stripControlAndBidi(scipRes.detail ?? "non-zero exit").slice(0, 160)}`, "Verify compile_commands.json builds cleanly without PCH flags and re-run `bp-ingest`."));
+            const realRoot = existsSync(repoRoot) ? realpathSync(repoRoot) : resolve(repoRoot);
+            for (const se of stripped) {
+              const rel = relative(realRoot, existsSync(se.file) ? realpathSync(se.file) : se.file).replace(/\\/g, "/");
+              if (rel && !rel.startsWith("..") && !isAbsolute(rel)) validatedCompdb.set(rel, se);
+            }
+            if (scip.status !== "SCIP_CLANG_NOT_INSTALLED") {
+              const compdbPath = join(scipTmp, "compile_commands.json");
+              writeFileSync(compdbPath, JSON.stringify(stripped, null, 2) + "\n");
+              const scipRes = await runScipClang(repoRoot, compdbPath, process.env.PATH, frontendTimeoutMs, join(scipTmp, "index.scip"));
+              scipRunStatus = scipRes.status; facts.scip_run_status = scipRunStatus;
+              if (scipRes.status === "SCIP_CLANG_FAILED") blocks.push(mkBlock("SCIP_CLANG_FAILED", "cpp", `scip-clang failed: ${stripControlAndBidi(scipRes.detail ?? "non-zero exit").slice(0, 160)}`, "Verify compile_commands.json builds cleanly without PCH flags and re-run `bp-ingest`."));
             }
           }
         } catch {
-          scipRunStatus = "SCIP_CLANG_FAILED";
-          facts.scip_run_status = scipRunStatus;
-          blocks.push(mkBlock("SCIP_CLANG_FAILED", "cpp", "scip-clang setup failed: invalid or malformed compile_commands.json.", "Fix compile_commands.json JSON syntax or PCH flags and re-run `bp-ingest`."));
+          if (scip.status !== "SCIP_CLANG_NOT_INSTALLED") { scipRunStatus = "SCIP_CLANG_FAILED"; facts.scip_run_status = scipRunStatus; }
+          blocks.push(mkBlock(scip.status !== "SCIP_CLANG_NOT_INSTALLED" ? "SCIP_CLANG_FAILED" : "COMPDB_UNSAFE_REJECTED", "cpp", "Invalid or malformed compile_commands.json.", "Fix compile_commands.json JSON syntax or PCH flags and re-run `bp-ingest`."));
         } finally { rmSync(scipTmp, { recursive: true, force: true }); }
       }
     }
     const transitiveFiles: Record<string, string> = {};
     for (const f of cppFiles) transitiveFiles[f.path] = getRepoFileContent(repoRoot, repo, f.path) ?? "";
-    let compilerDigest = "";
-    let targetTriple = "";
+    let compilerDigest = "", targetTriple = "";
     const negProbes = new Set<string>();
     if (clang) {
       const [v, t] = await Promise.all([run(clang, ["--version"], repoRoot, frontendTimeoutMs), run(clang, ["-dumpmachine"], repoRoot, frontendTimeoutMs)]);
-      compilerDigest = v.ok ? sha256Hex(v.stdout) : "";
-      targetTriple = t.ok ? t.stdout.trim() : "";
+      compilerDigest = v.ok ? sha256Hex(v.stdout) : ""; targetTriple = t.ok ? t.stdout.trim() : "";
       const tmp = mkdtempSync(join(tmpdir(), "bp-ingest-"));
       try {
         let ok = 0;
         const safeCppFiles: typeof cppFiles = [];
         for (const f of cppFiles) {
           const dest = safeTmpDest(tmp, f.path);
-          if (!dest) {
-            blocks.push(mkBlock("UNSAFE_REPO_PATH", `cpp:${f.path}`, `Rejected path-escaping repo entry "${f.path}".`, "Remove path traversal or absolute segments from repository tree entries before running `bp-ingest`."));
-            continue;
-          }
-          mkdirSync(dirname(dest), { recursive: true });
-          writeFileSync(dest, transitiveFiles[f.path]!);
-          safeCppFiles.push(f);
+          if (!dest) { blocks.push(mkBlock("UNSAFE_REPO_PATH", `cpp:${f.path}`, `Rejected path-escaping repo entry "${f.path}".`, "Remove path traversal or absolute segments from repository tree entries before running `bp-ingest`.")); continue; }
+          mkdirSync(dirname(dest), { recursive: true }); writeFileSync(dest, transitiveFiles[f.path]!); safeCppFiles.push(f);
         }
-        const allSrcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path));
-        const srcs = allSrcs.slice(0, maxClangFiles);
-        for (const f of srcs) {
-          const ex = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: frontendTimeoutMs });
-          clangByFile.push({ file: f.path, extraction: ex });
-          if (ex.ok) {
+        const allSrcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)), srcs = allSrcs.slice(0, maxClangFiles);
+        const results = new Array<{ file: string; extraction: ClangExtraction }>(srcs.length);
+        let nextIdx = 0;
+        await Promise.all(Array.from({ length: Math.min(4, Math.max(1, srcs.length)) }, async () => {
+          while (nextIdx < srcs.length) {
+            const i = nextIdx++, f = srcs[i]!, ce = validatedCompdb.get(f.path);
+            const tuOpts = ce ? extractCompdbTuOpts(ce, repoRoot, tmp) : { std: undefined, includeDirs: [], defines: [] };
+            const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
+            results[i] = { file: f.path, extraction: await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs }) };
+          }
+        }));
+        const seenAbiScope = new Set<string>();
+        for (const r of results) {
+          clangByFile.push(r);
+          if (r.extraction.ok) {
             ok++;
-            for (const w of ex.cache_line_warnings) {
-              blocks.push(mkBlock("ABI_CACHE_LINE_RISK", `cpp:${f.path}#${w.record}:${w.target}`, `${w.record} alignas(${w.alignas}) < ${w.target} cache line (${w.cache_line_bytes}B): ${w.flag}`, `Raise alignas on ${w.record} to at least ${w.cache_line_bytes} bytes for ${w.target} ABI safety.`));
+            const hdrFileByRec = new Map((r.extraction.header_records ?? []).map((hr) => [hr.name, hr.file]));
+            for (const w of r.extraction.cache_line_warnings) {
+              const scope = `cpp:${hdrFileByRec.get(w.record) ?? r.file}#${w.record}:${w.target}`;
+              if (!seenAbiScope.has(scope)) { seenAbiScope.add(scope); blocks.push(mkBlock("ABI_CACHE_LINE_RISK", scope, `${w.record} alignas(${w.alignas}) < ${w.target} cache line (${w.cache_line_bytes}B): ${w.flag}`, `Raise alignas on ${w.record} to at least ${w.cache_line_bytes} bytes for ${w.target} ABI safety.`)); }
             }
           }
-          for (const p of ex.negative_dep_probes) negProbes.add(p);
+          for (const p of r.extraction.negative_dep_probes) negProbes.add(p);
         }
-        facts.clang_ok_tus = ok;
-        facts.clang_tus = srcs.length;
-        if (ok < srcs.length || allSrcs.length > maxClangFiles) {
-          blocks.push(mkBlock("CPP_PARTIAL_EXTRACTION", "cpp", `Only ${ok}/${allSrcs.length} C/C++ translation unit(s) extracted cleanly (cap=${maxClangFiles}).`, "Fix failing C/C++ translation units or raise --max-clang-files so all TUs extract cleanly."));
-        }
+        facts.clang_ok_tus = ok; facts.clang_tus = srcs.length;
+        if (ok < srcs.length || allSrcs.length > maxClangFiles) blocks.push(mkBlock("CPP_PARTIAL_EXTRACTION", "cpp", `Only ${ok}/${allSrcs.length} C/C++ translation unit(s) extracted cleanly (cap=${maxClangFiles}).`, "Fix failing C/C++ translation units or raise --max-clang-files so all TUs extract cleanly."));
       } finally { rmSync(tmp, { recursive: true, force: true }); }
     }
-    const res = computeClosureHash({
-      argv: ["-c"], transitiveFiles, negativeDepProbes: [...negProbes], compilerDigest, sysrootDigest: "", targetTriple,
-      indexerVersion: "", linkerDigest: "",
-      scopedDepClosureDigest: repo.lockfile_manifest_sha256, scopedCodegenDigest: "", scopedEnvHash: "",
-    });
+    const res = computeClosureHash({ argv: ["-c"], transitiveFiles, negativeDepProbes: [...negProbes], compilerDigest, sysrootDigest: "", targetTriple, indexerVersion: "", linkerDigest: "", scopedDepClosureDigest: repo.lockfile_manifest_sha256, scopedCodegenDigest: "", scopedEnvHash: "" });
     const reasons = [...new Set(res.incomplete.map((i) => i.reason))].sort();
     closure = { evaluated: true, closure_hash: res.closure_hash, closure_complete: res.closure_complete, incomplete_reasons: reasons };
-    if (!res.closure_complete) {
-      blocks.push(mkBlock("CLOSURE_INCOMPLETE_UNVERIFIED", "cpp", `C/C++ closure cannot be proven (${reasons.join(",")}).`, "Generate compile_commands.json (e.g. `cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) with pinned sysroot/linker and run scip-clang so every closure field is populated."));
-    }
+    if (!res.closure_complete) blocks.push(mkBlock("CLOSURE_INCOMPLETE_UNVERIFIED", "cpp", `C/C++ closure cannot be proven (${reasons.join(",")}).`, "Generate compile_commands.json (e.g. `cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) with pinned sysroot/linker and run scip-clang so every closure field is populated."));
     frontends.push({ language: "cpp", tool: "clang+scip-clang", status: clang ? "OK" : "MISSING", facts });
-    if (!clang) {
-      blocks.push(mkBlock("FRONTEND_MISSING", "cpp", "clang++ not found; no compiler-exact C/C++ extraction.", "Install LLVM (`brew install llvm` or `apt install clang`) and put clang++ on PATH."));
-    }
+    if (!clang) blocks.push(mkBlock("FRONTEND_MISSING", "cpp", "clang++ not found; no compiler-exact C/C++ extraction.", "Install LLVM (`brew install llvm` or `apt install clang`) and put clang++ on PATH."));
   }
 
   // ---- TypeScript ----------------------------------------------------------
-  if (!hasFile(repo, "tsconfig.json")) {
-    frontends.push({ language: "typescript", tool: "tsc", status: "NOT_APPLICABLE", facts: {} });
-  } else {
+  if (!hasFile(repo, "tsconfig.json")) frontends.push({ language: "typescript", tool: "tsc", status: "NOT_APPLICABLE", facts: {} });
+  else {
     const tsc = Bun.which("tsc");
     if (!tsc) {
       frontends.push({ language: "typescript", tool: "tsc", status: "MISSING", facts: {} });
       blocks.push(mkBlock("FRONTEND_MISSING", "typescript", "tsc not found though tsconfig.json is present.", "Run `bun add -d typescript` (or `npm i -g typescript`) so `tsc` is on PATH."));
     } else {
       const r = await run(tsc, ["--noEmit", "--listFilesOnly"], repoRoot, frontendTimeoutMs);
-      const listed = r.stdout.split("\n").map((l: string) => l.trim()).filter(Boolean);
       const prefix = repoRoot.replace(/\/+$/, "") + "/";
-      const rel = listed.filter((l: string) => l.startsWith(prefix) && !l.includes("/node_modules/")).map((l: string) => l.slice(prefix.length)).sort(cmpCodeUnit);
+      const rel = r.stdout.split("\n").map((l: string) => l.trim()).filter((l: string) => l.startsWith(prefix) && !l.includes("/node_modules/")).map((l: string) => l.slice(prefix.length)).sort(cmpCodeUnit);
       const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : rel.length > 0 ? "OK" : "FAILED";
       frontends.push({ language: "typescript", tool: "tsc", status, facts: { project_files: rel.length, project_files_sha256: sha256Hex(canonicalJson(rel)) } });
-      if (status !== "OK") {
-        blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "typescript", `tsc --listFilesOnly ${r.timedOut ? "exceeded 15s" : "listed no project files"}.`, "Run `tsc --noEmit --listFilesOnly` in the repo root, fix tsconfig.json include/exclude, and re-run `bp-ingest`."));
-      }
+      if (status !== "OK") blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "typescript", `tsc --listFilesOnly ${r.timedOut ? "exceeded 15s" : "listed no project files"}.`, "Run `tsc --noEmit --listFilesOnly` in the repo root, fix tsconfig.json include/exclude, and re-run `bp-ingest`."));
     }
-    if (!Bun.which("scip-typescript")) {
-      blocks.push(mkBlock("FRONTEND_MISSING", "typescript:scip", "scip-typescript not found; TS references are not compiler-exact.", "Run `bun add -g @sourcegraph/scip-typescript` (or `npm i -g @sourcegraph/scip-typescript`) and re-run `bp-ingest`."));
-    }
+    if (!Bun.which("scip-typescript")) blocks.push(mkBlock("FRONTEND_MISSING", "typescript:scip", "scip-typescript not found; TS references are not compiler-exact.", "Run `bun add -g @sourcegraph/scip-typescript` (or `npm i -g @sourcegraph/scip-typescript`) and re-run `bp-ingest`."));
   }
 
   // ---- Go ------------------------------------------------------------------
-  if (!hasFile(repo, "go.mod")) {
-    frontends.push({ language: "go", tool: "go", status: "NOT_APPLICABLE", facts: {} });
-  } else if (!Bun.which("go")) {
+  if (!hasFile(repo, "go.mod")) frontends.push({ language: "go", tool: "go", status: "NOT_APPLICABLE", facts: {} });
+  else if (!Bun.which("go")) {
     frontends.push({ language: "go", tool: "go", status: "MISSING", facts: {} });
     blocks.push(mkBlock("FRONTEND_MISSING", "go", "go toolchain not found though go.mod is present.", "Install Go (`brew install go`) and ensure `go` is on PATH."));
   } else {
@@ -229,20 +252,15 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     const pkgs = [...r.stdout.matchAll(/"ImportPath":\s*"([^"]+)"/g)].map((m) => m[1]!).sort();
     const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : r.ok ? "OK" : "FAILED";
     frontends.push({ language: "go", tool: "go", status, facts: { packages: pkgs.length, packages_sha256: sha256Hex(canonicalJson(pkgs)) } });
-    if (status !== "OK") {
-      blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "go", "`go list -json ./...` did not complete.", "Run `go mod download && go list ./...` in the repo root, fix the reported module errors, then re-run `bp-ingest`."));
-    }
+    if (status !== "OK") blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "go", "`go list -json ./...` did not complete.", "Run `go mod download && go list ./...` in the repo root, fix the reported module errors, then re-run `bp-ingest`."));
   }
 
   // ---- Rust ----------------------------------------------------------------
-  if (!hasFile(repo, "Cargo.toml")) {
-    frontends.push({ language: "rust", tool: "rust-analyzer", status: "NOT_APPLICABLE", facts: {} });
-  } else if (!Bun.which("rust-analyzer")) {
+  if (!hasFile(repo, "Cargo.toml")) frontends.push({ language: "rust", tool: "rust-analyzer", status: "NOT_APPLICABLE", facts: {} });
+  else if (!Bun.which("rust-analyzer")) {
     frontends.push({ language: "rust", tool: "rust-analyzer", status: "MISSING", facts: {} });
     blocks.push(mkBlock("FRONTEND_MISSING", "rust", "rust-analyzer not found though Cargo.toml is present.", "Run `rustup component add rust-analyzer` and ensure it is on PATH."));
-  } else {
-    frontends.push({ language: "rust", tool: "rust-analyzer", status: "OK", facts: {} });
-  }
+  } else frontends.push({ language: "rust", tool: "rust-analyzer", status: "OK", facts: {} });
 
   // ---- Cross-boundary seams ------------------------------------------------
   const srcFiles: SourceFile[] = [];
@@ -253,16 +271,10 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
   }
   const ex = extractSeams(srcFiles);
   const seams = { count: ex.seams.length, dynamic_count: ex.dynamic.length, kinds: [...ex.kinds_found].sort(), receipt_state: ex.receipt_state, seams_sha256: sha256Hex(canonicalJson({ seams: ex.seams, dynamic: ex.dynamic })) };
-  if (ex.receipt_state === "SEAM_COVERAGE_INCOMPLETE") {
-    blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", "seams", `${ex.dynamic.length} dynamic/unextractable seam(s) (computed routes, dlopen, env keys or macro-built bindings).`, "Replace each dynamic seam listed by extractSeams (dynamic[].file:line) with a static literal route/env key/symbol, or declare it in an explicit seam manifest."));
-  }
+  if (ex.receipt_state === "SEAM_COVERAGE_INCOMPLETE") blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", "seams", `${ex.dynamic.length} dynamic/unextractable seam(s) (computed routes, dlopen, env keys or macro-built bindings).`, "Replace each dynamic seam listed by extractSeams (dynamic[].file:line) with a static literal route/env key/symbol, or declare it in an explicit seam manifest."));
 
   const graph = buildCodeGraph(repoRoot, repo, clangByFile, ex.seams, { maxGraphNodes: opts.maxGraphNodes, maxGraphEdges: opts.maxGraphEdges });
-  if (graph.truncated) {
-    blocks.push(mkBlock("GRAPH_TRUNCATED", "graph", `Code graph truncated to ${graph.nodes.length} node(s) / ${graph.edges.length} edge(s).`, "Raise --max-graph-nodes / --max-graph-edges or narrow repository scope so no dependency edges are dropped."));
-  }
-
+  if (graph.truncated) blocks.push(mkBlock("GRAPH_TRUNCATED", "graph", `Code graph truncated to ${graph.nodes.length} node(s) / ${graph.edges.length} edge(s).`, "Raise --max-graph-nodes / --max-graph-edges or narrow repository scope so no dependency edges are dropped."));
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
-  const codebase_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends, seams, closure, graph_sha256: graph.graph_sha256, blocks }));
-  return { frontends, seams, closure, graph, blocks, codebase_sha256 };
+  return { frontends, seams, closure, graph, blocks, codebase_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends, seams, closure, graph_sha256: graph.graph_sha256, blocks })) };
 }

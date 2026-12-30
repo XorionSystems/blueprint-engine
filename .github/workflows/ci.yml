@@ -98,6 +98,6 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            export BP_BASE="origin/${{ github.base_ref }}"
+            export BP_BASE="${{ github.event.pull_request.base.sha }}"
           fi
           /bin/bash bin/gate

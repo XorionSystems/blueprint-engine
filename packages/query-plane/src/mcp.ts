@@ -527,7 +527,7 @@ export async function handleMcpRequest(deps: QueryPlaneDeps, rawBody: string, ct
 
   if (req.method === "initialize") {
     const params = asArgs(req.params) ?? {};
-    return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "blueprint-forge-query-plane", version: "0.2.0", tools_sha256: MCP_TOOLS_SHA256 } } }) };
+    return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "blueprint-engine-query-plane", version: "0.2.0", tools_sha256: MCP_TOOLS_SHA256 } } }) };
   }
   if (req.method === "ping") return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: {} }) };
   if (req.method === "tools/list") {
