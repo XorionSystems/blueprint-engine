@@ -1,9 +1,6 @@
 title = "blueprint-forge secret scanning policy"
 
-[extend]
-useDefault = true
-
-# Strict value-based filter only (betterleaks v2.0.3 Expr syntax) — zero path-only exemptions.
+# Strict value-based filter only (betterleaks v2.0.3 Expr syntax; MUST appear before [extend] table).
 filter = '''
 matchesAny(finding["match"], [
   `admin:TopSecret@postgres:5432`,
@@ -14,6 +11,7 @@ matchesAny(finding["match"], [
   `https://a:b@github\.com/org/repo`,
   `postgres://[^@\s]+@db/`,
   `postgres://[^@\s]+@db\b`,
+  `postgres://[^@\s]+@127\.0\.0\.1:1/x`,
   `postgres://user:pass@host/db`,
   `"password":\s*"hunter2"`,
   `secret="hunter2"`,
@@ -29,3 +27,6 @@ matchesAny(finding["match"], [
   `^SuperSecret123$`,
 ])
 '''
+
+[extend]
+useDefault = true
