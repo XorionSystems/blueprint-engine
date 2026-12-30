@@ -5,7 +5,7 @@
  * Migrations: *.sql files hashed with a numeric-prefix-ordered chain.
  */
 import { Database } from "bun:sqlite";
-import { SQL } from "bun";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -51,9 +51,9 @@ export interface PgSchema {
   schema_sha256: string;
 }
 
-export async function ingestPostgresSchema(connectionUrl: string): Promise<PgSchema> {
+export async function ingestPostgresSchema(connectionUrl: string, poolMax?: number): Promise<PgSchema> {
   const database = decodeURIComponent(new URL(connectionUrl).pathname.replace(/^\//, ""));
-  const sql = new SQL(connectionUrl);
+  const sql = createPgPool(connectionUrl, poolMax);
   const executed: string[] = [];
   try {
     const raw = await sql.begin(async (tx) => {

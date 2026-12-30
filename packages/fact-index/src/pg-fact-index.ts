@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 import type { OverlayCursor, PrecisionTier } from "../../overlay/src/types.ts";
 
 export interface FactSnapshotInput {
@@ -68,8 +69,8 @@ const mapFactRow = (r: Omit<FactNodeRecord, "handles"> & { handles_json: unknown
 export class PgFactIndex {
   readonly sql: SQL;
 
-  constructor(connectionUrl: string) {
-    this.sql = new SQL(connectionUrl);
+  constructor(connectionUrl: string, poolMax?: number) {
+    this.sql = createPgPool(connectionUrl, poolMax);
   }
   async close(): Promise<void> {
     await this.sql.close();
