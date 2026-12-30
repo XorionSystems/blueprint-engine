@@ -172,16 +172,16 @@ const UNSAFE_WAL_FS_RE = /^(virtiofs|nfs|nfs4|smbfs|cifs|9p|afpfs|fuse(?:\.[^\s]
 function detectFilesystemType(path: string): string {
   try {
     if (process.platform === "darwin") {
-      const df = spawnSync("df", ["-P", path], { encoding: "utf8", timeout: 2000 });
+      const df = spawnSync("df", ["-P", "--", path], { encoding: "utf8", timeout: 2000 });
       const mnt = df.status === 0 ? df.stdout.trim().split("\n").pop()?.trim().split(/\s+/).slice(5).join(" ") : "";
       const m = mnt ? spawnSync("mount", [], { encoding: "utf8", timeout: 2000 }) : null;
       const ln = m?.status === 0 ? m.stdout.split("\n").find((l) => l.includes(` on ${mnt} (`)) : undefined;
       return ln ? /\(([^,)\s]+)/.exec(ln)?.[1]?.toLowerCase() ?? "unknown" : "unknown";
     }
-    const df = spawnSync("df", ["-PT", path], { encoding: "utf8", timeout: 2000 });
+    const df = spawnSync("df", ["-PT", "--", path], { encoding: "utf8", timeout: 2000 });
     const t = df.status === 0 ? df.stdout.trim().split("\n").pop()?.trim().split(/\s+/)[1] : "";
     if (t) return t.toLowerCase();
-    const st = spawnSync("stat", ["-f", "-c", "%T", path], { encoding: "utf8", timeout: 2000 });
+    const st = spawnSync("stat", ["-f", "-c", "%T", "--", path], { encoding: "utf8", timeout: 2000 });
     return st.status === 0 && st.stdout.trim() ? st.stdout.trim().toLowerCase() : "unknown";
   } catch { return "unknown"; }
 }

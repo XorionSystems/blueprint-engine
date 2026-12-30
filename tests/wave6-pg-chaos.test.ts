@@ -12,6 +12,10 @@ import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
 import type { IngestNodeInput } from "../packages/overlay/src/types.ts";
 
 const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
+const OVERLAY_PARSED = new URL(OVERLAY_URL);
+const OVERLAY_HOST = OVERLAY_PARSED.hostname || "127.0.0.1";
+const OVERLAY_PORT = Number(OVERLAY_PARSED.port || 5432);
+const OVERLAY_DB = OVERLAY_PARSED.pathname.replace(/^\//, "") || "bp_overlay";
 const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_fact_index";
 const PG_CONTAINER = process.env.BP_TEST_PG_CONTAINER ?? "bp-forge-pg-test";
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -971,7 +975,7 @@ describe("Wave 6 Lane 1 — Live PG16 Chaos, Barrier Interleaving, Failpoints, R
       await overlay.ingestNode(mkNode(rootId, "pr-1"), "setup");
       const preCursor = await overlay.getCursor();
 
-      const proxy = await startPgWireProxy("127.0.0.1", 55432, "bp_overlay");
+      const proxy = await startPgWireProxy(OVERLAY_HOST, OVERLAY_PORT, OVERLAY_DB);
       const proxyStore = new PgOverlayStore({ connectionUrl: proxy.url });
       try {
         // Warm connection before arming fault
@@ -1534,7 +1538,7 @@ describe("Wave 6 Lane 1 — Live PG16 Chaos, Barrier Interleaving, Failpoints, R
 
       // 4. Wire-protocol SQL query counter proving <= 3 SQL statements for hasIneligibleAncestorTx + getEffectiveState
       //    on a 120-ancestor DAG AND exact O(1) query count on full ingestNode (zero N+1 loop)!
-      const proxy = await startPgWireProxy("127.0.0.1", 55432, "bp_overlay");
+      const proxy = await startPgWireProxy(OVERLAY_HOST, OVERLAY_PORT, OVERLAY_DB);
       const countedStore = new PgOverlayStore({ connectionUrl: proxy.url });
       try {
         // Warm connection

@@ -335,7 +335,7 @@ export function scrubClangStderr(stderr: string, projectRoot: string, allowedSys
   const okPath = (p: string) => { const r = safeRealpath(p, projectRoot); return isInsideRoot(r, realRoot) || realSys.some((s) => isInsideRoot(r, s)); };
   const out: string[] = [];
   for (const line of stderr.split("\n")) {
-    if (/^\s*\d*\s*\|.*$/.test(line) || /^\s*[\^~]+(?:\s*[\^~]*)*\s*$/.test(line)) continue;
+    if (/^\s*\d*\s*\|.*$/.test(line) || /^\s*[\^~][\s^~]*$/.test(line)) continue;
     const loc = /^(.+?):\d+(?::\d+)?:\s/.exec(line);
     if (loc && !okPath(loc[1]!)) { out.push("[REDACTED_HOST_PATH]: diagnostic redacted"); continue; }
     const incFrom = /^(In file included from\s+)(.+?):\d+(?::\d+)?:(.*)$/.exec(line);

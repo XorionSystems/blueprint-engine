@@ -82,6 +82,7 @@ export interface ExpandedArgv {
 }
 
 const MAX_RSP_DEPTH = 16;
+const MAX_RSP_EXPANDED = 8192;
 
 export function expandResponseFiles(
   argv: readonly string[],
@@ -90,21 +91,18 @@ export function expandResponseFiles(
   const out: string[] = [];
   const hashes: Array<{ path: string; sha256: string }> = [];
   const problems: IncompleteFinding[] = [];
+  let expansions = 0;
   const walk = (args: readonly string[], depth: number, stack: readonly string[]): void => {
     for (const a of args) {
-      if (!a.startsWith("@") || a.length === 1) {
-        out.push(a);
-        continue;
-      }
+      if (out.length >= MAX_RSP_EXPANDED) { problems.push({ reason: "RESPONSE_FILE_RECURSION", file: stack.at(-1) ?? "", line: 0, evidence: "max_expanded_argv" }); return; }
+      if (!a.startsWith("@") || a.length === 1) { out.push(a); continue; }
       const path = a.slice(1);
-      if (depth >= MAX_RSP_DEPTH || stack.includes(path)) {
+      if (depth >= MAX_RSP_DEPTH || stack.includes(path) || ++expansions > MAX_RSP_EXPANDED) {
         problems.push({ reason: "RESPONSE_FILE_RECURSION", file: path, line: 0, evidence: a });
+        if (expansions > MAX_RSP_EXPANDED) return;
         continue;
       }
-      if (!Object.hasOwn(responseFiles, path)) {
-        problems.push({ reason: "MISSING_RESPONSE_FILE", file: path, line: 0, evidence: a });
-        continue;
-      }
+      if (!Object.hasOwn(responseFiles, path)) { problems.push({ reason: "MISSING_RESPONSE_FILE", file: path, line: 0, evidence: a }); continue; }
       const body = responseFiles[path]!;
       hashes.push({ path, sha256: sha256Hex(body) });
       walk(tokenizeResponseFile(body), depth + 1, [...stack, path]);

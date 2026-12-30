@@ -65,15 +65,26 @@ jobs:
             -e POSTGRES_USER=bpforge \
             -e POSTGRES_PASSWORD=bpforge_test_only \
             -e POSTGRES_DB=bp_overlay \
-            -p 55432:5432 \
+            -p 127.0.0.1:55432:5432 \
             postgres:16
-          for i in $(seq 1 30); do
-            if pg_isready -h 127.0.0.1 -p 55432 -U bpforge -d bp_overlay >/dev/null 2>&1; then
-              break
+          # Require 2 consecutive TCP SELECT 1 successes so cold-runner initdb restart finishes before migrations.
+          ready=0
+          for i in $(seq 1 60); do
+            if pg_isready -h 127.0.0.1 -p 55432 -U bpforge -d bp_overlay >/dev/null 2>&1 \
+              && psql "$BP_TEST_ADMIN_URL" -v ON_ERROR_STOP=1 -c "SELECT 1;" >/dev/null 2>&1; then
+              ready=$((ready + 1))
+              if [ "$ready" -ge 2 ]; then
+                break
+              fi
+            else
+              ready=0
             fi
             sleep 1
           done
-          pg_isready -h 127.0.0.1 -p 55432 -U bpforge -d bp_overlay
+          if [ "$ready" -lt 2 ]; then
+            docker logs bp-forge-pg-test || true
+            exit 1
+          fi
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
@@ -84,10 +95,10 @@ jobs:
         run: |
           set -euo pipefail
           psql "$BP_TEST_ADMIN_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE bp_fact_index;"
-          for f in migrations/overlay/*.sql; do
+          for f in $(LC_ALL=C ls migrations/overlay/*.sql | sort); do
             psql "$BP_TEST_OVERLAY_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
-          for f in migrations/fact-index/*.sql; do
+          for f in $(LC_ALL=C ls migrations/fact-index/*.sql | sort); do
             psql "$BP_TEST_FACT_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
 

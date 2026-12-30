@@ -58,10 +58,12 @@ export function canonicalJson(value: unknown): string {
  * and invisible Unicode Tag characters (U+E0000-U+E007F).
  */
 const ANSI_ESCAPE_RE = /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
-const BIDI_AND_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
+const BIDI_AND_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u034F\u061C\u180E\u200B-\u200F\u2028-\u202E\u2060\u2066-\u2069\uFE00-\uFE0F\uFEFF\u{E0000}-\u{E007F}]/gu;
 
 export function stripControlAndBidi(text: string): string {
-  return text.replace(ANSI_ESCAPE_RE, "").replace(BIDI_AND_CONTROL_RE, "");
+  if (!/[^\x20-\x7e\t\r\n]/.test(text)) return text;
+  const noAnsi = text.includes("\x1b") ? text.replace(ANSI_ESCAPE_RE, "") : text;
+  return noAnsi.replace(BIDI_AND_CONTROL_RE, "");
 }
 
 export function hasBidiOrControl(text: string): boolean {
@@ -70,14 +72,14 @@ export function hasBidiOrControl(text: string): boolean {
   return ANSI_ESCAPE_RE.test(text) || BIDI_AND_CONTROL_RE.test(text);
 }
 
-const SECRET_TOK_RE = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_-]{20,256}|github_pat_[A-Za-z0-9_-]{20,256}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{16,256}|sk-[A-Za-z0-9_-]{20,256}|whsec_[A-Za-z0-9+/=_-]{16,256}|(?:AKIA|ASIA)[0-9A-Z]{16}[A-Za-z0-9]*|AIza[0-9A-Za-z_-]{35,128}|xox[baprs]-[A-Za-z0-9-]{10,256}|bp_(?:git|mcp|ci|live|test)_[A-Za-z0-9_-]{12,256}|eyJ[A-Za-z0-9_-]{10,128}\.eyJ[A-Za-z0-9_-]{10,256}\.[A-Za-z0-9_-]{10,256})/g;
-const AUTH_URI_RE = /\b((?:postgres(?:ql)?|mysql|redis|amqps?|https?):\/\/)[^:@\s/]{1,128}:[^@\s/]{1,256}@/gi;
-const BEARER_RE = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]{16,512}/g;
-const KV_SECRET_RE = /(["']?(?:api[_-]?key|secret(?:_key)?|passwd|password|access[_-]?token|auth[_-]?token)["']?[ \t]*[:=][ \t]*["']?)([^\s"',;}{]{6,256})(["']?)/gi;
+const SECRET_TOK_RE = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}[A-Za-z0-9]*|AIza[0-9A-Za-z_-]{35,}|xox[baprs]-[A-Za-z0-9-]{10,}|bp_(?:git|mcp|ci|api|live|test)_[A-Za-z0-9_-]{12,}|(?:re|hf|npm|gsk|xai|exa)_[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+const AUTH_URI_RE = /(?<![A-Za-z0-9+.-])((?:postgres(?:ql)?|mysql|mariadb|redis(?:s)?|mongodb(?:\+srv)?|amqps?|ftps?|sftp|ssh|smtps?|mssql|wss?|https?):\/\/)[^:@\s/]*:[^\s/]+@/gi;
+const BEARER_RE = /\bBearer[ \t]+[A-Za-z0-9._~+/=-]{16,}/gi;
+const KV_SECRET_RE = /(["']?(?:api[_-]?key|secret(?:_key)?|passwd|password|access[_-]?token|auth[_-]?token)["']?[ \t]*[:=][ \t]*["']?)([^\s"',;}{]{6,})(["']?)/gi;
 const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 const PHONE_RE = /(?<![0-9A-Za-z])(?:\+1[-. ]?)?(?:\(\d{3}\)|\d{3})[-. ]\d{3}[-. ]\d{4}(?![0-9A-Za-z])/g;
 const CARD_RE = /(?<![0-9A-Za-z])(?:\d{4}[- ]?){3}\d{3,4}(?![0-9A-Za-z])/g;
-const INJECT_RE = /<\|(?:im_start|im_end|system|endoftext|assistant|user)\|>|\[\/?INST\]|<<\/?SYS>>|<\/?system>|\b(?:ignore|disregard)[ \t]+(?:all[ \t]+)?(?:previous|prior|above)[ \t]+instructions\b|\bsystem[ \t]+prompt[ \t]+override\b/gi;
+const INJECT_RE = /<\|(?:im_start|im_end|system|endoftext|assistant|user)\|>|\[\/?INST\]|<<\/?SYS>>|<\/?system>|\b(?:ignore|disregard)\s+(?:all\s+)?(?:previous|prior|above)\s+instructions\b|\bsystem\s+prompt\s+override\b/gi;
 
 function luhnValid(digits: string): boolean {
   let sum = 0, alt = false;
@@ -90,29 +92,26 @@ function luhnValid(digits: string): boolean {
   return sum % 10 === 0;
 }
 
-/** Strictly O(n) PEM private-key block scrubber (bounded 64-char header lookup, zero quadratic scan). */
+/** Strictly O(n) PEM/PGP private-key block scrubber matching exact END label (skips fake BEGIN runs via PRIVATE KEY jump). */
 function redactPemBlocks(s: string): string {
-  const BEGIN = "-----BEGIN ";
-  const PRIV = "PRIVATE KEY-----";
-  if (!s.includes(PRIV)) return s;
-  let out = "", pos = 0;
-  while (pos < s.length) {
-    const start = s.indexOf(BEGIN, pos);
-    if (start < 0) { out += s.slice(pos); break; }
-    const relHeader = s.slice(start + BEGIN.length, start + 64).indexOf(PRIV);
-    if (relHeader < 0) {
-      out += s.slice(pos, start + BEGIN.length);
-      pos = start + BEGIN.length;
-      continue;
-    }
-    const headerEnd = start + BEGIN.length + relHeader;
-    out += s.slice(pos, start) + "[REDACTED_SECRET]";
-    const endMarker = s.indexOf("-----END ", headerEnd + PRIV.length);
-    if (endMarker < 0) break; // unclosed private key consumes remainder fail-closed
-    const relDone = s.slice(endMarker + 9, endMarker + 64).indexOf(PRIV);
-    pos = relDone >= 0 ? endMarker + 9 + relDone + PRIV.length : s.length;
+  const BEGIN = "-----BEGIN ", PK = "PRIVATE KEY";
+  let nextPk = s.indexOf(PK), out = "", copyFrom = 0, searchFrom = 0;
+  if (nextPk < 0) return s;
+  while (searchFrom < s.length) {
+    const start = s.indexOf(BEGIN, searchFrom);
+    if (start < 0) break;
+    const ls = start + BEGIN.length;
+    if (nextPk < ls && (nextPk = s.indexOf(PK, ls)) < 0) break;
+    if (nextPk - ls > 48) { searchFrom = nextPk - 48 - BEGIN.length; continue; }
+    const label = s.slice(ls, nextPk), ap = nextPk + PK.length;
+    const sfx = s.startsWith(" BLOCK-----", ap) ? " BLOCK-----" : s.startsWith("-----", ap) ? "-----" : "";
+    if (!sfx || label.includes("--") || !/^[A-Z0-9 -]*$/.test(label)) { searchFrom = ls; continue; }
+    out += s.slice(copyFrom, start) + "[REDACTED_SECRET]";
+    const endMarker = `-----END ${label}${PK}${sfx}`, endIdx = s.indexOf(endMarker, ap + sfx.length);
+    if (endIdx < 0) { copyFrom = s.length; break; }
+    copyFrom = searchFrom = endIdx + endMarker.length;
   }
-  return out;
+  return copyFrom === 0 ? s : out + s.slice(copyFrom);
 }
 
 /** Strictly O(n) `@`-anchored email redactor (zero quadratic backtracking on repeated `a.`). */
@@ -145,18 +144,16 @@ function redactEmails(s: string): string {
 
 /** A6: O(n) secret/PII/bidi/prompt-injection sanitizer before persistence or `< 2 KB` MCP rendering. */
 export function sanitizeUntrustedText(text: string, opts: { redactPii?: boolean } = {}): { text: string; redacted: boolean } {
-  const clean = stripControlAndBidi(text);
-  let out = redactPemBlocks(clean)
-    .replace(SECRET_TOK_RE, "[REDACTED_SECRET]")
-    .replace(AUTH_URI_RE, "$1[REDACTED_SECRET]@")
-    .replace(BEARER_RE, "Bearer [REDACTED_SECRET]")
-    .replace(KV_SECRET_RE, "$1[REDACTED_SECRET]$3")
-    .replace(INJECT_RE, "[REDACTED_INJECTION]");
+  let out = redactPemBlocks(stripControlAndBidi(text)).replace(SECRET_TOK_RE, "[REDACTED_SECRET]");
+  if (out.includes("://") && out.includes("@")) out = out.replace(AUTH_URI_RE, "$1[REDACTED_SECRET]@");
+  out = out.replace(BEARER_RE, "Bearer [REDACTED_SECRET]");
+  if (out.includes(":") || out.includes("=")) out = out.replace(KV_SECRET_RE, "$1[REDACTED_SECRET]$3");
+  out = out.replace(INJECT_RE, "[REDACTED_INJECTION]");
   if (opts.redactPii !== false) {
-    out = redactEmails(out)
-      .replace(SSN_RE, "[REDACTED_PII]")
-      .replace(PHONE_RE, "[REDACTED_PII]")
-      .replace(CARD_RE, (m) => (luhnValid(m.replace(/[- ]/g, "")) ? "[REDACTED_PII]" : m));
+    out = redactEmails(out);
+    if (/\d/.test(out)) {
+      out = out.replace(SSN_RE, "[REDACTED_PII]").replace(PHONE_RE, "[REDACTED_PII]").replace(CARD_RE, (m) => (luhnValid(m.replace(/[- ]/g, "")) ? "[REDACTED_PII]" : m));
+    }
   }
   return { text: out, redacted: out !== text };
 }

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { SQL } from "bun";
 import type { RiskTier, TrustState } from "../../overlay/src/types.ts";
+import { sanitizeUntrustedText, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { canSourceTierSetFresh } from "./policy.ts";
 
 declare const untrustedBrand: unique symbol;
@@ -52,12 +53,12 @@ const NEGATION_PATTERNS: ReadonlyArray<RegExp> = [
 ];
 
 export function detectNegationBoundary(verbatimQuote: string, contextWindow: string): boolean {
-  if (verbatimQuote.trim().length === 0) return true;
-  const ctxLower = contextWindow.toLowerCase();
-  const quoteLower = verbatimQuote.toLowerCase();
-  const idx = ctxLower.indexOf(quoteLower);
+  const quoteClean = stripControlAndBidi(verbatimQuote).toLowerCase();
+  if (quoteClean.trim().length === 0) return true;
+  const ctxClean = stripControlAndBidi(contextWindow).toLowerCase();
+  const idx = ctxClean.indexOf(quoteClean);
   if (idx < 0) return true;
-  const outside = ctxLower.slice(0, idx) + " " + ctxLower.slice(idx + quoteLower.length);
+  const outside = ctxClean.slice(0, idx) + " " + ctxClean.slice(idx + quoteClean.length);
   return NEGATION_PATTERNS.some((re) => re.test(outside));
 }
 
@@ -161,15 +162,7 @@ function isSafePublicHttpsUrl(u: string): boolean {
     if (parsed.username || parsed.password) return false;
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
     if (!host) return false;
-    if (
-      host === "localhost" ||
-      host.endsWith(".localhost") ||
-      host.endsWith(".local") ||
-      host.endsWith(".internal") ||
-      LOOPBACK_REBIND_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))
-    ) {
-      return false;
-    }
+    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".arpa") || LOOPBACK_REBIND_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))) return false;
     if (isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) return false;
     if (!host.includes(":") && !host.includes(".")) return false;
     return true;
@@ -185,13 +178,16 @@ export function buildEvidenceEnvelope(raw: S2RawCapture): S2EvidenceEnvelope {
   if (Number.isNaN(Date.parse(raw.fetched_at))) throw new Error("S2_BAD_FETCHED_AT");
   const snapBytes = typeof raw.snapshot === "string" ? Buffer.byteLength(raw.snapshot, "utf8") : raw.snapshot.byteLength;
   if (snapBytes > MAX_SNAPSHOT_BYTES) throw new Error("S2_SNAPSHOT_TOO_LARGE");
+  const cleanQuote = sanitizeUntrustedText(raw.verbatim_quote).text;
+  const cleanCtx = sanitizeUntrustedText(raw.context_window).text;
+  const cleanAnchor = Array.from(sanitizeUntrustedText(raw.dom_anchor).text).slice(0, 512).join("");
   return Object.freeze({
     source_tier: "S2_WEB_DISCOVERY",
     untrusted_data: true,
     canonical_url: raw.canonical_url,
-    verbatim_quote: untrusted(raw.verbatim_quote),
-    context_window: untrusted(raw.context_window),
-    dom_anchor: untrusted(raw.dom_anchor.slice(0, 512)),
+    verbatim_quote: untrusted(cleanQuote),
+    context_window: untrusted(cleanCtx),
+    dom_anchor: untrusted(cleanAnchor),
     snapshot_sha256: `sha256:${createHash("sha256").update(raw.snapshot).digest("hex")}`,
     redirect_chain: Object.freeze([...raw.redirect_chain]),
     fetched_at: raw.fetched_at,
