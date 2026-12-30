@@ -4,7 +4,7 @@ import type { IngestBlock } from "./codebase-intake.ts";
 import type { IngestedRepo } from "./repo-intake.ts";
 import type { CodeGraphExtraction } from "./symbol-graph.ts";
 
-export interface ImpactedTestPlanOptions { repo?: IngestedRepo; blocks?: ReadonlyArray<Pick<IngestBlock, "code">>; maxDepth?: number; }
+export interface ImpactedTestPlanOptions { repo?: IngestedRepo; blocks?: ReadonlyArray<Pick<IngestBlock, "code"> & { scope?: string }>; maxDepth?: number; }
 export interface ImpactedTestPlan {
   changed_files: string[]; impacted_files: string[]; selected_tests: string[]; uncovered_files: string[];
   full_suite_required: boolean; fallback_reasons: string[]; graph_sha256: string; plan_sha256: string;
@@ -14,6 +14,7 @@ export const TEST_FILE_RE = /^(?!.*(?:^|\/)(?:helpers?|fixtures?|mocks?|__fixtur
 const CORE_CONFIG_RE = /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|bunfig\.toml|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|uv\.lock|pyproject\.toml|CMakeLists\.txt)$|(?:^|\/)(?:migrations|schemas|governance|\.github)\//;
 const CODE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|c|cc|cpp|cxx|h|hh|hpp|hxx|go|py|rs|sql|proto|graphql)$/i;
 const DEP_EDGE_KINDS = new Set(["INCLUDES", "IMPORTS", "CALLS"]);
+const ESCALATE_BLOCKS = new Set(["SEAM_COVERAGE_INCOMPLETE", "UNSAFE_REPO_PATH", "WORKTREE_DIRTY", "CPP_PARTIAL_EXTRACTION", "FRONTEND_FAILED", "FRONTEND_TIMEOUT", "FRONTEND_MISSING"]);
 const GENERIC_STEMS = new Set(["index", "main", "utils", "util", "helpers", "helper", "types", "config", "server", "cli", "app", "mod", "lib"]);
 const isSafeRelPath = (p: string) => Boolean(p) && !p.startsWith("/") && !p.includes("\\") && !p.includes("\0") && !p.split("/").some((s) => !s || s === "." || s === "..");
 const fileStem = (p: string) => (p.split("/").pop() ?? p).toLowerCase().replace(/\.(?:test|spec)\.[^.]+$/, "").replace(/_test\.[^.]+$/, "").replace(/^test_/, "").replace(/\.[^.]+$/, "");
@@ -24,7 +25,7 @@ export function planImpactedTests(changedFiles: readonly string[], graph: CodeGr
   const maxDepth = Number.isFinite(opts.maxDepth) ? Math.max(1, Math.min(32, Math.floor(opts.maxDepth!))) : 8;
   const reasons = new Set<string>(), repoFiles = opts.repo ? new Set(opts.repo.files.map((f) => f.path)) : null;
   if (graph.truncated) reasons.add("GRAPH_TRUNCATED");
-  for (const b of opts.blocks ?? []) if (b.code === "SEAM_COVERAGE_INCOMPLETE" || b.code === "UNSAFE_REPO_PATH" || b.code === "WORKTREE_DIRTY") reasons.add(b.code === "UNSAFE_REPO_PATH" ? "SEAM_COVERAGE_INCOMPLETE" : b.code);
+  for (const b of opts.blocks ?? []) if (ESCALATE_BLOCKS.has(b.code) && !(b.code === "FRONTEND_MISSING" && b.scope === "typescript:scip")) reasons.add(b.code === "UNSAFE_REPO_PATH" ? "SEAM_COVERAGE_INCOMPLETE" : b.code);
   if (opts.repo?.excluded.some((e) => e.reason === "SUBMODULE" || e.reason === "UNSAFE_PATH" || (e.reason !== "SECRET_PATH" && (TEST_FILE_RE.test(e.path) || CODE_EXT_RE.test(e.path))))) reasons.add("SEAM_COVERAGE_INCOMPLETE");
   if (changedFiles.length === 0) reasons.add("EMPTY_CHANGED_FILES");
 

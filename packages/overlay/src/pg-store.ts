@@ -396,6 +396,13 @@ export class PgOverlayStore {
     return this.sql.begin(async (tx) => {
       let lastSeq = 0;
       for (const n of nodes) lastSeq = (await this.ingestNodeTx(tx, n, actorId)).overlay_seq;
+      for (const n of nodes) {
+        for (const dep of n.deps) {
+          await tx`INSERT INTO bp_overlay_edges (from_node_id, to_node_id, kind, precision_tier, created_seq)
+                   SELECT ${n.logical_node_id}, ${dep.to_node_id}, 'DEPENDS_ON'::edge_kind, ${dep.precision}, ${lastSeq}
+                   WHERE EXISTS (SELECT 1 FROM bp_overlay_nodes WHERE logical_node_id = ${dep.to_node_id}) ON CONFLICT DO NOTHING`;
+        }
+      }
       if (driftEvents.length > 0) {
         for (const n of nodes) lastSeq = (await this.recordRuntimeDriftTx(tx, n.logical_node_id, driftEvents, actorId)).overlay_seq;
       }

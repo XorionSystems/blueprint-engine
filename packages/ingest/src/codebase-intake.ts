@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
-import { confineResolvedPaths, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, writePchDisabledCompileCommands, type ClangExtraction, type CompileCommand } from "../../../forge/truth1-static/scip-clang-adapter.ts";
+import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, stripPch, type ClangExtraction, type CompileCommand } from "../../../forge/truth1-static/scip-clang-adapter.ts";
 import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
@@ -36,13 +36,42 @@ export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tc
 const CPP_SRC_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|mm|cu|hip|cppm|ccm|cxxm|mpp|ixx)$/i;
 export const SEAM_CODE_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sh|rb|php|kt|swift|sql|ddl|proto|graphql|gql|graphqls|json|ya?ml|toml)$/i;
 
+const COMPDB_RO_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot", "-F", "-iframework"]);
+const COMPDB_SAFE_FLAG_RE = /^-(?:c|v|w|E|S|ansi|pipe|pthread|pedantic(?:-errors)?|nostdinc(?:\+\+)?|O[0-3sgzfast]*|g[0-3]?|ggdb[0-3]?|std=[A-Za-z0-9+._-]+|-std=[A-Za-z0-9+._-]+|stdlib=[A-Za-z0-9+._-]+|D[A-Za-z_][A-Za-z0-9_]*(?:=[^\0]*)?|U[A-Za-z_][A-Za-z0-9_]*|W(?!p,|l,|a,)[A-Za-z0-9_=+-]+|m[A-Za-z0-9_=.,+-]+|-?target=[A-Za-z0-9_.-]+|f(?:syntax-only|pic|PIC|pie|PIE|no-[A-Za-z0-9_-]+|exceptions|rtti|strict-aliasing|omit-frame-pointer|color-diagnostics|visibility=[a-z]+|diagnostics-[A-Za-z0-9_=-]+|sanitize=[A-Za-z0-9_,+-]+))$/;
+function compdbEntryUnsafe(orig: CompileCommand, stripped: CompileCommand, repoRoot: string, scipTmp: string): boolean {
+  const entryDir = resolve(repoRoot, orig.directory);
+  if (!confineResolvedPaths([entryDir, orig.file], repoRoot, [], entryDir).ok) return true;
+  if ((orig.output && !confineResolvedPaths([orig.output], scipTmp, [], entryDir).ok) || (stripped.output && !confineResolvedPaths([stripped.output], scipTmp, [], stripped.directory).ok)) return true;
+  const args = stripped.arguments ?? [];
+  if (!args[0] || !isAllowedClangBinary(args[0])) return true;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-o" || a === "--output" || a.startsWith("--output=") || (a.startsWith("-o") && a.length > 2)) {
+      const v = a === "-o" || a === "--output" ? args[++i] : a.startsWith("--output=") ? a.slice(9) : a.slice(2);
+      if (!v || !confineResolvedPaths([v], scipTmp, [], stripped.directory).ok) return true;
+    } else if (COMPDB_RO_FLAGS.has(a)) {
+      const v = args[++i];
+      if (!v || !confineResolvedPaths([v], repoRoot, DEFAULT_ALLOWED_SYSROOTS, stripped.directory).ok) return true;
+    } else if (a.startsWith("--sysroot=") || (a.startsWith("-isysroot") && a.length > 9) || (a.startsWith("-iframework") && a.length > 11) || (a.startsWith("-F") && a.length > 2)) {
+      const v = a.startsWith("--sysroot=") ? a.slice(10) : a.startsWith("-isysroot") ? a.slice(9) : a.startsWith("-iframework") ? a.slice(11) : a.slice(2);
+      if (!v || !confineResolvedPaths([v], repoRoot, DEFAULT_ALLOWED_SYSROOTS, stripped.directory).ok) return true;
+    } else if (a === "-x") {
+      const v = args[++i];
+      if (!v || !/^(?:c|c\+\+)$/.test(v)) return true;
+    } else if (a === "-D" || a === "-U" || a === "-target" || a === "--target" || a === "-arch") {
+      const v = args[++i];
+      if (!v || v.includes("\0") || (a !== "-D" && !/^[A-Za-z0-9_.-]+$/.test(v))) return true;
+    } else if (a.startsWith("-")) {
+      if (!COMPDB_SAFE_FLAG_RE.test(a)) return true;
+    } else if (!confineResolvedPaths([a], repoRoot, [], stripped.directory).ok) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function run(cmd: string, args: string[], cwd: string, timeoutMs = FRONTEND_TIMEOUT_MS, extraEnv?: Record<string, string>) {
-  const r = await spawnIsolatedGroup(cmd, args, {
-    cwd,
-    timeoutMs,
-    maxOutputBytes: 64 * 1024 * 1024,
-    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
-  });
+  const r = await spawnIsolatedGroup(cmd, args, { cwd, timeoutMs, maxOutputBytes: 64 * 1024 * 1024, ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}) });
   return { ok: r.exitCode === 0 && !r.errorCode && !r.timedOut, timedOut: r.timedOut, stdout: r.stdout, stderr: r.stderr };
 }
 
@@ -83,16 +112,15 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
           if (!Array.isArray(parsed) || parsed.some((e) => !e || typeof e !== "object" || typeof e.directory !== "string" || typeof e.file !== "string")) {
             throw new Error("INVALID_COMPDB");
           }
-          const { path: compdbPath, report } = writePchDisabledCompileCommands(parsed, { projectRoot: repoRoot, outDir: scipTmp });
-          const badEntry = parsed.some((e) => {
-            const entryDir = resolve(repoRoot, e.directory);
-            return !confineResolvedPaths([entryDir, e.file], repoRoot, [], entryDir).ok || (Array.isArray(e.arguments) && e.arguments[0] && !isAllowedClangBinary(e.arguments[0]));
-          });
-          if (report.problems.length > 0 || badEntry) {
+          const { entries: stripped, report } = stripPch(parsed, { projectRoot: repoRoot });
+          const badEntry = !report.header_order_preserved || report.problems.length > 0 || parsed.some((e, idx) => compdbEntryUnsafe(e, stripped[idx]!, repoRoot, scipTmp));
+          if (badEntry) {
             scipRunStatus = "SCIP_CLANG_FAILED";
             facts.scip_run_status = scipRunStatus;
             blocks.push(mkBlock("SCIP_CLANG_FAILED", "cpp", "scip-clang rejected unsafe compile_commands.json entries.", "Remove unsafe compiler flags, disallowed binaries, or out-of-root paths from compile_commands.json and re-run `bp-ingest`."));
           } else {
+            const compdbPath = join(scipTmp, "compile_commands.json");
+            writeFileSync(compdbPath, JSON.stringify(stripped, null, 2) + "\n");
             const scipRes = await runScipClang(repoRoot, compdbPath, process.env.PATH, frontendTimeoutMs, join(scipTmp, "index.scip"));
             scipRunStatus = scipRes.status;
             facts.scip_run_status = scipRunStatus;
@@ -130,7 +158,8 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
           writeFileSync(dest, transitiveFiles[f.path]!);
           safeCppFiles.push(f);
         }
-        const srcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)).slice(0, maxClangFiles);
+        const allSrcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path));
+        const srcs = allSrcs.slice(0, maxClangFiles);
         for (const f of srcs) {
           const ex = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs: [tmp], timeoutMs: frontendTimeoutMs });
           clangByFile.push({ file: f.path, extraction: ex });
@@ -144,13 +173,14 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
         }
         facts.clang_ok_tus = ok;
         facts.clang_tus = srcs.length;
-      } finally {
-        rmSync(tmp, { recursive: true, force: true });
-      }
+        if (ok < srcs.length || allSrcs.length > maxClangFiles) {
+          blocks.push(mkBlock("CPP_PARTIAL_EXTRACTION", "cpp", `Only ${ok}/${allSrcs.length} C/C++ translation unit(s) extracted cleanly (cap=${maxClangFiles}).`, "Fix failing C/C++ translation units or raise --max-clang-files so all TUs extract cleanly."));
+        }
+      } finally { rmSync(tmp, { recursive: true, force: true }); }
     }
     const res = computeClosureHash({
       argv: ["-c"], transitiveFiles, negativeDepProbes: [...negProbes], compilerDigest, sysrootDigest: "", targetTriple,
-      indexerVersion: scipRunStatus === "SCIP_CLANG_OK" ? "scip-clang" : "", linkerDigest: "",
+      indexerVersion: "", linkerDigest: "",
       scopedDepClosureDigest: repo.lockfile_manifest_sha256, scopedCodegenDigest: "", scopedEnvHash: "",
     });
     const reasons = [...new Set(res.incomplete.map((i) => i.reason))].sort();
@@ -195,11 +225,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     frontends.push({ language: "go", tool: "go", status: "MISSING", facts: {} });
     blocks.push(mkBlock("FRONTEND_MISSING", "go", "go toolchain not found though go.mod is present.", "Install Go (`brew install go`) and ensure `go` is on PATH."));
   } else {
-    const r = await run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, frontendTimeoutMs, {
-      GOPROXY: "off",
-      GOTOOLCHAIN: "local",
-      CGO_ENABLED: "0",
-    });
+    const r = await run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, frontendTimeoutMs, { GOPROXY: "off", GOTOOLCHAIN: "local", CGO_ENABLED: "0" });
     const pkgs = [...r.stdout.matchAll(/"ImportPath":\s*"([^"]+)"/g)].map((m) => m[1]!).sort();
     const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : r.ok ? "OK" : "FAILED";
     frontends.push({ language: "go", tool: "go", status, facts: { packages: pkgs.length, packages_sha256: sha256Hex(canonicalJson(pkgs)) } });

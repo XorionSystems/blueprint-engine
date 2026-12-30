@@ -33,7 +33,7 @@ export interface RedactionReport {
   secret_patterns_scrubbed: number;
 }
 
-const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
+export const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
   "HTTP_CALL",
   "SQL_QUERY",
   "SYSCALL_IO",

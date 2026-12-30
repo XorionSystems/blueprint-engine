@@ -6,7 +6,7 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { detectContractDrift, type DeclaredStaticEdge } from "../../../forge/truth2-traces/drift-detector.ts";
-import { sanitizeRawTraceRecord } from "../../../forge/truth2-traces/sanitizer.ts";
+import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type TraceEdgeKind } from "../../../forge/truth2-traces/sanitizer.ts";
 import { filterOracleFeedback, validateFormalizedClauses, type FormalizedClause } from "../../../forge/truth3-formal/tri-agent.ts";
 import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat, type Tier1Limits, type Tier1Measured, type Tier2Input } from "../../../forge/truth4-physics/physics-runner.ts";
 import { canAutoPromoteR0DigestBump, resolveMaxOfMinFixes, type R0DigestBumpCheck } from "../../grounding/src/policy.ts";
@@ -117,8 +117,8 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
     if (kind === "trace") {
       if (!Array.isArray(doc.declared_static) || !Array.isArray(doc.raw_records)) return failTruth("INVALID_TRACE_INPUT");
       if (doc.min_observations !== undefined && (!isPosInt(doc.min_observations) || doc.min_observations > 1000)) return failTruth("INVALID_TRACE_INPUT");
-      if (doc.declared_static.some((d) => !isPlainObj(d) || !isNonEmptyStr(d.edge_kind) || !isNonEmptyStr(d.source_component) || !isNonEmptyStr(d.target_shape))) return failTruth("INVALID_TRACE_INPUT");
-      if (doc.raw_records.some((r) => !isPlainObj(r) || (r.observation_count !== undefined && !isPosInt(r.observation_count)))) return failTruth("INVALID_TRACE_INPUT");
+      if (doc.declared_static.some((d) => !isPlainObj(d) || !isNonEmptyStr(d.edge_kind) || !VALID_EDGE_KINDS.has(d.edge_kind as TraceEdgeKind) || !isNonEmptyStr(d.source_component) || !isNonEmptyStr(d.target_shape))) return failTruth("INVALID_TRACE_INPUT");
+      if (doc.raw_records.some((r) => !isPlainObj(r) || !isNonEmptyStr(r.edge_kind) || !VALID_EDGE_KINDS.has(r.edge_kind as TraceEdgeKind) || (r.observation_count !== undefined && !isPosInt(r.observation_count)))) return failTruth("INVALID_TRACE_INPUT");
       let scrubbed = 0, dropped = 0;
       const edges = doc.raw_records.map((r) => { const s = sanitizeRawTraceRecord(r as Record<string, unknown>); scrubbed += s.scrubbed; dropped += s.droppedFields; return s.edge; });
       const drift = detectContractDrift(doc.declared_static as DeclaredStaticEdge[], edges, doc.min_observations !== undefined ? { minObservationsForDrift: doc.min_observations as number } : {});
@@ -131,7 +131,8 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
       const validated = validateFormalizedClauses(doc.clauses as FormalizedClause[], doc.spec_files as Record<string, string>);
       const oracle = isPlainObj(doc.oracle) ? filterOracleFeedback(doc.oracle.raw, { iteration: doc.oracle.iteration as number, maxIterations: doc.oracle.max_iterations as number }) : null;
       const downgraded = validated.filter((c) => c.downgraded || !c.normative_gate_eligible);
-      const oracleClean = !oracle || (oracle.state === "CONTINUE" && (oracle.feedback === null || oracle.feedback.violation_codes.length === 0));
+      const rawOracle = isPlainObj(doc.oracle) ? doc.oracle.raw : null;
+      const oracleClean = !oracle || (oracle.state === "CONTINUE" && isPlainObj(rawOracle) && Array.isArray(rawOracle.violation_codes) && rawOracle.violation_codes.length === 0);
       const ok = validated.length > 0 && downgraded.length === 0 && oracleClean;
       return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, validated_count: validated.length, downgraded_count: downgraded.length, firewall: oracle }))}` };
     }
@@ -149,14 +150,15 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
     }
     if (doc.r0_check !== undefined && (!isPlainObj(doc.r0_check) || !isNonEmptyStr(doc.r0_check.oldSourceSha) || !isNonEmptyStr(doc.r0_check.newSourceSha) || typeof doc.r0_check.toolchainDigestMatch !== "boolean" || typeof doc.r0_check.lockfileDigestMatch !== "boolean" || typeof doc.r0_check.baseImageDigestMatch !== "boolean" || typeof doc.r0_check.provenanceAttested !== "boolean")) return failTruth("INVALID_GROUNDING_INPUT");
     if (doc.semver_fix !== undefined && (!isPlainObj(doc.semver_fix) || !isNonEmptyStr(doc.semver_fix.current_version) || !Array.isArray(doc.semver_fix.fixed_versions) || doc.semver_fix.fixed_versions.some((v) => !isNonEmptyStr(v)))) return failTruth("INVALID_GROUNDING_INPUT");
-    if (doc.advisory_scan !== undefined && (!isPlainObj(doc.advisory_scan) || typeof doc.advisory_scan.status !== "number" || typeof doc.advisory_scan.body !== "string" || (doc.advisory_scan.format !== "OSV" && doc.advisory_scan.format !== "GHSA") || !isNonEmptyStr(doc.advisory_scan.current_version))) return failTruth("INVALID_GROUNDING_INPUT");
+    if (doc.advisory_scan !== undefined && (!isPlainObj(doc.advisory_scan) || typeof doc.advisory_scan.status !== "number" || typeof doc.advisory_scan.body !== "string" || (doc.advisory_scan.format !== "OSV" && doc.advisory_scan.format !== "GHSA") || !isNonEmptyStr(doc.advisory_scan.current_version) || (doc.advisory_scan.target_package !== undefined && (!isPlainObj(doc.advisory_scan.target_package) || !isNonEmptyStr(doc.advisory_scan.target_package.name) || (doc.advisory_scan.target_package.ecosystem !== undefined && !isNonEmptyStr(doc.advisory_scan.target_package.ecosystem)))))) return failTruth("INVALID_GROUNDING_INPUT");
     const r0 = isPlainObj(doc.r0_check) ? canAutoPromoteR0DigestBump(doc.r0_check as unknown as R0DigestBumpCheck) : null;
     const fix = isPlainObj(doc.semver_fix) ? resolveMaxOfMinFixes(doc.semver_fix.current_version as string, doc.semver_fix.fixed_versions as string[]) : null;
-    const scan = isPlainObj(doc.advisory_scan)
-      ? await scanAdvisoriesFailClosed({ fetchUpstream: async () => ({ status: doc.advisory_scan!.status as number, body: doc.advisory_scan!.body as string }), format: doc.advisory_scan.format as S1Format, currentVersion: doc.advisory_scan.current_version as string, targetPackage: isPlainObj(doc.advisory_scan.target_package) ? (doc.advisory_scan.target_package as { ecosystem?: string; name: string }) : undefined })
-      : null;
+    const tp = isPlainObj(doc.advisory_scan) && isPlainObj(doc.advisory_scan.target_package) ? (doc.advisory_scan.target_package as { ecosystem?: string; name: string }) : undefined;
+    const scan = isPlainObj(doc.advisory_scan) ? await scanAdvisoriesFailClosed({ fetchUpstream: async () => ({ status: doc.advisory_scan!.status as number, body: doc.advisory_scan!.body as string }), format: doc.advisory_scan.format as S1Format, currentVersion: doc.advisory_scan.current_version as string, targetPackage: tp }) : null;
     if (!r0 && !fix && !scan) return failTruth("INVALID_GROUNDING_INPUT");
-    const ok = (!r0 || r0.allow) && (!fix || !fix.breakingUpgrade) && (!scan || (scan.ok && scan.httpStatus === 200 && !scan.data?.fix?.breakingUpgrade));
+    const pkgMatch = (p: { name: string; ecosystem: string }) => !tp || (p.name.toLowerCase() === tp.name.toLowerCase() && (!tp.ecosystem || p.ecosystem.toLowerCase() === tp.ecosystem.toLowerCase()));
+    const unpatched = Boolean(scan?.ok && scan.data && scan.data.advisories.some((a) => !a.withdrawn?.trim() && (a.packages.length === 0 || a.packages.some((p) => pkgMatch(p) && p.fixed_versions.length === 0))));
+    const ok = (!r0 || r0.allow) && (!fix || !fix.breakingUpgrade) && (!scan || (scan.ok && scan.httpStatus === 200 && !unpatched && !scan.data?.fix?.breakingUpgrade));
     return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, r0, fix, scan }))}` };
   } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
 }
@@ -165,20 +167,15 @@ export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; 
   const cmd = argv[0];
   if (cmd === "test-impact") return runTestImpact(argv);
   if (cmd === "check-truth") return runCheckTruth(argv);
-  let overlayUrl = process.env.BP_OVERLAY_URL ?? "";
-  let fileArg = "";
+  let overlayUrl = process.env.BP_OVERLAY_URL ?? "", fileArg = "";
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--overlay-url") overlayUrl = argv[++i] ?? "";
     else if (a === "--receipt" || a === "--plan") fileArg = argv[++i] ?? "";
   }
   if (!overlayUrl || !fileArg || (cmd !== "verify-receipt" && cmd !== "check-merge")) {
-    return {
-      exitCode: 2,
-      output: "FAIL observed: usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--run]> [--overlay-url URL]",
-    };
+    return { exitCode: 2, output: "FAIL observed: usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--run]> [--overlay-url URL]" };
   }
-
   if (cmd === "verify-receipt") {
     let receipt: ActuationReceipt;
     try {
@@ -187,38 +184,27 @@ export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; 
       if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || typeof receipt.overlay_epoch_uuid !== "string" || typeof receipt.read_seq !== "number" || badItem) {
         return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_RECEIPT_JSON","detail":"malformed actuation receipt"}' };
       }
-    } catch (e) {
-      return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_RECEIPT_JSON", detail: String((e as Error).message).slice(0, 160) })}` };
-    }
+    } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_RECEIPT_JSON", detail: String((e as Error).message).slice(0, 160) })}` }; }
     const ledger = new GovernanceLedger(overlayUrl);
     try {
       const res = await ledger.verifyActuationReceipt(receipt);
       return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` };
-    } catch (e) {
-      return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` };
-    } finally {
-      await ledger.close().catch(() => {});
-    }
+    } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
+    finally { await ledger.close().catch(() => {}); }
   }
-
   let plan: Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
   try {
     plan = readJsonArg(fileArg) as Parameters<PgOverlayStore["checkBranchMergeOcc"]>[0];
     if (!plan || typeof plan !== "object" || !plan.base_cursor || !plan.branch_a || !plan.branch_b) {
       return { exitCode: 1, output: 'FAIL observed: {"ok":false,"code":"INVALID_MERGE_PLAN_JSON","detail":"malformed merge plan"}' };
     }
-  } catch (e) {
-    return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_MERGE_PLAN_JSON", detail: String((e as Error).message).slice(0, 160) })}` };
-  }
+  } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_MERGE_PLAN_JSON", detail: String((e as Error).message).slice(0, 160) })}` }; }
   const overlay = new PgOverlayStore({ connectionUrl: overlayUrl });
   try {
     const res = await overlay.checkBranchMergeOcc(plan);
     return { exitCode: res.ok ? 0 : 1, output: `${res.ok ? "PASS" : "FAIL"} observed: ${JSON.stringify(res)}` };
-  } catch (e) {
-    return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` };
-  } finally {
-    await overlay.close().catch(() => {});
-  }
+  } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "GATE_BACKEND_ERROR", detail: String((e as Error).message).slice(0, 160) })}` }; }
+  finally { await overlay.close().catch(() => {}); }
 }
 
 if (import.meta.main) {

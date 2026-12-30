@@ -220,20 +220,7 @@ export function stripPch(
       // Reject code-execution & untrusted-search compiler flags from untrusted compile_commands.json (W3-C V-01 / S17-05)
       const nextArg = args[i + 1] ?? "";
       const isUnsafePassThru = isPassThruFlag(a) && isUnsafePluginSubflag(nextArg);
-      if (
-        a === "-fplugin" ||
-        a.startsWith("-fplugin=") ||
-        a === "-fpass-plugin" ||
-        a.startsWith("-fpass-plugin=") ||
-        a === "--config" ||
-        a.startsWith("--config=") ||
-        a.startsWith("--config-") ||
-        a === "--no-default-config" ||
-        a === "-B" ||
-        (a.startsWith("-B") && a.length > 2) ||
-        isUnsafeWpOrWl(a) ||
-        isUnsafePassThru
-      ) {
+      if (a === "-fplugin" || a.startsWith("-fplugin=") || a === "-fpass-plugin" || a.startsWith("-fpass-plugin=") || a === "--config" || a.startsWith("--config=") || a.startsWith("--config-") || a === "--no-default-config" || a === "-B" || (a.startsWith("-B") && a.length > 2) || isUnsafeWpOrWl(a) || isUnsafePassThru) {
         removed.add(a);
         problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}${isUnsafePassThru ? ` ${nextArg}` : ""}`);
         if (a === "-fplugin" || a === "-fpass-plugin" || a === "--config" || a === "--config-user-dir" || a === "--config-system-dir" || a === "-B") i++;
@@ -450,6 +437,7 @@ export async function runScipClang(
   }
   const root = resolve(projectRoot);
   const indexPath = indexOutputPath ? resolve(indexOutputPath) : join(root, "index.scip");
+  rmSync(indexPath, { force: true });
   const r = await spawnIsolatedGroup(det.binary, [`--compdb-path=${compdbPath}`, `--index-output-path=${indexPath}`], {
     cwd: root,
     timeoutMs,
@@ -459,6 +447,10 @@ export async function runScipClang(
     const detail = scrubClangStderr(r.stderr || r.errorCode || (r.timedOut ? "TIMEOUT" : `exit ${r.exitCode}`), root).slice(0, 500);
     return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail };
   }
+  try {
+    const st = lstatSync(indexPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail: "index.scip symlink or empty" };
+  } catch { return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail: "index.scip missing" }; }
   return { status: "SCIP_CLANG_OK", precision_tier: "COMPILER_EXACT", index_path: indexPath };
 }
 
@@ -692,10 +684,8 @@ const MAX_AST_NODES = 250_000;
  * parentDeclContextId, and exact CallExpr/CXXMemberCallExpr targets via AST decl IDs.
  */
 export function extractFromAst(
-  ast: AstNode,
-  mainFile: string,
-  baseDir: string = process.cwd(),
-): { records: ExtractedRecord[]; functions: Array<{ name: string; line: number | null }>; calls: Array<{ caller: string; callee: string; exact?: boolean }> } {
+  ast: AstNode, mainFile: string, baseDir: string = process.cwd(), maxNodes = MAX_AST_NODES,
+): { records: ExtractedRecord[]; functions: Array<{ name: string; line: number | null }>; calls: Array<{ caller: string; callee: string; exact?: boolean }>; truncated: boolean } {
   const records: ExtractedRecord[] = [];
   const functions: Array<{ name: string; line: number | null }> = [];
   const rawCalls: Array<{ caller: string; calleeName: string; calleeId?: string }> = [];
@@ -714,7 +704,7 @@ export function extractFromAst(
 
   type Frame = { n: AstNode; exitRec?: boolean; exitCaller?: boolean };
   const stack: Frame[] = [{ n: ast }];
-  while (stack.length > 0 && visited < MAX_AST_NODES) {
+  while (stack.length > 0 && visited < maxNodes) {
     const top = stack.pop()!;
     if (top.exitCaller) { callerStack.pop(); continue; }
     if (top.exitRec) { recordStack.pop(); continue; }
@@ -753,7 +743,7 @@ export function extractFromAst(
     const k = `${rc.caller}\0${callee}\0${exact ? 1 : 0}`;
     if (!seenCalls.has(k)) { seenCalls.add(k); calls.push({ caller: rc.caller, callee, exact }); }
   }
-  return { records, functions, calls };
+  return { records, functions, calls, truncated: stack.length > 0 };
 }
 
 export function checkCacheLines(records: readonly ExtractedRecord[], targets: CacheLineTargets = CACHE_LINE_TARGETS): CacheLineWarning[] {
@@ -807,12 +797,12 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   const mmDeps = !mm.errorCode && !mm.timedOut && mm.exitCode === 0 ? parseMakeDeps(mm.stdout) : [];
   if (!confineResolvedPaths(mmDeps, projectRoot, sysroots, baseDir).ok) return failClosed("UNSAFE_INCLUDE_OR_EMBED: dependency escaped projectRoot/allowedSysroots", mm.exitCode, meta.version);
 
-  let records: ExtractedRecord[] = [], functions: Array<{ name: string; line: number | null }> = [], calls: Array<{ caller: string; callee: string; exact?: boolean }> = [], parsed = false;
+  let records: ExtractedRecord[] = [], functions: Array<{ name: string; line: number | null }> = [], calls: Array<{ caller: string; callee: string; exact?: boolean }> = [], parsed = false, astTruncated = false;
   if (ast.stdout && !ast.errorCode && !ast.timedOut) {
-    try { ({ records, functions, calls } = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir)); parsed = true; } catch { parsed = false; }
+    try { ({ records, functions, calls, truncated: astTruncated } = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir)); parsed = true; } catch { parsed = false; }
   }
-  const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && mm.exitCode === 0 && ast.exitCode === 0 && neg.exitCode === 0 && parsed;
-  const errNote = [mm.errorCode, ast.errorCode, neg.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null, neg.timedOut ? "NEG_TIMEOUT" : null, neg.stderrTruncated ? "NEG_TRUNCATED" : null].filter(Boolean).join("; ");
+  const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && mm.exitCode === 0 && ast.exitCode === 0 && neg.exitCode === 0 && parsed && !astTruncated;
+  const errNote = [mm.errorCode, ast.errorCode, neg.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null, neg.timedOut ? "NEG_TIMEOUT" : null, neg.stderrTruncated ? "NEG_TRUNCATED" : null, astTruncated ? "AST_NODE_CAP_TRUNCATED" : null].filter(Boolean).join("; ");
   const negativeProbes = !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && neg.exitCode === 0 ? parseClangNegativeDepProbes(neg.stderr, { projectRoot }) : [];
   return {
     ok, isolation_tier: "HOST_CONFINED", clang_version: meta.version, exit_code: ast.exitCode,

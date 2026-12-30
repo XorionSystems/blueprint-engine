@@ -162,7 +162,7 @@ describe("Wave 2C: Methods/Calls extraction, scip-clang wiring, check-truth CLI 
     const stubOk = join(binOk, "scip-clang");
     writeFileSync(
       stubOk,
-      `#!/bin/sh\nfor a in "$@"; do case "$a" in --compdb-path=*) cp "\${a#--compdb-path=}" "${capturePath}" ;; esac; done\nexit 0\n`,
+      `#!/bin/sh\nfor a in "$@"; do case "$a" in --compdb-path=*) cp "\${a#--compdb-path=}" "${capturePath}" ;; --index-output-path=*) printf 'scip-stub' > "\${a#--index-output-path=}" ;; esac; done\nexit 0\n`,
     );
     chmodSync(stubOk, 0o755);
 
