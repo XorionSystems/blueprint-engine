@@ -1,8 +1,9 @@
 /**
  * Shared POSIX process-group isolated subprocess runner (W3E-09).
  * Spawns every child in its own process group (`detached: true`), enforces timeout & output caps,
- * settles cleanly on ENOENT/spawn errors, and reaps `-pgid` on BOTH timeout and normal exit so
- * detached grandchildren never survive as orphans. Zero external dependencies.
+ * settles cleanly on ENOENT/spawn errors, and reaps `-pgid` on EVERY settle path (normal exit, non-zero exit,
+ * timeout, spawn error) so stdio-detached grandchildren never survive as orphans. `close` fires only after
+ * stdout/stderr drain, so reaping in `finish()` never truncates captured output. Zero external dependencies.
  */
 import { spawn } from "node:child_process";
 
@@ -57,15 +58,18 @@ export async function spawnIsolatedGroup(
     }
 
     const killGroup = () => {
-      if (child.pid !== undefined) {
+      if (child.pid === undefined) return; // never spawned (e.g. ENOENT): nothing to reap
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch (err) {
+        // ESRCH: the group is already empty. Otherwise (EPERM / no process groups) fall back to the leader,
+        // but only while it is unreaped: after exit its PID may be recycled by an unrelated process.
+        if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return;
+        if (child.exitCode !== null || child.signalCode !== null) return;
         try {
-          process.kill(-child.pid, "SIGKILL");
+          child.kill("SIGKILL");
         } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already dead
-          }
+          // already dead
         }
       }
     };
@@ -75,7 +79,7 @@ export async function spawnIsolatedGroup(
       settled = true;
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
-      if (timedOut || errorCode) killGroup();
+      killGroup();
       const stdoutBuf = Buffer.concat(outChunks);
       resolvePromise({ exitCode, timedOut, errorCode, stdout: stdoutBuf.toString("utf8"), stdoutBuf, stderr: Buffer.concat(errChunks).toString("utf8"), stdoutTruncated, stderrTruncated });
     };
