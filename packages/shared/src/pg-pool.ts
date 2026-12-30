@@ -8,18 +8,19 @@ export const PG_POOL_MAX_MAX = 32;
 /**
  * Resolve the pool size: explicit `override` wins, else `BP_PG_POOL_MAX`, else 4.
  * Fails closed (throws) on any non-integer or out-of-range (1..32) value; never silently clamps.
- * Error messages never echo the raw env string (RT-W3-BP-01a): a misconfigured value may be a secret.
+ * Error messages never echo the raw env string or its length (RT-W3-BP-01a): a misconfigured value may be a secret.
  */
 export function resolvePgPoolMax(override?: number, env: Record<string, string | undefined> = process.env): number {
   if (override !== undefined) return validate(override, "poolMax");
-  const raw = env.BP_PG_POOL_MAX;
-  if (raw === undefined || raw.trim() === "") return DEFAULT_PG_POOL_MAX;
-  const trimmed = raw.trim();
-  const n = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  const raw: unknown = env.BP_PG_POOL_MAX;
+  if (raw === undefined) return DEFAULT_PG_POOL_MAX;
+  // Non-string values (custom `env` objects) fail closed as RangeError, never TypeError from .trim().
+  const trimmed = typeof raw === "string" ? raw.trim() : undefined;
+  if (trimmed === "") return DEFAULT_PG_POOL_MAX;
+  const n = trimmed !== undefined && /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
   if (!inRange(n)) {
-    throw new RangeError(
-      `BP_PG_POOL_MAX must be an integer in ${PG_POOL_MAX_MIN}..${PG_POOL_MAX_MAX} (invalid value of length ${raw.length})`,
-    );
+    // Neither the value nor its length is echoed (RT-W3-BP-01a follow-up): length can fingerprint a secret.
+    throw new RangeError(`BP_PG_POOL_MAX must be an integer in ${PG_POOL_MAX_MIN}..${PG_POOL_MAX_MAX} (invalid value)`);
   }
   return n;
 }
