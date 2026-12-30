@@ -6,7 +6,7 @@
 #   BP_OVERLAY_URL="postgres://..." BP_BACKUP_PASSPHRASE="..." ./backup-restore-reference.sh restore /path/to/overlay.dump.enc
 #
 # Authenticated encryption alternative (preferred when `age` is installed): swap ONLY the encrypt/decrypt steps,
-#   backup:  pg_dump --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL" \
+#   backup:  pg_dump -w --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL" 2>/dev/null \
 #              | age --encrypt --recipient "$BP_BACKUP_AGE_RECIPIENT" --output /path/to/overlay.dump.age
 #   restore: replace each `openssl enc -d ...` below with `age --decrypt --identity "$BP_BACKUP_AGE_KEY_FILE" <archive>`
 #            and keep the rest of the restore flow unchanged (preflights + the single atomic psql transaction).
@@ -32,6 +32,12 @@
 #     connection/auth failure is reported separately from a missing role).
 # It is granted via psql's quoted-identifier interpolation (:"tenant_role"), never by string splicing.
 # Unset/empty = no grant (PUBLIC stays revoked).
+#
+# URL/password safety (RT-W5-BP-01): libpq echoes a malformed connection URI verbatim to stderr, password
+# included (verified on PG16.14, e.g. `postgresql://u:pw@[::1`). Both backup and restore therefore run the
+# same stderr-silenced psql DB preflight before any pg_dump/restore work, and pg_dump's stderr is discarded
+# (failures report exit codes only). Every psql/pg_dump runs with -w (--no-password): a URL without a usable
+# password (no PGPASSFILE/.pgpass entry) fails fast instead of blocking on a /dev/tty prompt nobody can see.
 set -euo pipefail
 umask 077
 
@@ -51,16 +57,59 @@ require_tool() {
   command -v "$1" >/dev/null 2>&1 || { echo "ERROR: required tool '$1' not found on PATH" >&2; exit 1; }
 }
 
+# DB preflight BEFORE anything destructive or any pg_dump. One query, stdin (psql never interpolates :'var'
+# inside -c): with grant_tenant=true it confirms tenant_role exists as a non-superuser; otherwise SELECT 1.
+# psql's exit code is kept separate from its output so a connection/auth/query failure is never misreported
+# as a missing role. stderr is discarded (see URL/password safety above): errors name the exit code, never the URL.
+# Reads globals grant_tenant / tenant_role.
+db_preflight() {
+  local psql_rc=0 out what="run DB preflight"
+  [ "$grant_tenant" = true ] && what="query pg_roles"
+  out="$(psql -X -w -v ON_ERROR_STOP=1 -v grant_tenant="$grant_tenant" -v tenant_role="$tenant_role" -tA \
+    --dbname="$BP_OVERLAY_URL" 2>/dev/null <<'SQL'
+\if :grant_tenant
+SELECT count(*) FROM pg_roles WHERE rolname = :'tenant_role' AND NOT rolsuper;
+\else
+SELECT 1;
+\endif
+SQL
+  )" || psql_rc=$?
+  if [ "$psql_rc" -ne 0 ]; then
+    echo "ERROR: psql failed to connect/${what} via BP_OVERLAY_URL (psql exit ${psql_rc}; URL not echoed, check host/credentials/password source) (fail closed)" >&2
+    exit 1
+  fi
+  if [ "$out" != "1" ]; then
+    if [ "$grant_tenant" = true ]; then
+      echo "ERROR: BP_TENANT_ROLE does not exist as a non-superuser role in pg_roles (fail closed)" >&2
+    else
+      echo "ERROR: DB preflight returned unexpected output (fail closed)" >&2
+    fi
+    exit 1
+  fi
+}
+
 case "$cmd" in
   backup)
+    require_tool psql
     require_tool pg_dump
     require_tool openssl
     require_tool sha256sum
+    grant_tenant=false
+    tenant_role=""
+    db_preflight
     mkdir -p "$(dirname "$archive")"
     tmp="${archive}.tmp.$$"
     trap 'rm -f "$tmp"' EXIT
-    pg_dump --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL" \
+    # pg_dump stderr is discarded so it can never echo BP_OVERLAY_URL; both exit codes are reported instead.
+    set +e
+    pg_dump -w --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL" 2>/dev/null \
       | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:BP_BACKUP_PASSPHRASE -out "$tmp"
+    dump_rcs=("${PIPESTATUS[@]}")
+    set -e
+    if [ "${dump_rcs[0]}" -ne 0 ] || [ "${dump_rcs[1]}" -ne 0 ]; then
+      echo "ERROR: backup failed (pg_dump exit ${dump_rcs[0]}, openssl exit ${dump_rcs[1]}; pg_dump stderr suppressed so BP_OVERLAY_URL is never echoed) (fail closed)" >&2
+      exit 1
+    fi
     mv "$tmp" "$archive"
     sha256sum "$archive" > "${archive}.sha256"
     echo "PASS backup written: ${archive} (sha256 manifest: ${archive}.sha256)"
@@ -88,39 +137,14 @@ case "$cmd" in
     require_tool psql
     require_tool openssl
     require_tool sha256sum
+    require_tool awk
     [ -f "$archive" ] || { echo "ERROR: archive not found: $archive" >&2; exit 1; }
     if [ ! -f "${archive}.sha256" ]; then
       echo "ERROR: mandatory integrity manifest missing: ${archive}.sha256 (fail closed)" >&2
       exit 1
     fi
     sha256sum -c "${archive}.sha256"
-    # DB preflight BEFORE anything destructive. One query, stdin (psql never interpolates :'var' inside -c):
-    # with BP_TENANT_ROLE it confirms the role exists as a non-superuser; without it, it is a plain SELECT 1.
-    # psql's exit code is kept separate from its output so a connection/auth/query failure is never
-    # misreported as a missing role. stderr is discarded: libpq echoes a malformed connection URI verbatim,
-    # password included (verified on PG16.14), so the error below names the exit code, never the URL.
-    psql_rc=0
-    preflight="$(psql -X -v ON_ERROR_STOP=1 -v grant_tenant="$grant_tenant" -v tenant_role="$tenant_role" -tA \
-      --dbname="$BP_OVERLAY_URL" 2>/dev/null <<'SQL'
-\if :grant_tenant
-SELECT count(*) FROM pg_roles WHERE rolname = :'tenant_role' AND NOT rolsuper;
-\else
-SELECT 1;
-\endif
-SQL
-    )" || psql_rc=$?
-    if [ "$psql_rc" -ne 0 ]; then
-      echo "ERROR: psql failed to connect/query pg_roles via BP_OVERLAY_URL (psql exit ${psql_rc}; URL not echoed, check host/credentials) (fail closed)" >&2
-      exit 1
-    fi
-    if [ "$preflight" != "1" ]; then
-      if [ "$grant_tenant" = true ]; then
-        echo "ERROR: BP_TENANT_ROLE does not exist as a non-superuser role in pg_roles (fail closed)" >&2
-      else
-        echo "ERROR: DB preflight returned unexpected output (fail closed)" >&2
-      fi
-      exit 1
-    fi
+    db_preflight
 
     # Archive preflight (no DB writes): full decrypt + TOC read. A wrong passphrase or corrupt archive fails here.
     # Large objects are refused: in script mode pg_restore wraps them in its own BEGIN;/COMMIT; (verified on
@@ -145,7 +169,8 @@ SQL
     # (ON_ERROR_STOP) before COMMIT, same rollback. pipefail turns either side's failure into a non-zero exit.
     # Post-restore steps:
     # 0) Assert no stray COMMIT ended the transaction mid-stream (the SET LOCAL marker only survives inside it),
-    #    then RESET ALL to undo the dump's session SETs (search_path='', row_security=off, ...).
+    #    then RESET ALL to undo the dump's session SETs (search_path='', row_security=off, ...). RESET returns to
+    #    the admin role's defaults, which may itself be search_path = '', so every relation below is public.-qualified.
     # 1) Re-apply 0005 privileges lost to --no-privileges: REVOKE PUBLIC on SECURITY DEFINER bp_timeline_id(),
     #    and (only if BP_TENANT_ROLE is set) GRANT EXECUTE to that role as a psql-quoted identifier.
     #    Then assert in-SQL that PUBLIC has no EXECUTE.
@@ -179,7 +204,7 @@ DECLARE
   rotated bigint;
 BEGIN
   WITH rot AS (
-    UPDATE overlay_epoch
+    UPDATE public.overlay_epoch
     SET overlay_epoch_uuid = gen_random_uuid(),
         logical_seq = logical_seq + 1,
         pg_timeline_id = public.bp_timeline_id(),
@@ -188,7 +213,7 @@ BEGIN
     WHERE id = 1
     RETURNING overlay_epoch_uuid, logical_seq
   )
-  INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
+  INSERT INTO public.bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
   SELECT logical_seq, overlay_epoch_uuid, 'EPOCH_ROTATED', '__epoch__', 'backup-restore-reference', '{"reason":"post_restore_refence"}'::jsonb
   FROM rot;
   GET DIAGNOSTICS rotated = ROW_COUNT;
@@ -198,7 +223,7 @@ BEGIN
 END $$;
 COMMIT;
 SQL
-    } | psql -X -v ON_ERROR_STOP=1 -v grant_tenant="$grant_tenant" -v tenant_role="$tenant_role" \
+    } | psql -X -w -v ON_ERROR_STOP=1 -v grant_tenant="$grant_tenant" -v tenant_role="$tenant_role" \
       --dbname="$BP_OVERLAY_URL"; then
       echo "ERROR: restore failed; the restore transaction was not committed and was rolled back (fail closed)" >&2
       exit 1

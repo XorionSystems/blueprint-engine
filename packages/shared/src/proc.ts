@@ -2,8 +2,9 @@
  * Shared POSIX process-group isolated subprocess runner (W3E-09).
  * Spawns every child in its own process group (`detached: true`), enforces timeout & output caps,
  * settles cleanly on ENOENT/spawn errors, and reaps `-pgid` on EVERY settle path (normal exit, non-zero exit,
- * timeout, spawn error) so stdio-detached grandchildren never survive as orphans. `close` fires only after
- * stdout/stderr drain, so reaping in `finish()` never truncates captured output. Zero external dependencies.
+ * timeout, spawn error) so stdio-detached grandchildren never survive as orphans, signalling the group at most
+ * once. `close` fires only after stdout/stderr drain, so reaping in `finish()` never truncates captured output.
+ * Zero external dependencies.
  */
 import { spawn } from "node:child_process";
 
@@ -57,10 +58,16 @@ export async function spawnIsolatedGroup(
       return;
     }
 
+    // Signals -pgid at most once per call: the timeout kill and the settle-path kill must not both fire, since by
+    // the second one the group may be gone and its PGID recycled. pid <= 0 would target the caller's own group.
+    let groupKilled = false;
     const killGroup = () => {
-      if (child.pid === undefined) return; // never spawned (e.g. ENOENT): nothing to reap
+      if (groupKilled) return;
+      groupKilled = true;
+      const pid = child.pid;
+      if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return; // never spawned (e.g. ENOENT): nothing to reap
       try {
-        process.kill(-child.pid, "SIGKILL");
+        process.kill(-pid, "SIGKILL");
       } catch (err) {
         // ESRCH: the group is already empty. Otherwise (EPERM / no process groups) fall back to the leader,
         // but only while it is unreaped: after exit its PID may be recycled by an unrelated process.

@@ -22,6 +22,12 @@ export function assertTenantSlug(slug: string): void {
   if (typeof slug !== "string" || !TENANT_SLUG_RE.test(slug)) throw new Error(`INVALID_TENANT_SLUG: ${String(slug).slice(0, 40)}`);
 }
 
+/** Postgres quoted identifier (`"` doubled). NUL cannot appear in a PG identifier, so it is rejected outright. */
+export function quoteIdent(id: string): string {
+  if (typeof id !== "string" || id.length === 0 || id.includes("\0")) throw new Error("INVALID_IDENTIFIER");
+  return `"${id.replace(/"/g, '""')}"`;
+}
+
 export const tenantNames = (slug: string) => {
   assertTenantSlug(slug);
   return { role: `bp_role_${slug}`, overlayDb: `bp_t_${slug}_overlay`, factDb: `bp_t_${slug}_fact` };
@@ -133,12 +139,12 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: Prov
     // Lock down default/shared cluster DBs (including template1!) from PUBLIC so tenant roles reach ONLY their own DBs.
     const sharedDbs = (await admin`
       SELECT datname FROM pg_database
-      WHERE datname <> 'template0' AND datname NOT LIKE 'bp_t_%'
+      WHERE datname <> 'template0' AND NOT starts_with(datname, 'bp_t_')
     `) as Array<{ datname: string }>;
+    // Every shared DB, quoted: unquoted names would skip `my-app` (PUBLIC CONNECT left open) and fold `MyApp`;
+    // starts_with, not LIKE 'bp_t_%' (where `_` is a wildcard that also excluded e.g. `bpxtxapp`).
     for (const row of sharedDbs) {
-      if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(row.datname)) {
-        await admin.unsafe(`REVOKE ALL ON DATABASE ${row.datname} FROM PUBLIC`);
-      }
+      await admin.unsafe(`REVOKE ALL ON DATABASE ${quoteIdent(row.datname)} FROM PUBLIC`);
     }
 
     if (roleRows.length === 0) {

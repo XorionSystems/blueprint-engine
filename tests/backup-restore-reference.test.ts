@@ -11,9 +11,9 @@ let work: string;
 let stubBin: string;
 let archive: string;
 
-const LOG_FILES = ["psql.args", "psql.stdin", "psql.precheck.args", "psql.precheck.stdin", "pg_restore.called", "calls"];
+const LOG_FILES = ["psql.args", "psql.stdin", "psql.precheck.args", "psql.precheck.stdin", "pg_restore.called", "pg_dump.args", "calls"];
 
-function run(extraEnv: Record<string, string>) {
+function run(extraEnv: Record<string, string>, cmd: "restore" | "backup" = "restore", target?: string) {
   const env: Record<string, string> = {
     PATH: `${stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
     BP_OVERLAY_URL: "postgres://stub@127.0.0.1:1/bp_overlay_stub",
@@ -22,7 +22,7 @@ function run(extraEnv: Record<string, string>) {
     ...extraEnv,
   };
   for (const f of LOG_FILES) rmSync(join(work, f), { force: true });
-  const p = Bun.spawnSync(["bash", SCRIPT, "restore", archive], { env, stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawnSync(["bash", SCRIPT, cmd, target ?? archive], { env, stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
 }
 
@@ -82,6 +82,20 @@ beforeAll(() => {
       "",
     ].join("\n"),
   );
+  // pg_dump stub: logs argv, emits a fake dump; STUB_PG_DUMP_FAIL=1 fails like libpq on a malformed URI
+  // (echoing the URL, password included, to stderr).
+  writeFileSync(
+    join(stubBin, "pg_dump"),
+    [
+      "#!/usr/bin/env bash",
+      'printf "%s\\n" "$@" > "$STUB_LOG/pg_dump.args"',
+      'echo pg_dump >> "$STUB_LOG/calls"',
+      'if [ "${STUB_PG_DUMP_FAIL:-0}" = "1" ]; then echo "pg_dump: error: bad URI: \\"$BP_OVERLAY_URL\\"" >&2; exit 1; fi',
+      "echo STUB-DUMP-BYTES",
+      "",
+    ].join("\n"),
+  );
+  chmodSync(join(stubBin, "pg_dump"), 0o755);
   chmodSync(join(stubBin, "pg_restore"), 0o755);
   chmodSync(join(stubBin, "psql"), 0o755);
   archive = join(work, "overlay.dump.enc");
@@ -137,9 +151,9 @@ describe("RT-W3-BP-01b / RT-W4-BP-01 backup-restore-reference.sh", () => {
         '\\if :grant_tenant\nGRANT EXECUTE ON FUNCTION public.bp_timeline_id() TO :"tenant_role";\n\\endif',
         "IF has_function_privilege('public', 'public.bp_timeline_id()', 'EXECUTE') THEN",
         "RAISE EXCEPTION 'post-restore invariant failed: PUBLIC retains EXECUTE on public.bp_timeline_id()';",
-        "UPDATE overlay_epoch",
+        "UPDATE public.overlay_epoch",
         "WHERE id = 1",
-        "INSERT INTO bp_overlay_events",
+        "INSERT INTO public.bp_overlay_events",
         "GET DIAGNOSTICS rotated = ROW_COUNT;",
         "IF rotated <> 1 THEN",
         "COMMIT;",
@@ -217,10 +231,11 @@ describe("RT-W3-BP-01b / RT-W4-BP-01 backup-restore-reference.sh", () => {
 
   test("psql connection/auth failure is reported distinctly from a missing role, URL/password never echoed", () => {
     const url = "postgres://bp:SuperSecret123@127.0.0.1:1/bp_overlay_stub";
-    for (const extra of [{ BP_TENANT_ROLE: "bp_role_acme_01" }, {}]) {
+    for (const [extra, what] of [[{ BP_TENANT_ROLE: "bp_role_acme_01" }, "query pg_roles"], [{}, "run DB preflight"]] as const) {
       const r = run({ ...extra, BP_OVERLAY_URL: url, STUB_PSQL_CONNECT_FAIL: "1" });
       expect(r.code).toBe(1);
-      expect(r.stderr).toContain("ERROR: psql failed to connect/query pg_roles via BP_OVERLAY_URL (psql exit 2;");
+      expect(r.stderr).toContain(`ERROR: psql failed to connect/${what} via BP_OVERLAY_URL (psql exit 2;`);
+      if (what === "run DB preflight") expect(r.stderr).not.toContain("pg_roles");
       expect(r.stderr).not.toContain("does not exist as a non-superuser");
       expect(r.stderr + r.stdout).not.toContain("SuperSecret123");
       expect(r.stderr + r.stdout).not.toContain(url);
@@ -235,6 +250,7 @@ describe("RT-W3-BP-01b / RT-W4-BP-01 backup-restore-reference.sh", () => {
       expect(r.code).toBe(0);
       expect(readLines("psql.precheck.args")).toEqual([
         "-X",
+        "-w",
         "-v",
         "ON_ERROR_STOP=1",
         "-v",
@@ -256,6 +272,7 @@ describe("RT-W3-BP-01b / RT-W4-BP-01 backup-restore-reference.sh", () => {
       expect(r.code).toBe(0);
       expect(readLines("psql.args")).toEqual([
         "-X",
+        "-w",
         "-v",
         "ON_ERROR_STOP=1",
         "-v",
@@ -275,7 +292,62 @@ describe("RT-W3-BP-01b / RT-W4-BP-01 backup-restore-reference.sh", () => {
     const src = readFileSync(SCRIPT, "utf8");
     const code = src.split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
     expect(code).not.toMatch(/(pg_dump|pg_restore|psql)[^\n]*\s"\$BP_OVERLAY_URL"/);
-    expect(code).toContain('pg_dump --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"');
+    expect(code).toContain('pg_dump -w --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL" 2>/dev/null');
+    // Every psql / pg_dump invocation carries -w (--no-password) so a silenced-stderr call can never block on /dev/tty.
+    const invocations = code.match(/^\s*(?:\S+="\$\()?(?:\}\s*\|\s*)?(psql|pg_dump)\s[^\n]*/gm) ?? [];
+    expect(invocations.length).toBe(3);
+    for (const line of invocations) expect(line).toMatch(/(psql -X -w|pg_dump -w) /);
+  });
+
+  test("RT-W5-BP-01 backup: password-safe -w preflight, then pg_dump -w with every option before --dbname", () => {
+    const out = join(work, "bk", "ok.dump.enc");
+    const r = run({}, "backup", out);
+    expect(r.code).toBe(0);
+    expect(calls()).toEqual(["psql_precheck", "pg_dump"]);
+    expect(readLines("psql.precheck.args")).toEqual(["-X", "-w", "-v", "ON_ERROR_STOP=1", "-v", "grant_tenant=false", "-v", "tenant_role=", "-tA", DBNAME]);
+    expect(readLines("pg_dump.args")).toEqual(["-w", "--format=custom", "--no-owner", "--no-privileges", DBNAME]);
+    expect(existsSync(out) && existsSync(`${out}.sha256`)).toBe(true);
+    // BP_TENANT_ROLE is restore-only: backup never sends it anywhere.
+    const r2 = run({ BP_TENANT_ROLE: "bp_role_acme_01" }, "backup", out);
+    expect(r2.code).toBe(0);
+    expect(readLines("psql.precheck.args")).toContain("tenant_role=");
+  });
+
+  test("RT-W5-BP-01 backup: malformed URL fails the preflight closed, password never echoed, pg_dump never runs", () => {
+    const url = "postgresql://bpadmin:SecretPass@[::1";
+    const out = join(work, "bk", "bad.dump.enc");
+    const r = run({ BP_OVERLAY_URL: url, STUB_PSQL_CONNECT_FAIL: "1" }, "backup", out);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("ERROR: psql failed to connect/run DB preflight via BP_OVERLAY_URL (psql exit 2;");
+    expect(r.stderr + r.stdout).not.toContain("SecretPass");
+    expect(calls()).toEqual(["psql_precheck"]);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("RT-W5-BP-01 backup: pg_dump failure reports exit codes only, its stderr (URL/password) is suppressed, no archive", () => {
+    const url = "postgres://bp:SuperSecret123@127.0.0.1:1/bp_overlay_stub";
+    const dir = join(work, "bk-fail");
+    const out = join(dir, "fail.dump.enc");
+    const r = run({ BP_OVERLAY_URL: url, STUB_PG_DUMP_FAIL: "1" }, "backup", out);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("ERROR: backup failed (pg_dump exit 1, openssl exit 0;");
+    expect(r.stderr + r.stdout).not.toContain("SuperSecret123");
+    expect(r.stdout).not.toContain("PASS backup written");
+    expect(calls()).toEqual(["psql_precheck", "pg_dump"]);
+    expect(readdirSync(dir)).toEqual([]); // no archive, no manifest, temp file removed by the EXIT trap
+  });
+
+  test("RT-W5-BP-01 restore requires awk and schema-qualifies every relation it touches after RESET ALL", () => {
+    const src = readFileSync(SCRIPT, "utf8");
+    const restoreBlock = src.slice(src.indexOf("  restore)"), src.indexOf("  *)"));
+    expect(restoreBlock).toContain("require_tool awk");
+    expect(src.slice(src.indexOf("  backup)"), src.indexOf("  restore)"))).toContain("require_tool psql");
+    const r = run({});
+    expect(r.code).toBe(0);
+    const s = txStream();
+    expect(s).toContain("UPDATE public.overlay_epoch\n");
+    expect(s).toContain("INSERT INTO public.bp_overlay_events (");
+    expect(s).not.toMatch(/(UPDATE|INSERT INTO|FROM)\s+(overlay_epoch|bp_overlay_events)\b/);
   });
 
   test("invalid BP_TENANT_ROLE fails closed before any DB tool runs and is never echoed", () => {
@@ -437,6 +509,32 @@ describe.skipIf(PG_BIN === null)("RT-W4-BP-01 live ephemeral PG16 restore drill"
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("restore transaction was not committed");
     expect(fingerprint()).toBe(before);
+  }, 60_000);
+
+  test("RT-W5-BP-01 live backup: malformed URL with a password fails closed and never echoes it; no archive", () => {
+    for (const bad of ["postgresql://bpadmin:LiveSecretPw@[::1", `postgresql://bpadmin:LiveSecretPw@/bp_overlay?host=${encodeURIComponent(dir)}&port=1`]) {
+      const out = join(dir, "arch-bad", "x.dump.enc");
+      const r = sh(["bash", SCRIPT, "backup", out], { BP_OVERLAY_URL: bad });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain("psql failed to connect/run DB preflight");
+      expect(r.stderr + r.stdout).not.toContain("LiveSecretPw");
+      expect(existsSync(out)).toBe(false);
+    }
+  }, 60_000);
+
+  test("RT-W5-BP-01 live restore succeeds when the admin role defaults to search_path = ''", () => {
+    q("ALTER ROLE bpadmin SET search_path = ''");
+    try {
+      const r = restore(liveArchive, { BP_TENANT_ROLE: "bp_role_drill" });
+      expect(r.stderr).not.toContain("does not exist");
+      expect(r.code).toBe(0);
+      expect(r.stdout).toContain("PASS restore complete (single atomic transaction)");
+    } finally {
+      q("ALTER ROLE bpadmin RESET search_path");
+    }
+    expect(q("SELECT logical_seq FROM overlay_epoch WHERE id = 1")).toBe("42");
+    expect(q("SELECT count(*) FROM bp_overlay_events WHERE event_kind = 'EPOCH_ROTATED' AND event_seq = 42")).not.toBe("0");
+    expect(q("SELECT has_function_privilege('public','public.bp_timeline_id()','EXECUTE')")).toBe("f");
   }, 60_000);
 
   test("after injected failures, a clean restore still succeeds", () => {

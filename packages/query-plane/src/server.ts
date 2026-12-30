@@ -76,16 +76,29 @@ async function readBody(req: Request): Promise<string | "too_large" | "invalid_u
   }
 }
 
-const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
+const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 
-function isAllowedOrigin(req: Request): boolean {
+/** Loopback Host header with an optional port strictly in 1..65535 (no `:0`, `:65536`, leading zeros). */
+function isLoopbackHost(host: string): boolean {
+  const m = LOOPBACK_HOST.exec(host);
+  return m !== null && (m[1] === undefined || Number(m[1]) <= 65535);
+}
+
+/**
+ * CSRF / DNS-rebinding guard. Requests without Origin (curl, MCP stdio bridges) pass; a present Origin must be
+ * a bare http(s) loopback origin (no userinfo/path/query/fragment) on EXACTLY the request Host, so an unrelated
+ * dev server on another loopback port cannot drive this one. Sec-Fetch-Site, when sent, must be same-origin/none.
+ */
+function isAllowedOrigin(req: Request, host: string): boolean {
+  const site = req.headers.get("sec-fetch-site");
+  if (site !== null && site !== "same-origin" && site !== "none") return false;
   const origin = req.headers.get("origin");
   if (origin === null) return true;
-  if (origin === "null" || origin.trim() === "") return false;
   try {
     const parsed = new URL(origin);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    return LOOPBACK_HOST.test(parsed.host);
+    if (parsed.origin.toLowerCase() !== origin.toLowerCase()) return false;
+    return isLoopbackHost(parsed.host) && parsed.host.toLowerCase() === host.toLowerCase();
   } catch {
     return false;
   }
@@ -110,11 +123,12 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
     const url = new URL(req.url);
     const path = url.pathname;
     const method = req.method;
-    if (!LOOPBACK_HOST.test(req.headers.get("host") ?? "")) {
+    const host = req.headers.get("host") ?? "";
+    if (!isLoopbackHost(host)) {
       return respond(await errorResult(deps, 403, "FORBIDDEN_HOST", "Host header must be a loopback address"));
     }
-    if (!isAllowedOrigin(req)) {
-      return respond(await errorResult(deps, 403, "FORBIDDEN_ORIGIN", "Origin header must be absent or a loopback origin"));
+    if (!isAllowedOrigin(req, host)) {
+      return respond(await errorResult(deps, 403, "FORBIDDEN_ORIGIN", "Origin must be absent or exactly this loopback origin; Sec-Fetch-Site must be same-origin or none"));
     }
     const notAllowed = async (allow: string) =>
       respond(await errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${clipPath(path)}`), { Allow: allow });
