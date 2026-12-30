@@ -1,4 +1,4 @@
-# blueprint-forge Self-Hosted OSS Kit
+# blueprint-engine Self-Hosted OSS Kit
 
 Run the full Postgres 16 Overlay Plane, rebuildable Fact Index, and loopback-guarded Query Plane (`HTTP + MCP`) locally with Docker Compose.
 

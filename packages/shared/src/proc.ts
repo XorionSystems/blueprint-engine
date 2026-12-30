@@ -12,6 +12,8 @@ export interface IsolatedSpawnOptions {
   input?: Buffer | string;
   timeoutMs: number;
   maxOutputBytes?: number;
+  /** Optional streaming stdout sink; return `false` to abort and kill the process group as truncated. */
+  onStdout?: (chunk: Buffer) => boolean | void;
 }
 
 export interface IsolatedSpawnResult {
@@ -84,7 +86,10 @@ export async function spawnIsolatedGroup(
     }
 
     child.stdout?.on("data", (d: Buffer) => {
-      if (outBytes < maxBytes) {
+      if (opts.onStdout) {
+        if (stdoutTruncated) return;
+        if (opts.onStdout(d) === false) { stdoutTruncated = true; killGroup(); }
+      } else if (outBytes < maxBytes) {
         const rem = maxBytes - outBytes;
         const take = d.length <= rem ? d : d.subarray(0, rem);
         outChunks.push(take); outBytes += take.length;

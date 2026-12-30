@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://blueprint-forge.local/schemas/envelope.schema.json",
-  "title": "Blueprint Forge Canonical Prefix-Safe Envelope (HTTP/JSON + MCP)",
+  "$id": "https://blueprint-engine.local/schemas/envelope.schema.json",
+  "title": "Blueprint Engine Canonical Prefix-Safe Envelope (HTTP/JSON + MCP)",
   "type": "object",
   "additionalProperties": false,
   "required": ["_prefix", "summary", "handles"],

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# blueprint-forge encrypted PG16 backup & restore reference with mandatory overlay_epoch re-fencing.
+# blueprint-engine encrypted PG16 backup & restore reference with mandatory overlay_epoch re-fencing.
 #
 # Recommended authenticated encryption alternative (preferred when `age` is installed):
 #   pg_dump --format=custom --no-owner --no-privileges --dbname="$BP_OVERLAY_URL" \

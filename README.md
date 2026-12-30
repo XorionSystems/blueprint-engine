@@ -1,4 +1,4 @@
-# blueprint-forge
+# blueprint-engine
 
 Decoupled **4-Truth Mechanical Forge + S25 Verifying-Trace Hybrid Kernel + Fast Progressive Agent Query Plane** for software code contracts.
 

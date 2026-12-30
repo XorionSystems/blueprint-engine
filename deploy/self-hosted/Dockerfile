@@ -1,4 +1,4 @@
-# blueprint-forge self-hosted query-plane & ingest runtime (non-root, multi-stage)
+# blueprint-engine self-hosted query-plane & ingest runtime (non-root, multi-stage)
 FROM oven/bun:1-debian AS base
 WORKDIR /app
 

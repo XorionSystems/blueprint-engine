@@ -12,7 +12,7 @@ const REPO_ROOT = resolve(import.meta.dir, "../..");
 const OVERLAY_URL = process.env.BP_TEST_OVERLAY_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_overlay";
 const FACT_URL = process.env.BP_TEST_FACT_URL ?? "postgres://bpforge:bpforge_test_only@127.0.0.1:55432/bp_fact_index";
 
-describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint-forge", () => {
+describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint-engine", () => {
   let overlay: PgOverlayStore;
   let factIdx: PgFactIndex;
 

@@ -1,5 +1,5 @@
 {
-  "name": "blueprint-forge",
+  "name": "blueprint-engine",
   "version": "0.1.0",
   "private": false,
   "description": "4-Truth Blueprint Contract Platform (v5) \u2014 ACID Postgres 16 Overlay Plane, rebuildable Git-anchored Fact Index, and prefix-safe MCP/HTTP Query Plane.",

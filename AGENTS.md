@@ -1,4 +1,4 @@
-# blueprint-forge — Agent Instructions
+# blueprint-engine — Agent Instructions
 
 Isolated prototype & core service repository for the **4-Truth Blueprint Contract Platform (v5)**. Kept completely separate from other Xorion repositories until all Phase 0–4 verification gaps are closed.
 

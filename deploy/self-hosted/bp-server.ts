@@ -1,5 +1,5 @@
 /**
- * blueprint-forge self-hosted query-plane daemon.
+ * blueprint-engine self-hosted query-plane daemon.
  * Wraps the live PgOverlayStore, PgFactIndex, GovernanceLedger, and createQueryPlaneServer / handleQueryPlaneRequest.
  * Applies migrations idempotently on startup and fails closed on missing PG16 data_checksums or tripped restore fence.
  */

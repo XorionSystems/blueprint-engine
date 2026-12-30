@@ -1,4 +1,4 @@
-title = "blueprint-forge secret scanning policy"
+title = "blueprint-engine secret scanning policy"
 
 # Strict value-based filter only (betterleaks v2.0.3 Expr syntax; MUST appear before [extend] table).
 filter = '''
