@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { SQL } from "bun";
 import { createPgPool } from "../../shared/src/pg-pool.ts";
+import { sanitizeUntrustedText, splitIdentifierTokens } from "../../shared/src/canonical.ts";
 import type { OverlayCursor, PrecisionTier } from "../../overlay/src/types.ts";
 
 export interface FactSnapshotInput {
@@ -66,11 +67,27 @@ const mapFactRow = (r: Omit<FactNodeRecord, "handles"> & { handles_json: unknown
  * Zero-blackout shadow-table atomic swap (W3E-04 / S24-01), watermark parity checks,
  * total-order tie-breaks, and LEXICAL_CANDIDATE quarantine on semantic traversal.
  */
+const SIMPLE_TSV_EXPR = `to_tsvector('simple', coalesce(logical_node_id,'') || ' ' || coalesce(symbol_name,'') || ' ' || coalesce(summary_text,'') || ' ' || regexp_replace(regexp_replace(regexp_replace(coalesce(logical_node_id,'') || ' ' || coalesce(symbol_name,'') || ' ' || coalesce(summary_text,''), '([a-z0-9])([A-Z])', E'\\\\1 \\\\2', 'g'), '([A-Z]+)([A-Z][a-z])', E'\\\\1 \\\\2', 'g'), '[_:./\\\\#-]+', ' ', 'g'))`;
+const sanSummary = (s: string) => sanitizeUntrustedText(s).text;
+const sanMeta = (s: string) => sanitizeUntrustedText(s, { redactPii: false }).text;
+const sanHandles = (h: Record<string, string>) => {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(h)) out[sanMeta(k)] = sanSummary(v);
+  return out;
+};
+
 export class PgFactIndex {
   readonly sql: SQL;
+  private trgmConfirmed = false;
 
   constructor(connectionUrl: string, poolMax?: number) {
     this.sql = createPgPool(connectionUrl, poolMax);
+  }
+  private async hasPgTrgm(): Promise<boolean> {
+    if (this.trgmConfirmed) return true;
+    const r = (await this.sql`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') AS ok`) as Array<{ ok: boolean }>;
+    if (r[0]?.ok) this.trgmConfirmed = true;
+    return Boolean(r[0]?.ok);
   }
   async close(): Promise<void> {
     await this.sql.close();
@@ -98,7 +115,7 @@ export class PgFactIndex {
           repo_id text NOT NULL, git_commit_sha text NOT NULL, file_path text NOT NULL, symbol_name text NOT NULL,
           dep_closure_sha text NOT NULL, ir_schema_version text NOT NULL, canonical_sha256 text NOT NULL,
           summary_text text NOT NULL, handles_json jsonb NOT NULL DEFAULT '{}'::jsonb, embedding double precision[],
-          tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(logical_node_id,'') || ' ' || coalesce(symbol_name,'') || ' ' || coalesce(summary_text,''))) STORED
+          tsv tsvector GENERATED ALWAYS AS (${SIMPLE_TSV_EXPR}) STORED
         );
         CREATE TABLE ${sEdge} (
           from_node_id text NOT NULL REFERENCES ${sNode}(logical_node_id) ON DELETE CASCADE,
@@ -118,7 +135,7 @@ export class PgFactIndex {
           await this.sql.unsafe(
             `INSERT INTO ${sNode} (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)`,
-            [n.logical_node_id, snap.snapshot_id, snap.repo_id, snap.git_commit_sha, n.file_path, n.symbol_name, n.dep_closure_sha, n.ir_schema_version, n.canonical_sha256, n.summary_text, JSON.stringify(n.handles), n.embedding ?? null],
+            [n.logical_node_id, snap.snapshot_id, snap.repo_id, snap.git_commit_sha, sanMeta(n.file_path), sanMeta(n.symbol_name), n.dep_closure_sha, n.ir_schema_version, n.canonical_sha256, sanSummary(n.summary_text), JSON.stringify(sanHandles(n.handles)), n.embedding ?? null],
           );
           totalNodes++;
         }
@@ -131,9 +148,12 @@ export class PgFactIndex {
         }
       }
 
+      const trgm = await this.hasPgTrgm();
       await this.sql.unsafe(`
         CREATE INDEX idx_fact_snapshots_watermark_${tag} ON ${sSnap} (overlay_epoch_uuid, synced_logical_seq DESC);
         CREATE INDEX idx_fact_nodes_tsv_${tag} ON ${sNode} USING GIN (tsv);
+        ${trgm ? `CREATE INDEX idx_fact_nodes_symbol_trgm_${tag} ON ${sNode} USING GIN (symbol_name gin_trgm_ops);
+        CREATE INDEX idx_fact_nodes_id_trgm_${tag} ON ${sNode} USING GIN (logical_node_id gin_trgm_ops);` : ""}
         CREATE INDEX idx_fact_nodes_closure_${tag} ON ${sNode} (dep_closure_sha);
         CREATE INDEX idx_fact_nodes_snapshot_${tag} ON ${sNode} (snapshot_id);
         CREATE INDEX idx_fact_edges_to_${tag} ON ${sEdge} (to_node_id, precision_tier);
@@ -148,6 +168,8 @@ export class PgFactIndex {
           ALTER TABLE ${sEdge} RENAME TO fact_edges;
           ALTER INDEX idx_fact_snapshots_watermark_${tag} RENAME TO idx_fact_snapshots_watermark;
           ALTER INDEX idx_fact_nodes_tsv_${tag} RENAME TO idx_fact_nodes_tsv;
+          ${trgm ? `ALTER INDEX idx_fact_nodes_symbol_trgm_${tag} RENAME TO idx_fact_nodes_symbol_trgm;
+          ALTER INDEX idx_fact_nodes_id_trgm_${tag} RENAME TO idx_fact_nodes_id_trgm;` : ""}
           ALTER INDEX idx_fact_nodes_closure_${tag} RENAME TO idx_fact_nodes_closure;
           ALTER INDEX idx_fact_nodes_snapshot_${tag} RENAME TO idx_fact_nodes_snapshot;
           ALTER INDEX idx_fact_edges_to_${tag} RENAME TO idx_fact_edges_to;
@@ -180,8 +202,8 @@ export class PgFactIndex {
       `;
       await tx`
         INSERT INTO fact_nodes (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
-        VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${node.file_path}, ${node.symbol_name},
-                ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${node.summary_text}, ${JSON.stringify(node.handles)}::jsonb, ${node.embedding ?? null})
+        VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${sanMeta(node.file_path)}, ${sanMeta(node.symbol_name)},
+                ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${sanSummary(node.summary_text)}, ${JSON.stringify(sanHandles(node.handles))}::jsonb, ${node.embedding ?? null})
         ON CONFLICT (logical_node_id) DO UPDATE SET
           snapshot_id = EXCLUDED.snapshot_id, repo_id = EXCLUDED.repo_id, git_commit_sha = EXCLUDED.git_commit_sha, file_path = EXCLUDED.file_path,
           symbol_name = EXCLUDED.symbol_name, dep_closure_sha = EXCLUDED.dep_closure_sha, ir_schema_version = EXCLUDED.ir_schema_version,
@@ -216,8 +238,8 @@ export class PgFactIndex {
       for (const node of nodes) {
         await tx`
           INSERT INTO fact_nodes (logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding)
-          VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${node.file_path}, ${node.symbol_name},
-                  ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${node.summary_text}, ${JSON.stringify(node.handles)}::jsonb, ${node.embedding ?? null})
+          VALUES (${node.logical_node_id}, ${snap.snapshot_id}, ${snap.repo_id}, ${snap.git_commit_sha}, ${sanMeta(node.file_path)}, ${sanMeta(node.symbol_name)},
+                  ${node.dep_closure_sha}, ${node.ir_schema_version}, ${node.canonical_sha256}, ${sanSummary(node.summary_text)}, ${JSON.stringify(sanHandles(node.handles))}::jsonb, ${node.embedding ?? null})
           ON CONFLICT (logical_node_id) DO UPDATE SET
             snapshot_id = EXCLUDED.snapshot_id, repo_id = EXCLUDED.repo_id, git_commit_sha = EXCLUDED.git_commit_sha, file_path = EXCLUDED.file_path,
             symbol_name = EXCLUDED.symbol_name, dep_closure_sha = EXCLUDED.dep_closure_sha, ir_schema_version = EXCLUDED.ir_schema_version,
@@ -308,12 +330,27 @@ export class PgFactIndex {
   async searchLexical(query: string, limit = 20): Promise<FactSearchHit[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const rows = (await this.sql`
-      SELECT logical_node_id, symbol_name, file_path, canonical_sha256, summary_text, handles_json,
-             ts_rank_cd(tsv, plainto_tsquery('english', ${trimmed})) AS rank_score
-      FROM fact_nodes WHERE tsv @@ plainto_tsquery('english', ${trimmed})
-      ORDER BY rank_score DESC, logical_node_id ASC LIMIT ${limit}
-    `) as Array<{ logical_node_id: string; symbol_name: string; file_path: string; canonical_sha256: string; summary_text: string; handles_json: unknown; rank_score: number }>;
+    const expanded = splitIdentifierTokens(trimmed);
+    const trgm = await this.hasPgTrgm();
+    const rows = (trgm
+      ? await this.sql`
+          SELECT logical_node_id, symbol_name, file_path, canonical_sha256, summary_text, handles_json,
+                 (GREATEST(ts_rank_cd(tsv, plainto_tsquery('simple', ${expanded})), ts_rank_cd(tsv, plainto_tsquery('simple', ${trimmed})))
+                  + GREATEST(word_similarity(${trimmed}, symbol_name), word_similarity(${trimmed}, logical_node_id)) * 0.5) AS rank_score
+          FROM fact_nodes
+          WHERE tsv @@ plainto_tsquery('simple', ${expanded})
+             OR tsv @@ plainto_tsquery('simple', ${trimmed})
+             OR (${trimmed} <% symbol_name AND word_similarity(${trimmed}, symbol_name) >= 0.6)
+             OR (${trimmed} <% logical_node_id AND word_similarity(${trimmed}, logical_node_id) >= 0.6)
+          ORDER BY rank_score DESC, logical_node_id ASC LIMIT ${limit}
+        `
+      : await this.sql`
+          SELECT logical_node_id, symbol_name, file_path, canonical_sha256, summary_text, handles_json,
+                 GREATEST(ts_rank_cd(tsv, plainto_tsquery('simple', ${expanded})), ts_rank_cd(tsv, plainto_tsquery('simple', ${trimmed}))) AS rank_score
+          FROM fact_nodes
+          WHERE tsv @@ plainto_tsquery('simple', ${expanded}) OR tsv @@ plainto_tsquery('simple', ${trimmed})
+          ORDER BY rank_score DESC, logical_node_id ASC LIMIT ${limit}
+        `) as Array<{ logical_node_id: string; symbol_name: string; file_path: string; canonical_sha256: string; summary_text: string; handles_json: unknown; rank_score: number }>;
     return rows.map((r) => ({ ...r, handles: parseHandles(r.handles_json), rank_score: Number(r.rank_score) }));
   }
 

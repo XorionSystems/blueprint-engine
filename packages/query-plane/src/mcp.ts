@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { OverlayCursor, OverlayNode, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
-import { canonicalJson, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
+import { canonicalJson, sanitizeUntrustedText, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { evaluateReadContract, serializePrefixSafeEnvelope, validateEnvelopeJson, type CanonicalEnvelope, type OverrideAuthorization } from "./envelope.ts";
 import { FactIndexSkewError, resolveSnapshot, type ContractDocument, type QueryRetrieverPort } from "./retriever.ts";
 
@@ -156,17 +156,26 @@ function envelope(p: {
   cursor: OverlayCursor; sha?: string; ir?: string; state: TrustState; taint?: Iterable<string>;
   risks?: Iterable<string>; drift?: Iterable<string>; omitted?: number; header: string | null; summary: string; handles?: Record<string, string>;
 }): CanonicalEnvelope {
-  const clip = clipUtf8(stripControlAndBidi(p.summary), 2048);
+  const san = sanitizeUntrustedText(p.summary);
+  let anyRedacted = san.redacted;
+  const safeHandles: Record<string, string> = Object.create(null);
+  for (const [k, v] of Object.entries(p.handles ?? {})) {
+    const sk = sanitizeUntrustedText(k, { redactPii: false }), sv = sanitizeUntrustedText(v);
+    if (sk.redacted || sv.redacted) anyRedacted = true;
+    safeHandles[sk.text] = sv.text;
+  }
+  const clip = clipUtf8(san.text, 2048);
   return {
     _prefix: {
       overlay_cursor: p.cursor, contract_sha256: p.sha ?? ZERO_SHA, ir_schema_version: p.ir ?? "0.0.0",
       freshness_state: p.state, taint_flags: [...new Set(p.taint ?? [])],
       non_omittable_risks: [...new Set(p.risks ?? [])] as CanonicalEnvelope["_prefix"]["non_omittable_risks"],
-      drift_flags: [...new Set(p.drift ?? [])], omitted_sections_count: (p.omitted ?? 0) + (clip.clipped ? 1 : 0),
+      drift_flags: [...new Set([...(p.drift ?? []), ...(anyRedacted ? ["CONTENT_SANITIZED"] : [])])],
+      omitted_sections_count: (p.omitted ?? 0) + (clip.clipped ? 1 : 0),
       retrieval_precedence: "CONFIRMED_FIRST", advisory_headers: p.header ? [p.header] : [],
     },
     summary: clip.text,
-    handles: p.handles ?? Object.create(null),
+    handles: safeHandles,
   };
 }
 
@@ -506,6 +515,16 @@ export const MCP_TOOLS = Object.freeze([
 export const MCP_TOOLS_SHA256 = sha256Hex(canonicalJson(MCP_TOOLS));
 export const verifyMcpToolsPin = (expectedSha = MCP_TOOLS_SHA256) => sha256Hex(canonicalJson(MCP_TOOLS)) === expectedSha;
 
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
+export type SupportedMcpProtocolVersion = (typeof SUPPORTED_MCP_PROTOCOL_VERSIONS)[number];
+const SUPPORTED_MCP_SET: ReadonlySet<string> = new Set(SUPPORTED_MCP_PROTOCOL_VERSIONS);
+/** LIVE-G2: Strict allowlist negotiation — never echoes arbitrary client protocolVersion strings. */
+export function negotiateMcpProtocolVersion(requested: unknown): SupportedMcpProtocolVersion {
+  return typeof requested === "string" && SUPPORTED_MCP_SET.has(requested)
+    ? (requested as SupportedMcpProtocolVersion)
+    : SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
+}
+
 export interface McpHttpResult { status: number; body: string; }
 const rpcError = (id: string | number | null, code: number, message: string, status = 200): McpHttpResult => ({
   status, body: JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }),
@@ -527,7 +546,7 @@ export async function handleMcpRequest(deps: QueryPlaneDeps, rawBody: string, ct
 
   if (req.method === "initialize") {
     const params = asArgs(req.params) ?? {};
-    return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "blueprint-engine-query-plane", version: "0.2.0", tools_sha256: MCP_TOOLS_SHA256 } } }) };
+    return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion), capabilities: { tools: { listChanged: false } }, serverInfo: { name: "blueprint-engine-query-plane", version: "0.2.0", tools_sha256: MCP_TOOLS_SHA256 } } }) };
   }
   if (req.method === "ping") return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: {} }) };
   if (req.method === "tools/list") {

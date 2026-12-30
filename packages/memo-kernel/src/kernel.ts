@@ -13,6 +13,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { canonicalJson, cmpCodeUnit } from "../../shared/src/canonical.ts";
+import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 
@@ -298,4 +299,62 @@ export class VerifyingMemoKernel {
 
     return run(ruleName, key);
   }
+
+  /** B1: Reverse-include BFS closure + Salsa early-cutoff plan over changed files (changed files stay impacted; only signature-changed files propagate to dependents). */
+  planIncrementalClosure(
+    changedFiles: ReadonlyArray<string>,
+    includeEdges: ReadonlyArray<{ from: string; to: string }>,
+    sigRuleName?: string,
+  ): { impactedFiles: string[]; recomputed: string[]; earlyCutoff: string[] } {
+    const rev = new Map<string, string[]>();
+    for (const e of includeEdges) {
+      const list = rev.get(e.to) ?? [];
+      list.push(e.from);
+      rev.set(e.to, list);
+    }
+    const uniqueChanged = [...new Set(changedFiles)].sort(cmpCodeUnit);
+    const propagateSeeds: string[] = [];
+    const earlyCutoff: string[] = [];
+    const recomputed: string[] = [];
+    for (const f of uniqueChanged) {
+      if (sigRuleName && this.rules.has(sigRuleName)) {
+        const res = this.evaluate(sigRuleName, f);
+        if (res.cache_hit && res.state === "FRESH") {
+          earlyCutoff.push(f);
+          continue; // Early cutoff: skip propagating to reverse-include dependents, while keeping f itself impacted!
+        }
+        recomputed.push(f);
+      }
+      propagateSeeds.push(f);
+    }
+    const visited = new Set<string>(uniqueChanged);
+    const queue = [...propagateSeeds];
+    for (let head = 0; head < queue.length; head++) {
+      for (const dependent of rev.get(queue[head]!) ?? []) {
+        if (!visited.has(dependent)) {
+          visited.add(dependent);
+          queue.push(dependent);
+        }
+      }
+    }
+    return { impactedFiles: [...visited].sort(cmpCodeUnit), recomputed, earlyCutoff };
+  }
+}
+
+const SAFE_GIT_REF = /^(?!-)[A-Za-z0-9._/^~@{}-]{1,128}$/;
+
+/** B1: Hardened incremental changed-file discovery via `git diff-tree --name-only -r -z`. */
+export async function gitDiffChangedFiles(repoRoot: string, baseRef: string, headRef = "HEAD"): Promise<string[]> {
+  if (!SAFE_GIT_REF.test(baseRef) || !SAFE_GIT_REF.test(headRef)) {
+    throw new Error("UNSAFE_GIT_REF");
+  }
+  const r = await spawnIsolatedGroup(
+    "git",
+    ["--no-replace-objects", "-c", `safe.directory=${repoRoot}`, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", baseRef, headRef, "--"],
+    { cwd: repoRoot, timeoutMs: 15_000, maxOutputBytes: 16 * 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } },
+  );
+  if (r.errorCode || r.timedOut || r.exitCode !== 0 || r.stdoutTruncated) {
+    throw new Error(`GIT_DIFF_TREE_FAILED: ${(r.stderr || r.errorCode || "timeout").trim().slice(0, 200)}`);
+  }
+  return r.stdoutBuf.toString("utf8").split("\0").filter(Boolean).sort(cmpCodeUnit);
 }

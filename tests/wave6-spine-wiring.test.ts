@@ -48,8 +48,11 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
 
     const sqlFi = new SQL(FACT_URL);
     const migFi0002 = readFileSync(resolve(REPO_ROOT, "migrations/fact-index/0002_watermark_and_swap.sql"), "utf8");
+    const migFi0003 = readFileSync(resolve(REPO_ROOT, "migrations/fact-index/0003_simple_identifier_search.sql"), "utf8");
     await sqlFi.unsafe(migFi0002);
     await sqlFi.unsafe(migFi0002); // idempotency proof
+    await sqlFi.unsafe(migFi0003);
+    await sqlFi.unsafe(migFi0003); // idempotency proof
     await sqlFi.close();
 
     overlay = new PgOverlayStore({ connectionUrl: OVERLAY_URL });
