@@ -14,16 +14,7 @@ export interface OverlayReaderAsync {
   getNode(logicalNodeId: string): Promise<OverlayNode | undefined>;
   getNodesBatch(logicalNodeIds: ReadonlyArray<string>): Promise<Map<string, OverlayNode>>;
 }
-export interface ContractDocument {
-  node_id: string;
-  text: string;
-  summary: string;
-  handles?: Record<string, string>;
-  vector?: ReadonlyArray<number>;
-  taint_flags?: ReadonlyArray<string>;
-  non_omittable_risks?: ReadonlyArray<string>;
-  drift_flags?: ReadonlyArray<string>;
-}
+export interface ContractDocument { node_id: string; text: string; summary: string; handles?: Record<string, string>; vector?: ReadonlyArray<number>; taint_flags?: ReadonlyArray<string>; non_omittable_risks?: ReadonlyArray<string>; drift_flags?: ReadonlyArray<string>; }
 export type SnapshotCheck =
   | { readonly ok: true; readonly cursor: OverlayCursor; readonly live_seq: number; readonly pinned: boolean }
   | { readonly ok: false; readonly code: "STALE_EPOCH" | "SNAPSHOT_FUTURE"; readonly detail: string };
@@ -58,21 +49,12 @@ export class FactIndexSkewError extends Error {
 
 export function cosine(a: ReadonlyArray<number>, b: ReadonlyArray<number>): number {
   if (a.length !== b.length) throw new VectorDimensionError(a.length, b.length);
-  let ma = 0;
-  let mb = 0;
+  let ma = 0, mb = 0;
   for (const x of a) ma = Math.max(ma, Math.abs(x));
   for (const x of b) mb = Math.max(mb, Math.abs(x));
   if (!Number.isFinite(ma) || !Number.isFinite(mb) || ma === 0 || mb === 0) return 0;
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i]! / ma;
-    const y = b[i]! / mb;
-    dot += x * y;
-    na += x * x;
-    nb += y * y;
-  }
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) { const x = a[i]! / ma, y = b[i]! / mb; dot += x * y; na += x * x; nb += y * y; }
   if (na === 0 || nb === 0) return 0;
   const c = dot / (Math.sqrt(na) * Math.sqrt(nb));
   return Number.isFinite(c) ? Math.max(-1, Math.min(1, c)) : 0;
@@ -121,58 +103,92 @@ export interface BlastRadiusResult {
 
 export interface QueryRetrieverPort {
   readonly overlay: OverlayReaderAsync;
+  resolveOverlayNode?(nodeId: string): Promise<OverlayNode | undefined>;
   getDocument(nodeId: string, opts?: { cursor?: OverlayCursor; liveSeq?: number }): Promise<ContractDocument | undefined>;
   search(query: string, opts?: SearchOptions): Promise<SearchResult | { ok: false; code: string; detail: string }>;
   blastRadius(rootId: string, opts?: { maxDepth?: number; pin?: OverlayCursor }): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }>;
 }
 
+const isSubSymbol = (id: string) => /^(?:sym|hdr|mod|seam):/.test(id);
+const inheritRepoOverlay = (id: string, canonicalSha: string, repoOv: OverlayNode, retracted: boolean): OverlayNode => ({
+  ...repoOv, logical_node_id: id, canonical_sha256: canonicalSha, is_confirmed: false,
+  ...(retracted ? { state: "RETRACTED_NO_REPLACEMENT" as const, verdict: "RETRACTED" as const, taint_flags: [...new Set([...(repoOv.taint_flags ?? []), "OUTPUT_HASH_RETRACTED"])] } : {}),
+});
+const applyRepoFailClosed = (ov: OverlayNode, repoOv?: OverlayNode): OverlayNode => {
+  if (!repoOv || ov.state === "RETRACTED_NO_REPLACEMENT" || ov.verdict === "RETRACTED") return ov;
+  const repoRet = repoOv.state === "RETRACTED_NO_REPLACEMENT" || repoOv.verdict === "RETRACTED";
+  if ((FAIL_CLOSED_STATES.has(repoOv.state) || repoRet) && (!FAIL_CLOSED_STATES.has(ov.state) || repoRet)) {
+    return {
+      ...ov,
+      state: repoRet ? "RETRACTED_NO_REPLACEMENT" : repoOv.state,
+      ...(repoRet ? { verdict: "RETRACTED" as const } : repoOv.verdict ? { verdict: repoOv.verdict } : {}),
+      is_confirmed: false,
+      taint_flags: [...new Set([...(ov.taint_flags ?? []), ...(repoOv.taint_flags ?? [])])],
+      drift_flags: [...new Set([...(ov.drift_flags ?? []), ...(repoOv.drift_flags ?? [])])],
+      non_omittable_risks: [...new Set([...(ov.non_omittable_risks ?? []), ...(repoOv.non_omittable_risks ?? [])])],
+    };
+  }
+  return ov;
+};
+
 export class PgQueryRetriever implements QueryRetrieverPort {
   readonly overlay: PgOverlayStore;
   readonly factIndex: PgFactIndex;
+  constructor(overlay: PgOverlayStore, factIndex: PgFactIndex) { this.overlay = overlay; this.factIndex = factIndex; }
 
-  constructor(overlay: PgOverlayStore, factIndex: PgFactIndex) {
-    this.overlay = overlay;
-    this.factIndex = factIndex;
+  async resolveOverlayNode(nodeId: string): Promise<OverlayNode | undefined> {
+    const direct = await this.overlay.getNode(nodeId);
+    if (!isSubSymbol(nodeId)) return direct;
+    if (direct) return applyRepoFailClosed(direct, await this.overlay.getNode(`repo:${direct.repo_id}`));
+    const fact = await this.factIndex.getNode(nodeId);
+    if (!fact) return undefined;
+    const [repoOv, ret] = await Promise.all([this.overlay.getNode(`repo:${fact.repo_id}`), this.overlay.getRetractedOutputShas([fact.canonical_sha256])]);
+    return repoOv ? inheritRepoOverlay(nodeId, fact.canonical_sha256, repoOv, ret.has(fact.canonical_sha256)) : undefined;
   }
 
   async getDocument(nodeId: string, opts?: { cursor?: OverlayCursor; liveSeq?: number }): Promise<ContractDocument | undefined> {
     const liveCur = opts?.cursor && opts.liveSeq !== undefined ? null : await this.overlay.getCursor();
-    const expectedCur = opts?.cursor ?? liveCur!;
-    const liveSeq = opts?.liveSeq ?? liveCur!.logical_seq;
-    const wm = await this.factIndex.verifyWatermark(expectedCur, undefined, { maxOverlaySeq: liveSeq });
+    const expectedCur = opts?.cursor ?? liveCur!, liveSeq = opts?.liveSeq ?? liveCur!.logical_seq;
+    const wm = await this.factIndex.verifyWatermark(expectedCur, undefined, { maxOverlaySeq: liveSeq, repoSeqs: await this.overlay.getRepoMaxSeqs() });
     if (!wm.ok) throw new FactIndexSkewError(wm.detail);
-    const [fact, ov] = await Promise.all([this.factIndex.getNode(nodeId), this.overlay.getNode(nodeId)]);
+    const [fact, directOv] = await Promise.all([this.factIndex.getNode(nodeId), this.overlay.getNode(nodeId)]);
     if (!fact) return undefined;
+    let ov = directOv;
+    if (isSubSymbol(nodeId)) {
+      if (ov) ov = applyRepoFailClosed(ov, await this.overlay.getNode(`repo:${fact.repo_id}`));
+      else {
+        const [repoOv, ret] = await Promise.all([this.overlay.getNode(`repo:${fact.repo_id}`), this.overlay.getRetractedOutputShas([fact.canonical_sha256])]);
+        if (repoOv) ov = inheritRepoOverlay(nodeId, fact.canonical_sha256, repoOv, ret.has(fact.canonical_sha256));
+      }
+    }
     if (!ov || ov.dep_closure_sha !== fact.dep_closure_sha) {
       throw new FactIndexSkewError(!ov ? `overlay node missing for ${nodeId}` : `dep_closure_sha mismatch for ${nodeId}`);
     }
-    return {
-      node_id: fact.logical_node_id,
-      text: `${fact.symbol_name} ${fact.summary_text}`,
-      summary: fact.summary_text,
-      handles: fact.handles,
-      ...(fact.embedding ? { vector: fact.embedding } : {}),
-      taint_flags: ov?.taint_flags ?? [],
-      non_omittable_risks: ov?.non_omittable_risks ?? [],
-      drift_flags: ov?.drift_flags ?? [],
-    };
+    return { node_id: fact.logical_node_id, text: `${fact.symbol_name} ${fact.summary_text}`, summary: fact.summary_text, handles: fact.handles, ...(fact.embedding ? { vector: fact.embedding } : {}), taint_flags: ov.taint_flags ?? [], non_omittable_risks: ov.non_omittable_risks ?? [], drift_flags: ov.drift_flags ?? [] };
   }
 
   async search(query: string, opts: SearchOptions = {}): Promise<SearchResult | { ok: false; code: string; detail: string }> {
     const snap = await resolveSnapshot(this.overlay, opts.pin);
     if (!snap.ok) return snap;
-    const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq });
+    const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq, repoSeqs: await this.overlay.getRepoMaxSeqs() });
     if (!wm.ok) return wm;
 
     const limit = opts.limit ?? 10;
     const [lexRaw, allFacts] = await Promise.all([this.factIndex.searchLexical(query, Math.max(limit * 5, 50)), this.factIndex.listAllNodes()]);
-    const ovMap = await this.overlay.getNodesBatch(allFacts.map((f) => f.logical_node_id));
+    const batchIds = [...new Set(allFacts.flatMap((f) => (isSubSymbol(f.logical_node_id) ? [f.logical_node_id, `repo:${f.repo_id}`] : [f.logical_node_id])))];
+    const rawOvMap = await this.overlay.getNodesBatch(batchIds);
+    const fallbackShas = allFacts.filter((f) => !rawOvMap.has(f.logical_node_id) && isSubSymbol(f.logical_node_id)).map((f) => f.canonical_sha256);
+    const retractedShas = fallbackShas.length > 0 ? await this.overlay.getRetractedOutputShas(fallbackShas) : new Set<string>();
+    const ovMap = new Map<string, OverlayNode>();
 
     const visibleFacts = new Map<string, (typeof allFacts)[number]>();
     let afterPin = 0;
     for (const f of allFacts) {
-      const ov = ovMap.get(f.logical_node_id);
+      const direct = rawOvMap.get(f.logical_node_id);
+      const repoOv = isSubSymbol(f.logical_node_id) ? rawOvMap.get(`repo:${f.repo_id}`) : undefined;
+      const ov = direct ? applyRepoFailClosed(direct, repoOv) : repoOv ? inheritRepoOverlay(f.logical_node_id, f.canonical_sha256, repoOv, retractedShas.has(f.canonical_sha256)) : undefined;
       if (!ov) return { ok: false, code: "FACT_INDEX_SKEW", detail: `fact node ${f.logical_node_id} missing from overlay` };
+      ovMap.set(f.logical_node_id, ov);
       if (opts.pin && ov.overlay_seq > opts.pin.logical_seq) {
         afterPin++;
         continue;
@@ -248,17 +264,19 @@ export class PgQueryRetriever implements QueryRetrieverPort {
   async blastRadius(rootId: string, opts: { maxDepth?: number; pin?: OverlayCursor } = {}): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }> {
     const snap = await resolveSnapshot(this.overlay, opts.pin);
     if (!snap.ok) return snap;
-    const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq });
+    const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq, repoSeqs: await this.overlay.getRepoMaxSeqs() });
     if (!wm.ok) return wm;
-    const [rootFact, rootOv] = await Promise.all([this.factIndex.getNode(rootId), this.overlay.getNode(rootId)]);
+    const [rootFact, rootOv] = await Promise.all([this.factIndex.getNode(rootId), this.resolveOverlayNode(rootId)]);
     if (!rootFact || !rootOv) return { ok: false, code: "FACT_INDEX_SKEW", detail: `root ${rootId} missing from ${!rootFact ? "fact_index" : "overlay"}` };
     if (rootOv.dep_closure_sha !== rootFact.dep_closure_sha) return { ok: false, code: "FACT_INDEX_SKEW", detail: `dep_closure_sha mismatch for ${rootId}` };
     const raw = await this.factIndex.semanticBlastRadiusDetailed(rootId, opts.maxDepth ?? 3);
     const ovMap = await this.overlay.getNodesBatch(raw.dependents.map((d) => d.node_id));
+    const repoOvMap = await this.overlay.getNodesBatch([...new Set([...ovMap.values()].filter((n) => isSubSymbol(n.logical_node_id)).map((n) => `repo:${n.repo_id}`))]);
     const dependents: BlastDependent[] = [];
     let afterPin = 0;
     for (const d of raw.dependents) {
-      const ov = ovMap.get(d.node_id);
+      const rawOv = ovMap.get(d.node_id);
+      const ov = rawOv ? (isSubSymbol(d.node_id) ? applyRepoFailClosed(rawOv, repoOvMap.get(`repo:${rawOv.repo_id}`)) : rawOv) : (isSubSymbol(d.node_id) ? await this.resolveOverlayNode(d.node_id) : undefined);
       if (!ov) return { ok: false, code: "FACT_INDEX_SKEW", detail: `dependent ${d.node_id} missing from overlay` };
       if (opts.pin && ov.overlay_seq > opts.pin.logical_seq) {
         afterPin++;

@@ -17,28 +17,9 @@ import { parseClangNegativeDepProbes, tokenizeResponseFile } from "./closure-has
 // PCH-disabled compile_commands.json preset
 // ---------------------------------------------------------------------------
 
-export interface CompileCommand {
-  directory: string;
-  file: string;
-  arguments?: string[];
-  command?: string;
-  output?: string;
-}
-
-export interface PchStripOptions {
-  projectRoot: string;
-  /** Map of PCH artifact path (as written in argv) -> source header to force-include in its place. */
-  pchSourceHeaders?: Readonly<Record<string, string>>;
-}
-
-export interface PchStripReport {
-  entries: number;
-  removed_flags: string[];
-  replaced_pch_with_header: string[];
-  header_order_preserved: boolean;
-  directory_is_project_root: boolean;
-  problems: string[];
-}
+export interface CompileCommand { directory: string; file: string; arguments?: string[]; command?: string; output?: string; }
+export interface PchStripOptions { projectRoot: string; pchSourceHeaders?: Readonly<Record<string, string>>; }
+export interface PchStripReport { entries: number; removed_flags: string[]; replaced_pch_with_header: string[]; header_order_preserved: boolean; directory_is_project_root: boolean; problems: string[]; }
 
 const PATH_VALUE_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-include", "--include", "-imacros", "--imacros", "-isysroot", "--sysroot", "-o"]);
 const ORDER_FLAGS = ["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros"];
@@ -239,20 +220,7 @@ export function stripPch(
       // Reject code-execution & untrusted-search compiler flags from untrusted compile_commands.json (W3-C V-01 / S17-05)
       const nextArg = args[i + 1] ?? "";
       const isUnsafePassThru = isPassThruFlag(a) && isUnsafePluginSubflag(nextArg);
-      if (
-        a === "-fplugin" ||
-        a.startsWith("-fplugin=") ||
-        a === "-fpass-plugin" ||
-        a.startsWith("-fpass-plugin=") ||
-        a === "--config" ||
-        a.startsWith("--config=") ||
-        a.startsWith("--config-") ||
-        a === "--no-default-config" ||
-        a === "-B" ||
-        (a.startsWith("-B") && a.length > 2) ||
-        isUnsafeWpOrWl(a) ||
-        isUnsafePassThru
-      ) {
+      if (a === "-fplugin" || a.startsWith("-fplugin=") || a === "-fpass-plugin" || a.startsWith("-fpass-plugin=") || a === "--config" || a.startsWith("--config=") || a.startsWith("--config-") || a === "--no-default-config" || a === "-B" || (a.startsWith("-B") && a.length > 2) || isUnsafeWpOrWl(a) || isUnsafePassThru) {
         removed.add(a);
         problems.push(`UNSAFE_COMPILER_FLAG rejected for ${e.file}: ${a}${isUnsafePassThru ? ` ${nextArg}` : ""}`);
         if (a === "-fplugin" || a === "-fpass-plugin" || a === "--config" || a === "--config-user-dir" || a === "--config-system-dir" || a === "-B") i++;
@@ -461,13 +429,15 @@ export async function runScipClang(
   compdbPath: string,
   searchPath?: string,
   timeoutMs = DEFAULT_SUBPROCESS_TIMEOUT_MS,
+  indexOutputPath?: string,
 ): Promise<ScipRunResult> {
   const det = detectScipClang(searchPath);
   if (det.status === "SCIP_CLANG_NOT_INSTALLED") {
     return { status: "SCIP_CLANG_NOT_INSTALLED", precision_tier: "LEXICAL_CANDIDATE", detail: "scip-clang binary not found on PATH" };
   }
   const root = resolve(projectRoot);
-  const indexPath = join(root, "index.scip");
+  const indexPath = indexOutputPath ? resolve(indexOutputPath) : join(root, "index.scip");
+  rmSync(indexPath, { force: true });
   const r = await spawnIsolatedGroup(det.binary, [`--compdb-path=${compdbPath}`, `--index-output-path=${indexPath}`], {
     cwd: root,
     timeoutMs,
@@ -477,6 +447,10 @@ export async function runScipClang(
     const detail = scrubClangStderr(r.stderr || r.errorCode || (r.timedOut ? "TIMEOUT" : `exit ${r.exitCode}`), root).slice(0, 500);
     return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail };
   }
+  try {
+    const st = lstatSync(indexPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail: "index.scip symlink or empty" };
+  } catch { return { status: "SCIP_CLANG_FAILED", precision_tier: "LEXICAL_CANDIDATE", detail: "index.scip missing" }; }
   return { status: "SCIP_CLANG_OK", precision_tier: "COMPILER_EXACT", index_path: indexPath };
 }
 
@@ -503,67 +477,28 @@ export function quarantineLexicalEdges<T extends EdgeLike>(edges: readonly T[]):
 export const CACHE_LINE_TARGETS = { M4: 128, GB10: 64 } as const;
 export type CacheLineTargets = Record<string, number>;
 
-export interface ExtractedField {
-  name: string;
-  alignas: number | null;
-}
-
-export interface ExtractedRecord {
-  name: string;
-  kind: "struct" | "class" | "union";
-  line: number | null;
-  alignas: number | null;
-  /** Max of the record's own alignas and its fields' alignas; null when nothing explicit. */
-  effective_alignas: number | null;
-  fields: ExtractedField[];
-}
-
-export interface CacheLineWarning {
-  record: string;
-  target: string;
-  cache_line_bytes: number;
-  alignas: number;
-  flag: string;
-  risk: "abi_break";
-}
+export interface ExtractedField { name: string; alignas: number | null; }
+export interface ExtractedRecord { name: string; kind: "struct" | "class" | "union"; line: number | null; alignas: number | null; effective_alignas: number | null; fields: ExtractedField[]; }
+export interface CacheLineWarning { record: string; target: string; cache_line_bytes: number; alignas: number; flag: string; risk: "abi_break"; }
 
 export interface ClangExtraction {
-  ok: boolean;
-  isolation_tier: IsolationTier;
-  clang_version: string;
-  exit_code: number | null;
-  diagnostics: string;
-  transitive_headers: string[];
-  negative_dep_probes: string[];
-  records: ExtractedRecord[];
-  functions: Array<{ name: string; line: number | null }>;
+  ok: boolean; isolation_tier: IsolationTier; clang_version: string; exit_code: number | null; diagnostics: string;
+  transitive_headers: string[]; negative_dep_probes: string[]; records: ExtractedRecord[];
+  functions: Array<{ name: string; line: number | null }>; calls: Array<{ caller: string; callee: string; exact?: boolean }>;
   cache_line_warnings: CacheLineWarning[];
   /** COMPILER_EXACT only when clang parsed the TU cleanly; otherwise the output is a candidate. */
   precision_tier: "COMPILER_EXACT" | "LEXICAL_CANDIDATE";
 }
 
 export interface ExtractOptions {
-  file: string;
-  std?: string;
-  includeDirs?: readonly string[];
-  defines?: readonly string[];
-  clang?: string;
-  cwd?: string;
-  projectRoot?: string;
-  allowedSysroots?: readonly string[];
-  timeoutMs?: number;
-  targets?: CacheLineTargets;
+  file: string; std?: string; includeDirs?: readonly string[]; defines?: readonly string[]; clang?: string;
+  cwd?: string; projectRoot?: string; allowedSysroots?: readonly string[]; timeoutMs?: number; targets?: CacheLineTargets;
 }
 
 const ALLOWED_CLANG_BASENAME = /^clang(\+\+)?(-(1[6-9]|2[0-9]))?$/;
 const TRUSTED_CLANG_DIRS = [
-  "/usr/bin/",
-  "/usr/local/bin/",
-  "/opt/homebrew/bin/",
-  "/opt/homebrew/opt/llvm/bin/",
-  "/Library/Developer/CommandLineTools/usr/bin/",
-  "/Applications/Xcode.app/",
-  "/usr/lib/llvm-",
+  "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "/opt/homebrew/opt/llvm/bin/",
+  "/Library/Developer/CommandLineTools/usr/bin/", "/Applications/Xcode.app/", "/usr/lib/llvm-",
 ];
 
 /** Validates clang binary basename AND rejects untrusted absolute/relative paths (e.g. /tmp/attacker/clang++). */
@@ -696,23 +631,12 @@ export function parseMakeDeps(out: string): string[] {
 }
 
 interface AstNode {
-  kind?: string;
-  name?: string;
-  tagUsed?: string;
-  completeDefinition?: boolean;
-  isImplicit?: boolean;
-  loc?: AstLoc;
-  range?: { begin?: AstLoc; end?: AstLoc };
-  value?: string | number;
-  inner?: AstNode[];
+  id?: string; kind?: string; name?: string; tagUsed?: string; completeDefinition?: boolean; isImplicit?: boolean;
+  parentDeclContextId?: string; referencedMemberDecl?: string;
+  loc?: AstLoc; range?: { begin?: AstLoc; end?: AstLoc }; value?: string | number;
+  referencedDecl?: { id?: string; name?: string; kind?: string }; inner?: AstNode[];
 }
-interface AstLoc {
-  file?: string;
-  line?: number;
-  expansionLoc?: AstLoc;
-  spellingLoc?: AstLoc;
-  includedFrom?: unknown;
-}
+interface AstLoc { file?: string; line?: number; expansionLoc?: AstLoc; spellingLoc?: AstLoc; includedFrom?: unknown; }
 
 function alignFromAttr(attr: AstNode): number | null {
   const stack = [...(attr.inner ?? [])];
@@ -735,72 +659,91 @@ function maxAlignFromNodes(nodes: readonly AstNode[] | undefined): number | null
   return best;
 }
 
+function calleeFromExpr(n: AstNode | undefined): { name: string; id?: string } | null {
+  let cur = n;
+  for (let d = 0; cur && d < 16; d++) {
+    if (cur.kind === "MemberExpr") {
+      const name = cur.name || cur.referencedDecl?.name;
+      return name ? { name, id: cur.referencedMemberDecl || cur.referencedDecl?.id } : null;
+    }
+    if (cur.kind === "DeclRefExpr") {
+      const name = cur.referencedDecl?.name || cur.name;
+      return name ? { name, id: cur.referencedDecl?.id } : null;
+    }
+    if (cur.kind === "UnresolvedLookupExpr" && cur.name) return { name: cur.name };
+    cur = cur.inner?.[0];
+  }
+  return null;
+}
+
+const MAX_AST_NODES = 250_000;
+
 /**
- * Walk the clang JSON AST in source order, tracking the "current file" across
- * expansionLoc, spellingLoc, and range.begin so macro-expanded declarations in
- * `mainFile` are preserved, and compute max() across multiple `alignas` attrs.
+ * Iteratively walk the clang JSON AST in source order (bounded to avoid stack-overflow DoS),
+ * tracking expansionLoc/spellingLoc/range.begin, nested/out-of-line CXXMethodDecl via
+ * parentDeclContextId, and exact CallExpr/CXXMemberCallExpr targets via AST decl IDs.
  */
 export function extractFromAst(
-  ast: AstNode,
-  mainFile: string,
-  baseDir: string = process.cwd(),
-): { records: ExtractedRecord[]; functions: Array<{ name: string; line: number | null }> } {
+  ast: AstNode, mainFile: string, baseDir: string = process.cwd(), maxNodes = MAX_AST_NODES,
+): { records: ExtractedRecord[]; functions: Array<{ name: string; line: number | null }>; calls: Array<{ caller: string; callee: string; exact?: boolean }>; truncated: boolean } {
   const records: ExtractedRecord[] = [];
   const functions: Array<{ name: string; line: number | null }> = [];
+  const rawCalls: Array<{ caller: string; calleeName: string; calleeId?: string }> = [];
+  const recNameById = new Map<string, string>(), declNameById = new Map<string, string>();
+  const recordStack: string[] = [], callerStack: string[] = [];
   const absMain = resolve(baseDir, mainFile);
-  let curFile = "";
-  let curLine: number | null = null;
+  let curFile = "", curLine: number | null = null, visited = 0;
 
-  const isMainFile = (f: string | undefined): boolean => {
-    if (!f) return false;
-    return f === mainFile || resolve(baseDir, f) === absMain;
-  };
-
+  const isMainFile = (f: string | undefined): boolean => Boolean(f) && (f === mainFile || resolve(baseDir, f!) === absMain);
   const track = (loc: AstLoc | undefined, rangeBegin?: AstLoc): boolean => {
     const candidates = [loc?.expansionLoc, loc, loc?.spellingLoc, rangeBegin?.expansionLoc, rangeBegin, rangeBegin?.spellingLoc];
-    for (const c of candidates) {
-      if (c?.file !== undefined) {
-        curFile = c.file;
-        break;
-      }
-    }
-    for (const c of candidates) {
-      if (c?.line !== undefined) {
-        curLine = c.line;
-        break;
-      }
-    }
-    // Check if ANY loc candidate explicitly names mainFile (handles macro-expanded decls).
-    if (candidates.some((c) => isMainFile(c?.file))) return true;
-    return isMainFile(curFile);
+    for (const c of candidates) if (c?.file !== undefined) { curFile = c.file; break; }
+    for (const c of candidates) if (c?.line !== undefined) { curLine = c.line; break; }
+    return candidates.some((c) => isMainFile(c?.file)) || isMainFile(curFile);
   };
 
-  const visit = (n: AstNode): void => {
-    const inMain = track(n.loc, n.range?.begin);
-    if (n.kind === "CXXRecordDecl" && n.completeDefinition && n.name && !n.isImplicit && inMain) {
-      const recAlign = maxAlignFromNodes(n.inner);
-      const fields: ExtractedField[] = [];
-      for (const c of n.inner ?? []) {
-        if (c.kind === "FieldDecl") {
-          fields.push({ name: c.name ?? "", alignas: maxAlignFromNodes(c.inner) });
-        }
+  type Frame = { n: AstNode; exitRec?: boolean; exitCaller?: boolean };
+  const stack: Frame[] = [{ n: ast }];
+  while (stack.length > 0 && visited < maxNodes) {
+    const top = stack.pop()!;
+    if (top.exitCaller) { callerStack.pop(); continue; }
+    if (top.exitRec) { recordStack.pop(); continue; }
+    visited++;
+    const n = top.n, inMain = track(n.loc, n.range?.begin);
+    let pushedRec = false, pushedCaller = false;
+    if (n.kind === "CXXRecordDecl" && n.name && !n.isImplicit) {
+      const qualRec = recordStack.length > 0 ? `${recordStack.join("::")}::${n.name}` : n.name;
+      if (n.id) recNameById.set(n.id, qualRec);
+      if (n.completeDefinition && inMain) {
+        const recAlign = maxAlignFromNodes(n.inner);
+        const fields: ExtractedField[] = (n.inner ?? []).filter((c) => c.kind === "FieldDecl").map((c) => ({ name: c.name ?? "", alignas: maxAlignFromNodes(c.inner) }));
+        const all = [recAlign, ...fields.map((f) => f.alignas)].filter((x): x is number => x !== null);
+        records.push({ name: n.name, kind: (n.tagUsed as ExtractedRecord["kind"]) ?? "struct", line: curLine, alignas: recAlign, effective_alignas: all.length ? Math.max(...all) : null, fields });
       }
-      const all = [recAlign, ...fields.map((f) => f.alignas)].filter((x): x is number => x !== null);
-      records.push({
-        name: n.name,
-        kind: (n.tagUsed as ExtractedRecord["kind"]) ?? "struct",
-        line: curLine,
-        alignas: recAlign,
-        effective_alignas: all.length ? Math.max(...all) : null,
-        fields,
-      });
-    } else if (n.kind === "FunctionDecl" && n.name && !n.isImplicit && inMain) {
-      functions.push({ name: n.name, line: curLine });
+      if (n.completeDefinition) { recordStack.push(n.name); pushedRec = true; }
+    } else if ((n.kind === "FunctionDecl" || n.kind === "CXXMethodDecl") && n.name && !n.isImplicit) {
+      const parentRec = n.kind === "CXXMethodDecl" ? (recordStack.length > 0 ? recordStack.join("::") : (n.parentDeclContextId ? recNameById.get(n.parentDeclContextId) : undefined)) : undefined;
+      const qual = parentRec ? `${parentRec}::${n.name}` : n.name;
+      if (n.id) declNameById.set(n.id, qual);
+      if (inMain) { functions.push({ name: qual, line: curLine }); callerStack.push(qual); pushedCaller = true; }
+    } else if ((n.kind === "CallExpr" || n.kind === "CXXMemberCallExpr") && callerStack.length > 0 && inMain) {
+      const callee = calleeFromExpr(n.inner?.[0]);
+      if (callee) rawCalls.push({ caller: callerStack[callerStack.length - 1]!, calleeName: callee.name, calleeId: callee.id });
     }
-    for (const c of n.inner ?? []) visit(c);
-  };
-  visit(ast);
-  return { records, functions };
+    if (pushedRec) stack.push({ n, exitRec: true });
+    if (pushedCaller) stack.push({ n, exitCaller: true });
+    const inner = n.inner;
+    if (inner) for (let i = inner.length - 1; i >= 0; i--) stack.push({ n: inner[i]! });
+  }
+  const calls: Array<{ caller: string; callee: string; exact?: boolean }> = [];
+  const seenCalls = new Set<string>();
+  for (const rc of rawCalls) {
+    const resolved = rc.calleeId ? declNameById.get(rc.calleeId) : undefined;
+    const callee = resolved ?? rc.calleeName, exact = Boolean(resolved);
+    const k = `${rc.caller}\0${callee}\0${exact ? 1 : 0}`;
+    if (!seenCalls.has(k)) { seenCalls.add(k); calls.push({ caller: rc.caller, callee, exact }); }
+  }
+  return { records, functions, calls, truncated: stack.length > 0 };
 }
 
 export function checkCacheLines(records: readonly ExtractedRecord[], targets: CacheLineTargets = CACHE_LINE_TARGETS): CacheLineWarning[] {
@@ -809,14 +752,7 @@ export function checkCacheLines(records: readonly ExtractedRecord[], targets: Ca
     if (r.effective_alignas === null) continue;
     for (const [target, line] of Object.entries(targets)) {
       if (r.effective_alignas < line) {
-        out.push({
-          record: r.name,
-          target,
-          cache_line_bytes: line,
-          alignas: r.effective_alignas,
-          flag: `CACHE_LINE_UNDERALIGNED_${r.effective_alignas}_LT_${line}`,
-          risk: "abi_break",
-        });
+        out.push({ record: r.name, target, cache_line_bytes: line, alignas: r.effective_alignas, flag: `CACHE_LINE_UNDERALIGNED_${r.effective_alignas}_LT_${line}`, risk: "abi_break" });
       }
     }
   }
@@ -831,7 +767,7 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
 
   const failClosed = (diagnostics: string, exit_code: number | null = null, clang_version = ""): ClangExtraction => ({
     ok: false, isolation_tier: "HOST_CONFINED", clang_version, exit_code, diagnostics,
-    transitive_headers: [], negative_dep_probes: [], records: [], functions: [], cache_line_warnings: [],
+    transitive_headers: [], negative_dep_probes: [], records: [], functions: [], calls: [], cache_line_warnings: [],
     precision_tier: "LEXICAL_CANDIDATE",
   });
 
@@ -861,17 +797,17 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   const mmDeps = !mm.errorCode && !mm.timedOut && mm.exitCode === 0 ? parseMakeDeps(mm.stdout) : [];
   if (!confineResolvedPaths(mmDeps, projectRoot, sysroots, baseDir).ok) return failClosed("UNSAFE_INCLUDE_OR_EMBED: dependency escaped projectRoot/allowedSysroots", mm.exitCode, meta.version);
 
-  let records: ExtractedRecord[] = [], functions: Array<{ name: string; line: number | null }> = [], parsed = false;
+  let records: ExtractedRecord[] = [], functions: Array<{ name: string; line: number | null }> = [], calls: Array<{ caller: string; callee: string; exact?: boolean }> = [], parsed = false, astTruncated = false;
   if (ast.stdout && !ast.errorCode && !ast.timedOut) {
-    try { ({ records, functions } = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir)); parsed = true; } catch { parsed = false; }
+    try { ({ records, functions, calls, truncated: astTruncated } = extractFromAst(JSON.parse(ast.stdout) as AstNode, file, baseDir)); parsed = true; } catch { parsed = false; }
   }
-  const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && mm.exitCode === 0 && ast.exitCode === 0 && neg.exitCode === 0 && parsed;
-  const errNote = [mm.errorCode, ast.errorCode, neg.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null, neg.timedOut ? "NEG_TIMEOUT" : null, neg.stderrTruncated ? "NEG_TRUNCATED" : null].filter(Boolean).join("; ");
+  const ok = !mm.errorCode && !mm.timedOut && !ast.errorCode && !ast.timedOut && !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && mm.exitCode === 0 && ast.exitCode === 0 && neg.exitCode === 0 && parsed && !astTruncated;
+  const errNote = [mm.errorCode, ast.errorCode, neg.errorCode, mm.timedOut ? "MM_TIMEOUT" : null, ast.timedOut ? "AST_TIMEOUT" : null, neg.timedOut ? "NEG_TIMEOUT" : null, neg.stderrTruncated ? "NEG_TRUNCATED" : null, astTruncated ? "AST_NODE_CAP_TRUNCATED" : null].filter(Boolean).join("; ");
   const negativeProbes = !neg.errorCode && !neg.timedOut && !neg.stderrTruncated && neg.exitCode === 0 ? parseClangNegativeDepProbes(neg.stderr, { projectRoot }) : [];
   return {
     ok, isolation_tier: "HOST_CONFINED", clang_version: meta.version, exit_code: ast.exitCode,
     diagnostics: scrubClangStderr(`${errNote ? errNote + "\n" : ""}${mm.stderr}${ast.stderr}`, projectRoot, sysroots).slice(0, 4000),
-    transitive_headers: mmDeps, negative_dep_probes: negativeProbes, records, functions,
+    transitive_headers: mmDeps, negative_dep_probes: negativeProbes, records, functions, calls,
     cache_line_warnings: checkCacheLines(records, opts.targets), precision_tier: ok ? "COMPILER_EXACT" : "LEXICAL_CANDIDATE",
   };
 }

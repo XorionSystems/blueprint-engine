@@ -78,7 +78,7 @@ async function seedWorld() {
   await overlay.ingestNode(mkNode("n-tainted", "88", { risks: ["auth"], deps: [{ to_node_id: "n-retracted", precision: "COMPILER_EXACT" }] }), "seed");
   await overlay.retractError("n-retracted", "seed", null);
   await overlay.ingestNode(mkNode("n-stale", "99"), "seed");
-  await overlay.retractError("n-stale", "seed", "n-fresh");
+  await admin`UPDATE bp_overlay_nodes SET state = 'STALE'::trust_state, replaced_by_node_id = 'n-fresh' WHERE logical_node_id = 'n-stale'`;
 
   // Search & blast nodes
   await overlay.ingestNode(mkNode("s-inferred-best", "a1", { confirmed: false }), "seed");
