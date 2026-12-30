@@ -376,6 +376,22 @@ describe("M4 stale-hit regressions: inputs outside the hashed repo files", () =>
     const pasteRepo = mkRepo({ "a.cpp": "#define CAT(a,b) a##b\n" + ifdef("CAT(__has_,include)(<zzopt.h>)", "WithOpt", "NoOpt") }), pExt = mkTmp("bp-m4-pst-");
     process.env.CPATH = pExt;
     await expectNoStaleHit(pasteRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(pExt, "zzopt.h")), "WithOpt");
+    // Digraph %:%: paste, form-feed splice, compdb -D volatile macro, and -Wdate-time compiler guard on external pasted __TIME__
+    const dgRepo = mkRepo({ "a.cpp": "#define CAT(a,b) a%:%:b\n" + ifdef("CAT(__has_,include)(<zzopt.h>)", "WithOpt", "NoOpt") }), dgExt = mkTmp("bp-m4-dg-");
+    process.env.CPATH = dgExt;
+    await expectNoStaleHit(dgRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(dgExt, "zzopt.h")), "WithOpt");
+    const ffRepo = mkRepo({ "a.cpp": ifdef("__has_\\\f\ninclude(<zzopt.h>)", "WithOpt", "NoOpt") }), ffExt = mkTmp("bp-m4-ff-");
+    process.env.CPATH = ffExt;
+    await expectNoStaleHit(ffRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(ffExt, "zzopt.h")), "WithOpt");
+    const defRepo = mkRepo({ "a.cpp": ifdef("HAS_OPT", "WithOpt", "NoOpt") }), defExt = mkTmp("bp-m4-def-");
+    writeFileSync(join(defRepo, "compile_commands.json"), JSON.stringify([{ directory: defRepo, file: join(defRepo, "a.cpp"), arguments: ["clang++", "-std=c++23", "-DHAS_OPT=__has_include(<zzopt.h>)", "a.cpp"] }]));
+    process.env.CPATH = defExt;
+    await expectNoStaleHit(defRepo, "NoOpt", () => symlinkSync(sdkHeader("stdint.h"), join(defExt, "zzopt.h")), "WithOpt");
+    const extTimeDir = mkTmp("bp-m4-exttime-"), extTimeRepo = mkRepo({ "a.cpp": "#include <et.h>\nint f() { return et_v(); }\n" }), extTimeCache = mkTmp("bp-m4-etc-");
+    writeFileSync(join(extTimeDir, "et.h"), "#define C(a,b) a##b\ninline int et_v() { return C(__TI,ME__)[7] - '0'; }\n");
+    process.env.CPATH = extTimeDir;
+    await ingest(extTimeRepo, extTimeCache);
+    expect(entries(extTimeCache, extTimeRepo)).toEqual([]);
     const timeRepo = mkRepo({ "a.cpp": "constexpr int t = (__TI\\\nME__[7] - '0') & 1;\nint f() { return t; }\n" }), tCache = mkTmp("bp-m4-tm-");
     await ingest(timeRepo, tCache);
     expect(entries(tCache, timeRepo)).toEqual([]);

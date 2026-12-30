@@ -644,8 +644,8 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   const run = (extra: string[]) =>
     spawnIsolatedGroup(clang, [...common, ...extra, file], { cwd: baseDir, timeoutMs: timeout, maxOutputBytes: MAX_SUBPROCESS_BUFFER_BYTES });
 
-  // Confinement preflight via compiler preprocessor (-M -MG -H) BEFORE running AST dump (SUB-15 + S17-05)
-  const pre = await run(["-M", "-MG", "-H"]);
+  // Confinement preflight via compiler preprocessor (-M -MG -H -Wdate-time) BEFORE running AST dump (SUB-15 + S17-05 + M4)
+  const pre = await run(["-M", "-MG", "-H", "-Wdate-time"]);
   if (pre.errorCode || pre.timedOut || pre.stdoutTruncated || pre.stderrTruncated) return failClosed(pre.stdoutTruncated || pre.stderrTruncated ? "M_OUTPUT_TRUNCATED" : (pre.errorCode ?? "M_TIMEOUT"), pre.exitCode, meta.version);
   const hPaths = [...pre.stderr.matchAll(/^\.+\s+(.+)$/gm)].map((m) => m[1]!.trim());
   const missAbs = [...pre.stderr.matchAll(/^(?:(.+?):\d+:\d+:\s+)?fatal error:\s*'([^']+)'\s*file not found/gm)].map((m) => {
@@ -678,7 +678,7 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   return {
     ok, isolation_tier: "HOST_CONFINED", clang_version: meta.version, exit_code: ast.exitCode,
     diagnostics: scrubClangStderr(`${errNote ? errNote + "\n" : ""}${mm.stderr}${ast.stderr}`, projectRoot, sysroots).slice(0, 4000),
-    transitive_headers: mmDeps, dep_files: depFiles, negative_dep_probes: negativeProbes, records, header_records, functions, header_functions, calls,
+    transitive_headers: mmDeps, dep_files: pre.stderr.includes("-Wdate-time") ? undefined : depFiles, negative_dep_probes: negativeProbes, records, header_records, functions, header_functions, calls,
     cache_line_warnings: checkCacheLines([...records, ...header_records], opts.targets), precision_tier: ok ? "COMPILER_EXACT" : "LEXICAL_CANDIDATE",
   };
 }

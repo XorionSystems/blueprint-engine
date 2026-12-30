@@ -72,7 +72,7 @@ export function hasBidiOrControl(text: string): boolean {
   return ANSI_ESCAPE_RE.test(text) || BIDI_AND_CONTROL_RE.test(text);
 }
 
-const SECRET_TOK_RE = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}[A-Za-z0-9]*|AIza[0-9A-Za-z_-]{35,}|xox[baprs]-[A-Za-z0-9-]{10,}|bp_(?:git|mcp|ci|api|live|test)_[A-Za-z0-9_-]{12,}|(?:re|hf|npm|gsk|xai|exa)_(?=[A-Za-z0-9]{0,63}[0-9])[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-])|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
+const SECRET_TOK_RE = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}[A-Za-z0-9]*|AIza[0-9A-Za-z_-]{35,}|xox[baprs]-[A-Za-z0-9-]{10,}|bp_(?:git|mcp|ci|api|live|test)_[A-Za-z0-9_-]{12,}|(?:re|hf|npm|gsk|xai|exa)_(?=[\w-]{0,63}\d)[\w-]{16,}|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-])|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g;
 const AUTH_URI_RE = /(?<![A-Za-z0-9-])([a-z][a-z0-9+.-]{0,30}:\/\/)[^:@\s/]*:[^\s/]+@/gi;
 const BEARER_RE = /\b(?:[bB][eE][aA][rR][eE][rR][ \t]+(?=[A-Za-z0-9._~+/=-]{0,63}[0-9_~+/=-])[A-Za-z0-9._~+/=-]{16,}|(?:Bearer|BEARER)[ \t]+(?=[A-Za-z0-9._~+/=-]{0,63}[A-Z0-9_~+/=-])[A-Za-z0-9._~+/=-]{16,})/g;
 const KV_SECRET_RE = /(["']?(?:api[_-]?key|secret(?:_key)?|passwd|password|access[_-]?token|auth[_-]?token)["']?[ \t]*[:=][ \t]*["']?)([^\s"',;}{]{6,})(["']?)/gi;
