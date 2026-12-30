@@ -69,6 +69,8 @@ Ingests a Git repository or directory (C++23 via `clang++` + polyglot symbol gra
 bin/bp-ingest --repo <DIR> [--overlay-url <PG_URL>] [--fact-url <PG_URL>] [--pg <URL>] [--sqlite <FILE>] [--migrations <DIR>] [--json]
 ```
 
+Clean `clang++` extractions are cached per translation unit, in a separate `0700` directory for each repo root, under `~/.cache/blueprint-engine/tu`. Set `BP_TU_CACHE_DIR` to move the cache, or to `off` / `0` to disable it. A location inside the ingested repo is refused. The C++ frontend facts report `clang_cache_hits` and `clang_cache_misses`.
+
 ### `bin/bp-gate`
 Enforces fail-closed merge, receipt, impact, and truth checks:
 

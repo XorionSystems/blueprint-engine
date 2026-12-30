@@ -231,7 +231,7 @@ export interface CacheLineWarning { record: string; target: string; cache_line_b
 
 export interface ClangExtraction {
   ok: boolean; isolation_tier: IsolationTier; clang_version: string; exit_code: number | null; diagnostics: string;
-  transitive_headers: string[]; negative_dep_probes: string[]; records: ExtractedRecord[];
+  transitive_headers: string[]; negative_dep_probes: string[]; records: ExtractedRecord[]; /** Full `-M` list, system headers included. */ dep_files?: string[];
   header_records?: Array<ExtractedRecord & { file: string }>;
   functions: Array<{ name: string; line: number | null }>;
   header_functions?: Array<{ name: string; line: number | null; file: string }>;
@@ -650,7 +650,7 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
     const incDir = m[1] ? dirname(safeRealpath(m[1], baseDir)) : dirname(file);
     return isAbsolute(m[2]!) ? m[2]! : `${incDir}/${m[2]!}`;
   });
-  const depCheck = confineResolvedPaths([...parseMakeDeps(pre.stdout), ...hPaths, ...missAbs], projectRoot, sysroots, baseDir);
+  const depFiles = parseMakeDeps(pre.stdout), depCheck = confineResolvedPaths([...depFiles, ...hPaths, ...missAbs], projectRoot, sysroots, baseDir);
   if (!depCheck.ok) return failClosed(`UNSAFE_INCLUDE_OR_EMBED: ${depCheck.escaped.length} path(s) escaped projectRoot/allowedSysroots`, pre.exitCode, meta.version);
 
   const astFilter = createAstStreamFilter(projectRoot, baseDir, MAX_SUBPROCESS_BUFFER_BYTES);
@@ -676,7 +676,7 @@ export async function extractWithClang(opts: ExtractOptions): Promise<ClangExtra
   return {
     ok, isolation_tier: "HOST_CONFINED", clang_version: meta.version, exit_code: ast.exitCode,
     diagnostics: scrubClangStderr(`${errNote ? errNote + "\n" : ""}${mm.stderr}${ast.stderr}`, projectRoot, sysroots).slice(0, 4000),
-    transitive_headers: mmDeps, negative_dep_probes: negativeProbes, records, header_records, functions, header_functions, calls,
+    transitive_headers: mmDeps, dep_files: depFiles, negative_dep_probes: negativeProbes, records, header_records, functions, header_functions, calls,
     cache_line_warnings: checkCacheLines([...records, ...header_records], opts.targets), precision_tier: ok ? "COMPILER_EXACT" : "LEXICAL_CANDIDATE",
   };
 }

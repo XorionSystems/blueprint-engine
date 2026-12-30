@@ -2,9 +2,9 @@
  * Track 1 — codebase intake. Thin wrappers over real frontends via `spawnIsolatedGroup` (W3E-09)
  * and `Bun.which()` (SUB-10). Output is wall-clock independent.
  */
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
 import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, stripPch, type ClangExtraction, type CompileCommand } from "../../../forge/truth1-static/scip-clang-adapter.ts";
 import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
@@ -17,7 +17,7 @@ export const FRONTEND_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_CLANG_FILES = 25;
 
 export interface IngestCodebaseOptions {
-  maxClangFiles?: number; frontendTimeoutMs?: number; maxGraphNodes?: number; maxGraphEdges?: number;
+  maxClangFiles?: number; frontendTimeoutMs?: number; maxGraphNodes?: number; maxGraphEdges?: number; /** Else `BP_TU_CACHE_DIR`, else `~/.cache/blueprint-engine/tu`; `0`/`off` disables. */ tuCacheDir?: string;
 }
 export interface IngestBlock { code: string; scope: string; message: string; resolution_hint: string; }
 export function mkBlock(code: string, scope: string, message: string, resolution_hint: string): IngestBlock {
@@ -106,17 +106,55 @@ function extractCompdbTuOpts(entry: CompileCommand, repoRoot: string, tmpDir: st
 
 function discoverInRepoIncludeDirs(tmpDir: string, tuRelPath: string): string[] {
   const dirs = new Set<string>([tmpDir]);
-  let cur = dirname(safeTmpDest(tmpDir, tuRelPath) ?? tmpDir);
-  while (cur.startsWith(tmpDir)) {
+  for (let cur = dirname(safeTmpDest(tmpDir, tuRelPath) ?? tmpDir); cur.startsWith(tmpDir); cur = dirname(cur)) {
     dirs.add(cur);
-    const inc = join(cur, "include");
-    if (existsSync(inc)) dirs.add(inc);
+    if (existsSync(join(cur, "include"))) dirs.add(join(cur, "include"));
     if (cur === tmpDir) break;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
   }
   return [...dirs];
+}
+
+// ---- M4: repo-namespaced, content-addressed C++ TU cache (every failure falls open to a clang++ recompute) ----
+const TU_SCHEMA = "bp-tu-cache/1", TU_MAX_BYTES = 2 * 1024 * 1024, TU_MAX_ENTRIES = 512, TU_MAX_HEADERS = 256;
+const TU_ARRAYS = ["transitive_headers", "negative_dep_probes", "records", "header_records", "functions", "header_functions", "calls", "cache_line_warnings"] as const, TU_ENV = ["CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET", "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET", "DRIVERKIT_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "TOOLCHAINS", "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH", "GCC_EXEC_PREFIX"];
+const TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
+const foldPath = (p: string) => p.normalize("NFC").toLowerCase(), statSig = (p: string) => { const st = statSync(p, { throwIfNoEntry: false }); return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "absent"; };
+function openTuCache(repoRoot: string, opt?: string): string | null {
+  try {
+    const raw = (opt ?? process.env.BP_TU_CACHE_DIR)?.trim() || join(homedir(), ".cache", "blueprint-engine", "tu"), root = realpathSync(repoRoot), base = resolve(raw), dir = join(base, sha256Hex(root).slice(0, 24));
+    if (/^(?:0|off)$/i.test(raw) || confineResolvedPaths([base], root, []).ok || confineResolvedPaths([foldPath(base)], foldPath(root), []).ok) return null; // disabled, or repo-controlled location
+    return ([[base, 0o022], [dir, 0o077]] as const).every(([d, deny]) => {
+      const st = (mkdirSync(d, { recursive: true, mode: 0o700 }), lstatSync(d));
+      return st.isDirectory() && st.uid === process.getuid?.() && (st.mode & deny) === 0;
+    }) ? dir : null;
+  } catch { return null; }
+}
+/** Over-approximates the include closure by basename, so any repo file an include could resolve to is hashed; null = uncacheable (too large, or reads state clang never reports). */
+function tuClosure(file: string, files: Readonly<Record<string, string>>, byBase: ReadonlyMap<string, string[]>): string[] | null {
+  const seen = new Set([file]);
+  for (const f of seen) if (TU_VOLATILE_RE.test(files[f]!)) return null; else for (const m of files[f]!.matchAll(TU_INC_RE)) for (const c of byBase.get(foldPath(basename(m[1]!))) ?? []) if (seen.add(c).size > TU_MAX_HEADERS + 1) return null;
+  return [...seen].sort(cmpCodeUnit);
+}
+function readTuCache(dir: string, key: string): ClangExtraction | null {
+  let fd = -1;
+  try {
+    fd = openSync(join(dir, `${key}.json`), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+    const st = fstatSync(fd); if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || st.size > TU_MAX_BYTES) return null;
+    const buf = Buffer.alloc(st.size), n = readSync(fd, buf, 0, st.size, 0), e = JSON.parse(buf.toString("utf8", 0, n)), ex = e.extraction;
+    return e.schema === TU_SCHEMA && e.key === key && e.sha256 === sha256Hex(canonicalJson([ex, e.external])) && ex.ok === true && ex.precision_tier === "COMPILER_EXACT" && TU_ARRAYS.every((k) => Array.isArray(ex[k])) && e.external.every(([p, sig]: [string, string]) => statSig(p) === sig) ? ex : null;
+  } catch { return null; } finally { if (fd >= 0) closeSync(fd); }
+}
+/** Stores only if clang's own `-M` list proves every repo file it read is in the hashed closure; toolchain headers, and absent paths that would shadow them, are pinned by stat. */
+function writeTuCache(dir: string, key: string, ex: ClangExtraction, deps: readonly string[], closure: readonly string[], realTmp: string): void {
+  const tmpFile = join(dir, `.${key}.${crypto.randomUUID()}.tmp`), hashed = new Set(closure.map((p) => foldPath(`${realTmp}/${p}`)));
+  try {
+    const external = [...deps.map((d) => resolve(realTmp, d)).filter((d) => !hashed.has(foldPath(realpathSync(d)))), ...ex.negative_dep_probes.filter((p) => isAbsolute(p))].map((d) => [d, statSig(d)] as const);
+    const body = JSON.stringify({ schema: TU_SCHEMA, key, sha256: sha256Hex(canonicalJson([ex, external])), external, extraction: ex });
+    if (external.some(([d, sig]) => sig !== "absent" && realpathSync(d).startsWith(realTmp + "/")) || Buffer.byteLength(body) > TU_MAX_BYTES) return;
+    const fd = openSync(tmpFile, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, 0o600); try { fchmodSync(fd, 0o600); writeFileSync(fd, body); } finally { closeSync(fd); }
+    renameSync(tmpFile, join(dir, `${key}.json`));
+    for (const e of readdirSync(dir).map((n) => ({ p: join(dir, n), t: lstatSync(join(dir, n)).mtimeMs })).sort((x, y) => y.t - x.t).slice(TU_MAX_ENTRIES)) rmSync(e.p, { force: true });
+  } catch { try { rmSync(tmpFile, { force: true }); } catch { /* best-effort cleanup */ } }
 }
 
 export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts: IngestCodebaseOptions = {}): Promise<CodebaseIntake> {
@@ -133,7 +171,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     frontends.push({ language: "cpp", tool: "clang+scip-clang", status: "NOT_APPLICABLE", facts: { cpp_files: 0 } });
   } else {
     const scip = detectScipClang();
-    const clang = Bun.which("clang++");
+    const clang = Bun.which("clang++", { PATH: process.env.PATH ?? "" }); // live PATH, exactly as spawn resolves it
     const facts: FrontendReport["facts"] = { cpp_files: cppFiles.length, scip_clang: scip.status, clang_present: clang !== null };
     let scipRunStatus = "";
     const validatedCompdb = new Map<string, CompileCommand>();
@@ -190,13 +228,20 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
         }
         const allSrcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)), srcs = allSrcs.slice(0, maxClangFiles);
         const results = new Array<{ file: string; extraction: ClangExtraction }>(srcs.length);
-        let nextIdx = 0;
+        const cacheDir = compilerDigest && targetTriple ? openTuCache(repoRoot, opts.tuCacheDir) : null, realTmp = realpathSync(tmp);
+        const relTmp = (s: string) => s.replaceAll(realTmp + "/", "").replaceAll(tmp + "/", ""), paths = safeCppFiles.map((f) => f.path), byBase = new Map<string, string[]>(); for (const p of paths) { const k = foldPath(basename(p)), l = byBase.get(k); if (l) l.push(p); else byBase.set(k, [p]); }
+        let nextIdx = 0, hits = 0;
         await Promise.all(Array.from({ length: Math.min(4, Math.max(1, srcs.length)) }, async () => {
           while (nextIdx < srcs.length) {
             const i = nextIdx++, f = srcs[i]!, ce = validatedCompdb.get(f.path);
             const tuOpts = ce ? extractCompdbTuOpts(ce, repoRoot, tmp) : { std: undefined, includeDirs: [], defines: [] };
             const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
-            results[i] = { file: f.path, extraction: await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs }) };
+            const deps = cacheDir ? tuClosure(f.path, transitiveFiles, byBase) : null;
+            const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), existsSync(d)]), local_dir: existsSync("/usr/local/include"), env: TU_ENV.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").map((d) => existsSync(d))]) })); // `tree`: an added file can shadow an include or flip __has_include
+            const hit = key ? readTuCache(cacheDir!, key) : null; if (hit) { hits++; results[i] = { file: f.path, extraction: hit }; continue; }
+            const { dep_files, ...raw } = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs });
+            const { extraction } = (results[i] = { file: f.path, extraction: JSON.parse(relTmp(JSON.stringify(raw))) as ClangExtraction });
+            if (key && extraction.ok && dep_files) writeTuCache(cacheDir!, key, extraction, dep_files, deps!, realTmp);
           }
         }));
         const seenAbiScope = new Set<string>();
@@ -212,7 +257,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
           }
           for (const p of r.extraction.negative_dep_probes) negProbes.add(p);
         }
-        facts.clang_ok_tus = ok; facts.clang_tus = srcs.length;
+        facts.clang_ok_tus = ok; facts.clang_tus = srcs.length; facts.clang_cache_hits = hits; facts.clang_cache_misses = srcs.length - hits;
         if (ok < srcs.length || allSrcs.length > maxClangFiles) blocks.push(mkBlock("CPP_PARTIAL_EXTRACTION", "cpp", `Only ${ok}/${allSrcs.length} C/C++ translation unit(s) extracted cleanly (cap=${maxClangFiles}).`, "Fix failing C/C++ translation units or raise --max-clang-files so all TUs extract cleanly."));
       } finally { rmSync(tmp, { recursive: true, force: true }); }
     }
@@ -276,5 +321,5 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
   const graph = buildCodeGraph(repoRoot, repo, clangByFile, ex.seams, { maxGraphNodes: opts.maxGraphNodes, maxGraphEdges: opts.maxGraphEdges });
   if (graph.truncated) blocks.push(mkBlock("GRAPH_TRUNCATED", "graph", `Code graph truncated to ${graph.nodes.length} node(s) / ${graph.edges.length} edge(s).`, "Raise --max-graph-nodes / --max-graph-edges or narrow repository scope so no dependency edges are dropped."));
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
-  return { frontends, seams, closure, graph, blocks, codebase_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends, seams, closure, graph_sha256: graph.graph_sha256, blocks })) };
+  return { frontends, seams, closure, graph, blocks, /* cache counters differ cold vs warm; the digest must not */ codebase_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends: frontends.map((f) => ({ ...f, facts: { ...f.facts, clang_cache_hits: undefined, clang_cache_misses: undefined } })), seams, closure, graph_sha256: graph.graph_sha256, blocks })) };
 }
