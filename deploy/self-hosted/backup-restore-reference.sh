@@ -5,7 +5,7 @@
 #   pg_dump --format=custom --no-owner --no-privileges "$BP_OVERLAY_URL" \
 #     | age --encrypt --recipient "$BP_BACKUP_AGE_RECIPIENT" --output /path/to/overlay.dump.age
 #   age --decrypt --identity "$BP_BACKUP_AGE_KEY_FILE" /path/to/overlay.dump.age \
-#     | pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"
+#     | pg_restore --clean --if-exists --single-transaction --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"
 #
 # Default OpenSSL AES-256-CBC + mandatory SHA-256 integrity manifest usage:
 #   BP_OVERLAY_URL="postgres://..." BP_BACKUP_PASSPHRASE="..." ./backup-restore-reference.sh backup /path/to/overlay.dump.enc
@@ -56,7 +56,7 @@ case "$cmd" in
     fi
     sha256sum -c "${archive}.sha256"
     openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BP_BACKUP_PASSPHRASE -in "$archive" \
-      | pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"
+      | pg_restore --clean --if-exists --single-transaction --no-owner --no-privileges --dbname="$BP_OVERLAY_URL"
 
     # Mandatory post-restore overlay_epoch re-fencing (S23-03 / V-04):
     # Rotates overlay_epoch_uuid, bumps logical_seq, binds live pg_timeline_id + db_oid, and logs EPOCH_ROTATED.

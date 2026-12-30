@@ -1,4 +1,5 @@
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import type {
   CrossPlaneCasRequest,
@@ -21,6 +22,8 @@ export interface RuntimeDriftInput {
 }
 export interface PgOverlayStoreOptions {
   connectionUrl: string;
+  /** Pool size override (1..32); defaults to BP_PG_POOL_MAX or 4. */
+  poolMax?: number;
 }
 
 interface EpochFenceRow {
@@ -97,7 +100,7 @@ export class PgOverlayStore {
   readonly sql: SQL;
 
   constructor(opts: PgOverlayStoreOptions) {
-    this.sql = new SQL(opts.connectionUrl);
+    this.sql = createPgPool(opts.connectionUrl, opts.poolMax);
   }
   async close(): Promise<void> {
     await this.sql.close();

@@ -5,7 +5,8 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { arch, platform, release } from "node:os";
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { createPgPool } from "../../shared/src/pg-pool.ts";
 import { FAIL_CLOSED_STATES, type TrustState } from "../../overlay/src/types.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
@@ -149,8 +150,8 @@ function computeLedgerEntryHash(f: LedgerHashFields): string {
 export class GovernanceLedger {
   private readonly sql: SQL;
 
-  constructor(connectionUrl: string) {
-    this.sql = new SQL(connectionUrl);
+  constructor(connectionUrl: string, poolMax?: number) {
+    this.sql = createPgPool(connectionUrl, poolMax);
   }
 
   async close(): Promise<void> {
