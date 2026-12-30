@@ -129,7 +129,7 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
 
 /** Parse Postgres EXPLAIN (ANALYZE, BUFFERS) or SQLite EXPLAIN QUERY PLAN output for table scans & shapes. */
 export function ingestExplainPlan(service: string, sqlQuery: string, planText: string): RedactionReport {
-  const hasSeqScan = /\b(?:Seq Scan|SCAN\s+(?:TABLE\s+)?[A-Za-z_]\w*(?:\s+AS\s+\w+)?)(?!\s+USING\s+INDEX)/i.test(planText);
+  const hasSeqScan = /\b(?:Seq Scan|SCAN[ \t]+(?:TABLE[ \t]+)?(?:[A-Za-z_]\w*\.)?(?!CONSTANT[ \t]+ROW\b|SUBQUERY\b)[A-Za-z_]\w*\b(?![ \t]+(?:(?:AS[ \t]+)?[A-Za-z_]\w*[ \t]+)?USING[ \t]+(?:COVERING[ \t]+)?INDEX))/i.test(planText);
   // Find maximum (rows * loops) across ALL plan nodes (never stop at an outer Limit node!).
   let maxRows = 0;
   const rowRe = /actual time=[\d.]+\.\.[\d.]+\s+rows=(\d+)\s+loops=(\d+)/gi;

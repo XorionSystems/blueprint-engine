@@ -5,6 +5,12 @@
  */
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { detectContractDrift, type DeclaredStaticEdge } from "../../../forge/truth2-traces/drift-detector.ts";
+import { sanitizeRawTraceRecord } from "../../../forge/truth2-traces/sanitizer.ts";
+import { filterOracleFeedback, validateFormalizedClauses, type FormalizedClause } from "../../../forge/truth3-formal/tri-agent.ts";
+import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat, type Tier1Limits, type Tier1Measured, type Tier2Input } from "../../../forge/truth4-physics/physics-runner.ts";
+import { canAutoPromoteR0DigestBump, resolveMaxOfMinFixes, type R0DigestBumpCheck } from "../../grounding/src/policy.ts";
+import { scanAdvisoriesFailClosed, type S1Format } from "../../grounding/src/s1-parsers.ts";
 import { ingestCodebase } from "../../ingest/src/codebase-intake.ts";
 import { ingestGitRepo } from "../../ingest/src/repo-intake.ts";
 import { planImpactedTests } from "../../ingest/src/test-impact.ts";
@@ -15,6 +21,7 @@ import { GovernanceLedger, type ActuationReceipt } from "./kernel.ts";
 
 function readJsonArg(pathOrDash: string): unknown {
   const raw = pathOrDash === "-" ? readFileSync(0, "utf8") : readFileSync(pathOrDash, "utf8");
+  if (Buffer.byteLength(raw, "utf8") > 1024 * 1024) throw new Error("INPUT_TOO_LARGE");
   return JSON.parse(raw);
 }
 
@@ -84,9 +91,80 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
   }
 }
 
+const isPlainObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1;
+const failTruth = (code: string, extra: Record<string, unknown> = {}) => ({ exitCode: 1, output: `FAIL observed: ${stripControlAndBidi(JSON.stringify({ ok: false, code, ...extra }))}` });
+
+async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output: string }> {
+  let kind = "", inputArg = "";
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--kind") kind = argv[++i] ?? "";
+    else if (a === "--input") inputArg = argv[++i] ?? "";
+    else return { exitCode: 2, output: `FAIL observed: unknown flag: ${cleanDetail(a)}` };
+  }
+  if (!inputArg || !["trace", "formal", "physics", "grounding"].includes(kind)) {
+    return { exitCode: 2, output: "FAIL observed: usage: bp-gate check-truth --kind <trace|formal|physics|grounding> --input <FILE|->" };
+  }
+  let doc: Record<string, unknown>;
+  try {
+    const parsed = readJsonArg(inputArg);
+    if (!isPlainObj(parsed)) return failTruth("INVALID_TRUTH_INPUT", { detail: "input must be a JSON object" });
+    doc = parsed;
+  } catch (e) { return failTruth("INVALID_TRUTH_INPUT", { detail: cleanDetail((e as Error).message) }); }
+  try {
+    if (kind === "trace") {
+      if (!Array.isArray(doc.declared_static) || !Array.isArray(doc.raw_records)) return failTruth("INVALID_TRACE_INPUT");
+      if (doc.min_observations !== undefined && (!isPosInt(doc.min_observations) || doc.min_observations > 1000)) return failTruth("INVALID_TRACE_INPUT");
+      if (doc.declared_static.some((d) => !isPlainObj(d) || !isNonEmptyStr(d.edge_kind) || !isNonEmptyStr(d.source_component) || !isNonEmptyStr(d.target_shape))) return failTruth("INVALID_TRACE_INPUT");
+      if (doc.raw_records.some((r) => !isPlainObj(r) || (r.observation_count !== undefined && !isPosInt(r.observation_count)))) return failTruth("INVALID_TRACE_INPUT");
+      let scrubbed = 0, dropped = 0;
+      const edges = doc.raw_records.map((r) => { const s = sanitizeRawTraceRecord(r as Record<string, unknown>); scrubbed += s.scrubbed; dropped += s.droppedFields; return s.edge; });
+      const drift = detectContractDrift(doc.declared_static as DeclaredStaticEdge[], edges, doc.min_observations !== undefined ? { minObservationsForDrift: doc.min_observations as number } : {});
+      const ok = drift.drift_events.length === 0;
+      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, scrubbed, dropped, drift_count: drift.drift_events.length, drift_events: drift.drift_events, cold_static_preserved_count: drift.cold_static_preserved_count }))}` };
+    }
+    if (kind === "formal") {
+      if (!Array.isArray(doc.clauses) || !isPlainObj(doc.spec_files)) return failTruth("INVALID_FORMAL_INPUT");
+      if (doc.oracle !== undefined && (!isPlainObj(doc.oracle) || !isPosInt(doc.oracle.iteration) || !isPosInt(doc.oracle.max_iterations))) return failTruth("INVALID_FORMAL_INPUT");
+      const validated = validateFormalizedClauses(doc.clauses as FormalizedClause[], doc.spec_files as Record<string, string>);
+      const oracle = isPlainObj(doc.oracle) ? filterOracleFeedback(doc.oracle.raw, { iteration: doc.oracle.iteration as number, maxIterations: doc.oracle.max_iterations as number }) : null;
+      const downgraded = validated.filter((c) => c.downgraded || !c.normative_gate_eligible);
+      const oracleClean = !oracle || (oracle.state === "CONTINUE" && (oracle.feedback === null || oracle.feedback.violation_codes.length === 0));
+      const ok = validated.length > 0 && downgraded.length === 0 && oracleClean;
+      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, validated_count: validated.length, downgraded_count: downgraded.length, firewall: oracle }))}` };
+    }
+    if (kind === "physics") {
+      if (doc.perf_stat !== undefined && typeof doc.perf_stat !== "string") return failTruth("INVALID_PHYSICS_INPUT");
+      if (doc.tier1 !== undefined && (!isPlainObj(doc.tier1) || !isPlainObj(doc.tier1.measured) || !isPlainObj(doc.tier1.limits))) return failTruth("INVALID_PHYSICS_INPUT");
+      if (doc.tier2 !== undefined && (!isPlainObj(doc.tier2) || typeof doc.tier2.targetArch !== "string" || !Array.isArray(doc.tier2.baseline) || !Array.isArray(doc.tier2.candidate) || typeof doc.tier2.budget !== "number")) return failTruth("INVALID_PHYSICS_INPUT");
+      const perf = typeof doc.perf_stat === "string" ? parsePerfStat(doc.perf_stat) : null;
+      const t1 = isPlainObj(doc.tier1) ? evaluateTier1Invariants(doc.tier1.measured as unknown as Tier1Measured, doc.tier1.limits as unknown as Tier1Limits) : null;
+      const t2 = isPlainObj(doc.tier2) ? evaluateHardwareBudget(doc.tier2 as unknown as Tier2Input) : null;
+      if (!perf && !t1 && !t2) return failTruth("INVALID_PHYSICS_INPUT");
+      const perfOk = !perf || perf.ipc !== null || Object.values(perf.counters).some((v) => v !== null);
+      const ok = perfOk && (!t1 || t1.status === "PASS") && (!t2 || (t2.status === "PASS" && t2.action === "ALLOW"));
+      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, perf, tier1: t1, tier2: t2 }))}` };
+    }
+    if (doc.r0_check !== undefined && (!isPlainObj(doc.r0_check) || !isNonEmptyStr(doc.r0_check.oldSourceSha) || !isNonEmptyStr(doc.r0_check.newSourceSha) || typeof doc.r0_check.toolchainDigestMatch !== "boolean" || typeof doc.r0_check.lockfileDigestMatch !== "boolean" || typeof doc.r0_check.baseImageDigestMatch !== "boolean" || typeof doc.r0_check.provenanceAttested !== "boolean")) return failTruth("INVALID_GROUNDING_INPUT");
+    if (doc.semver_fix !== undefined && (!isPlainObj(doc.semver_fix) || !isNonEmptyStr(doc.semver_fix.current_version) || !Array.isArray(doc.semver_fix.fixed_versions) || doc.semver_fix.fixed_versions.some((v) => !isNonEmptyStr(v)))) return failTruth("INVALID_GROUNDING_INPUT");
+    if (doc.advisory_scan !== undefined && (!isPlainObj(doc.advisory_scan) || typeof doc.advisory_scan.status !== "number" || typeof doc.advisory_scan.body !== "string" || (doc.advisory_scan.format !== "OSV" && doc.advisory_scan.format !== "GHSA") || !isNonEmptyStr(doc.advisory_scan.current_version))) return failTruth("INVALID_GROUNDING_INPUT");
+    const r0 = isPlainObj(doc.r0_check) ? canAutoPromoteR0DigestBump(doc.r0_check as unknown as R0DigestBumpCheck) : null;
+    const fix = isPlainObj(doc.semver_fix) ? resolveMaxOfMinFixes(doc.semver_fix.current_version as string, doc.semver_fix.fixed_versions as string[]) : null;
+    const scan = isPlainObj(doc.advisory_scan)
+      ? await scanAdvisoriesFailClosed({ fetchUpstream: async () => ({ status: doc.advisory_scan!.status as number, body: doc.advisory_scan!.body as string }), format: doc.advisory_scan.format as S1Format, currentVersion: doc.advisory_scan.current_version as string, targetPackage: isPlainObj(doc.advisory_scan.target_package) ? (doc.advisory_scan.target_package as { ecosystem?: string; name: string }) : undefined })
+      : null;
+    if (!r0 && !fix && !scan) return failTruth("INVALID_GROUNDING_INPUT");
+    const ok = (!r0 || r0.allow) && (!fix || !fix.breakingUpgrade) && (!scan || (scan.ok && scan.httpStatus === 200 && !scan.data?.fix?.breakingUpgrade));
+    return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ok, kind, r0, fix, scan }))}` };
+  } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
+}
+
 export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; output: string }> {
   const cmd = argv[0];
   if (cmd === "test-impact") return runTestImpact(argv);
+  if (cmd === "check-truth") return runCheckTruth(argv);
   let overlayUrl = process.env.BP_OVERLAY_URL ?? "";
   let fileArg = "";
   for (let i = 1; i < argv.length; i++) {

@@ -585,7 +585,7 @@ export class GovernanceLedger {
 // ---------------------------------------------------------------------------
 // 3. Goal Proof Gate (S06-03/06), Calibration CI (S22-02 / S13-06), Directive Conformance (S05-02/12)
 // ---------------------------------------------------------------------------
-const BANNED_SOLE_PROOFS = new Set<ProofClass>(["UNIT", "EXIT_CODE", "HTTP_STATUS"]);
+const STRONG_PROOF_CLASSES = new Set<ProofClass>(["INTEGRATION", "E2E_OUTCOME", "LIVE_TELEMETRY"]);
 
 export interface MilestoneReceipt {
   proof_class: ProofClass;
@@ -596,13 +596,16 @@ export interface MilestoneReceipt {
 }
 
 export function evaluateMilestoneGate(receipts: ReadonlyArray<MilestoneReceipt>): { status: "PASS" | "FAIL" | "UNKNOWN"; reason: string } {
+  const strongAll = receipts.filter((r) => STRONG_PROOF_CLASSES.has(r.proof_class));
+  if (strongAll.some((r) => r.verdict === "FAIL")) return { status: "FAIL", reason: "STRONG_RECEIPT_FAILED" };
+  if (strongAll.some((r) => !r.counter_metric_ok)) return { status: "FAIL", reason: "COUNTER_METRIC_BREACHED" };
   const passing = receipts.filter((r) => r.verdict === "PASS");
   if (passing.length === 0) return { status: "FAIL", reason: "NO_PASSING_RECEIPT" };
-  const strong = passing.filter((r) => !BANNED_SOLE_PROOFS.has(r.proof_class));
+  const strong = strongAll.filter((r) => r.verdict === "PASS");
   if (strong.length === 0) return { status: "FAIL", reason: "BANNED_SOLE_PROOF_CLASS" };
-  if (!strong.some((r) => r.negation_red)) return { status: "FAIL", reason: "MISSING_OUTCOME_NEGATION_PROOF" };
-  if (!strong.every((r) => r.counter_metric_ok)) return { status: "FAIL", reason: "COUNTER_METRIC_BREACHED" };
-  if (!strong.some((r) => r.observed.trim().length > 0)) return { status: "FAIL", reason: "MISSING_OBSERVED_EVIDENCE" };
+  if (!strong.some((r) => r.negation_red && r.observed.trim().length > 0)) {
+    return { status: "FAIL", reason: strong.some((r) => r.negation_red) ? "MISSING_OBSERVED_EVIDENCE" : "MISSING_OUTCOME_NEGATION_PROOF" };
+  }
   return { status: "PASS", reason: "VERIFIED_STRONG_PROOF" };
 }
 
