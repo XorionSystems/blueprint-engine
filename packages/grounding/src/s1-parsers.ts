@@ -127,7 +127,8 @@ export function parseGithubRelease(raw: string | Uint8Array): ParsedRelease {
   let kind: ProvenanceKind | null = null, verified = false;
   if (o.provenance !== undefined && o.provenance !== null) {
     const p = reqObj(o.provenance, "provenance"), k = str(p.type);
-    if (k === "sigstore" || k === "slsa" || k === "gpg") { kind = k; verified = p.verified === true; }
+    // CORE-7 fail-closed: never trust caller-asserted booleans until an Apache-2.0 cryptographic verifier checks the attestation.
+    if (k === "sigstore" || k === "slsa" || k === "gpg") { kind = k; verified = false; }
   }
   return { tag_name: tag, commit_sha: commit, assets, provenance_kind: kind, provenance_verified: verified };
 }

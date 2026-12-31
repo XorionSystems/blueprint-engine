@@ -49,6 +49,19 @@ describe("S1 deterministic parsers", () => {
     expect(r.provenance_kind).toBe("sigstore"); expect(r.provenance_verified).toBe(false);
   });
 
+  test("CORE-7 fail-closed: forged caller boolean verified=true is rejected for sigstore, slsa, and gpg", () => {
+    for (const kind of ["sigstore", "slsa", "gpg"] as const) {
+      const r = parseGithubRelease(JSON.stringify({
+        tag_name: "v1.0.1",
+        commit_sha: SHA,
+        assets: [{ name: "a.tgz", sha256: DIGEST }],
+        provenance: { type: kind, verified: true },
+      }));
+      expect(r.provenance_kind).toBe(kind);
+      expect(r.provenance_verified).toBe(false);
+    }
+  });
+
   test("fail-closed 503 on upstream error, bad status, oversize, bad JSON, bad semver", async () => {
     const run = (fetchUpstream: () => Promise<{ status: number; body: string }>, currentVersion = "1.0.0") => scanAdvisoriesFailClosed({ fetchUpstream, format: "OSV", currentVersion });
     for (const r of [
