@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { checkExternalApiDrift, deployPointerId, detectSemanticPrDrift, evaluateRolloutChoreography, formatCheckRolloutMcpResult, isCompatible, makeDeployPointerNode, readDeployPointer, rolloutFromSpecs, upsertDeployPointer, type BoundarySpec, type CompatResult, type ConsumerContract, type Field } from "../packages/forge/truth1-static/boundary-compat.ts";
 import { graduateBugfixContract, inferShadowContracts } from "../packages/ingest/src/shadow-contracts.ts";
-import { evaluateContractPacks, formatCheckPacksMcpResult, formatPrContractDiff, listContractPacks, selectSpeedGear } from "../packages/governance/src/contract-packs.ts";
+import { evaluateContractPacks, hasLeadingUseClient, formatCheckPacksMcpResult, formatPrContractDiff, listContractPacks, selectSpeedGear } from "../packages/governance/src/contract-packs.ts";
 import { runBpGateCli } from "../packages/governance/src/bp-gate-cli.ts";
 
 const spec = (kind: BoundarySpec["kind"], fields: Record<string, Field>, migration?: string[]): BoundarySpec => ({ id: kind === "sql" ? "db:core/public.invoices" : kind === "event" ? "event:bus/orders.created" : kind === "env" ? "env:api/DB_URL" : "http:api/GET/x", kind, fields, ...(migration ? { migration } : {}) });
@@ -112,25 +112,35 @@ describe("External API drift radar", () => {
 const C1 = "c".repeat(40), A = "a".repeat(64), B = "b".repeat(64);
 describe("rollout choreography", () => {
   const v = (i: Parameters<typeof evaluateRolloutChoreography>[0]) => evaluateRolloutChoreography(i).verdict;
+  const D = (a: CompatResult, b: CompatResult = ok()) => ({ dbNew_appLive: a, dbLive_appNew: b });
+  const P = (a: CompatResult, b: CompatResult = ok()) => ({ pNew_cLive: a, pLive_cNew: b });
   test("all verdicts", () => {
     expect(v({})).toBe("UNKNOWN");
-    expect(v({ pNew_cLive: ok(), dbNew_appLive: ok() })).toBe("SAFE_ANY_ORDER");
-    expect(v({ dbNew_appLive: bad() })).toBe("DEPLOY_APP_FIRST_THEN_MIGRATE");
-    expect(v({ dbLive_appNew: bad() })).toBe("MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP");
-    expect(v({ dbNew_appLive: bad(), dbLive_appNew: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
-    expect(v({ dbNew_appLive: bad(true), dbLive_appNew: ok() })).toBe("ROLLBACK_UNSAFE");
-    expect(v({ dbNew_appLive: bad(true), dbLive_appNew: bad(), pNew_cLive: bad() })).toBe("ROLLBACK_UNSAFE");
-    expect(v({ pNew_cLive: bad() })).toBe("DEPLOY_CONSUMER_FIRST");
-    expect(v({ pLive_cNew: bad() })).toBe("DEPLOY_PRODUCER_FIRST");
-    expect(v({ pNew_cLive: bad(), pLive_cNew: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
+    expect(v({ ...P(ok()), ...D(ok()) })).toBe("SAFE_ANY_ORDER");
+    expect(v(D(bad()))).toBe("DEPLOY_APP_FIRST_THEN_MIGRATE");
+    expect(v(D(ok(), bad()))).toBe("MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP");
+    expect(v(D(bad(), bad()))).toBe("EXPAND_CONTRACT_REQUIRED");
+    expect(v(D(bad(true), ok()))).toBe("ROLLBACK_UNSAFE");
+    expect(v({ ...D(bad(true), bad()), ...P(bad()) })).toBe("ROLLBACK_UNSAFE");
+    expect(v(P(bad()))).toBe("DEPLOY_CONSUMER_FIRST");
+    expect(v(P(ok(), bad()))).toBe("DEPLOY_PRODUCER_FIRST");
+    expect(v(P(bad(), bad()))).toBe("EXPAND_CONTRACT_REQUIRED");
+  });
+  test("P1-A: half-axis fails closed; PROTOBUF_TAG_CHANGED is non-orderable", () => {
+    expect(v({ dbNew_appLive: bad() })).toBe("UNKNOWN");
+    expect(v({ dbLive_appNew: ok() })).toBe("UNKNOWN");
+    expect(v({ pNew_cLive: bad() })).toBe("UNKNOWN");
+    expect(v({ ...D(ok()), pLive_cNew: ok() })).toBe("UNKNOWN");
+    const tag: CompatResult = { ...bad(), code: "PROTOBUF_TAG_CHANGED" };
+    expect(v(P(tag))).toBe("EXPAND_CONTRACT_REQUIRED");
   });
   test("P1-1/3/4: destroys on ANY pair, service conflicts, unsafe migrations never exit 0", () => {
-    expect(v({ dbLive_appNew: bad(true) })).toBe("ROLLBACK_UNSAFE");
-    expect(v({ pNew_cLive: bad(true) })).toBe("ROLLBACK_UNSAFE");
-    expect(v({ dbNew_appLive: bad(), pNew_cLive: bad(), pLive_cNew: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
-    expect(v({ dbNew_appLive: bad(), pNew_cLive: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
+    expect(v(D(ok(), bad(true)))).toBe("ROLLBACK_UNSAFE");
+    expect(v(P(bad(true)))).toBe("ROLLBACK_UNSAFE");
+    expect(v({ ...D(bad()), ...P(bad(), bad()) })).toBe("EXPAND_CONTRACT_REQUIRED");
+    expect(v({ ...D(bad()), ...P(bad()) })).toBe("EXPAND_CONTRACT_REQUIRED");
     const unsafe: CompatResult = { ...bad(), code: "UNSAFE_MIGRATION" };
-    expect(v({ dbNew_appLive: unsafe })).toBe("EXPAND_CONTRACT_REQUIRED");
+    expect(v(D(unsafe))).toBe("EXPAND_CONTRACT_REQUIRED");
   });
   test("P1-5: empty / typo / unknown kind fail closed", async () => {
     expect(rolloutFromSpecs({}).verdict).toBe("UNKNOWN");
@@ -138,15 +148,18 @@ describe("rollout choreography", () => {
     const pair = { old: spec("sql", {}), new: spec("sql", {}), consumer: reader({}) };
     expect(rolloutFromSpecs({ dbNew_appLlive: pair }).verdict).toBe("UNKNOWN");
     expect(rolloutFromSpecs({ dbNew_appLive: { ...pair, new: { ...pair.new, kind: "nope" } } }).verdict).toBe("UNKNOWN");
-    expect(rolloutFromSpecs({ dbNew_appLive: pair }).verdict).toBe("SAFE_ANY_ORDER");
+    expect(rolloutFromSpecs({ dbNew_appLive: pair, dbLive_appNew: pair }).verdict).toBe("SAFE_ANY_ORDER");
+    const bm = (m: unknown, f: Record<string, unknown> = {}) => rolloutFromSpecs({ dbNew_appLive: { ...pair, new: { ...pair.new, migration: m, fields: f } }, dbLive_appNew: pair }).verdict;
+    expect(bm("ALTER TABLE t DROP x")).toBe("UNKNOWN");
+    expect(bm(["ok;"], { a: { type: "text", direction: "Request" } })).toBe("UNKNOWN");
     const path = `/tmp/eng5-typo-${process.pid}.json`;
     await Bun.write(path, JSON.stringify({ dbNew_appLlive: pair }));
     expect((await runBpGateCli(["check-rollout", "--input", path])).exitCode).toBe(1);
   });
   test("P1-1: destroys_live_data via dbLive_appNew and pNew_cLive specs", () => {
     const o = spec("sql", { s: { type: "text" } }), n = spec("sql", {});
-    expect(rolloutFromSpecs({ dbLive_appNew: { old: o, new: n, consumer: reader({ s: {} }) } }).verdict).toBe("ROLLBACK_UNSAFE");
-    expect(rolloutFromSpecs({ pNew_cLive: { old: o, new: n, consumer: reader({}) } }).verdict).toBe("ROLLBACK_UNSAFE");
+    expect(rolloutFromSpecs({ dbLive_appNew: { old: o, new: n, consumer: reader({ s: {} }) }, dbNew_appLive: { old: o, new: o, consumer: reader({}) } }).verdict).toBe("ROLLBACK_UNSAFE");
+    expect(rolloutFromSpecs({ pNew_cLive: { old: o, new: n, consumer: reader({}) }, pLive_cNew: { old: o, new: o, consumer: reader({}) } }).verdict).toBe("ROLLBACK_UNSAFE");
   });
   test("pointer round-trip via duck-typed store, zero tables", async () => {
     const seen: any[] = [];
@@ -159,7 +172,7 @@ describe("rollout choreography", () => {
     expect(() => makeDeployPointerNode("prod", "api", { git_commit_sha: "abc", boundary_contract_shas: [] })).toThrow();
   });
   test("MCP result <2KB, _prefix first, 4 booleans", () => {
-    const r = evaluateRolloutChoreography({ dbNew_appLive: { ...bad(true), witness: "x".repeat(900) } });
+    const r = evaluateRolloutChoreography({ dbNew_appLive: { ...bad(true), witness: "x".repeat(900) }, dbLive_appNew: ok() });
     const m = formatCheckRolloutMcpResult({ ...r, witnesses: Array(10).fill("y".repeat(900)) });
     expect(Object.keys(m.structuredContent)[0]).toBe("_prefix");
     expect(Buffer.byteLength(m.content[0]!.text, "utf8")).toBeLessThanOrEqual(2048);
@@ -171,7 +184,7 @@ describe("rollout choreography", () => {
   test("bp-gate check-rollout end-to-end", async () => {
     const o = spec("sql", { s: { type: "text" } }), n = spec("sql", {});
     const path = `/tmp/eng5-rollout-${process.pid}.json`;
-    await Bun.write(path, JSON.stringify({ dbNew_appLive: { old: o, new: n, consumer: reader({ s: {} }) } }));
+    await Bun.write(path, JSON.stringify({ dbNew_appLive: { old: o, new: n, consumer: reader({ s: {} }) }, dbLive_appNew: { old: o, new: o, consumer: reader({}) } }));
     const r = await runBpGateCli(["check-rollout", "--input", path]);
     expect(r.exitCode).toBe(1);
     expect(r.output).toContain("ROLLBACK_UNSAFE");
@@ -304,5 +317,26 @@ describe("PR contract diff + gears", () => {
     expect(selectSpeedGear(["README.md"])).toBe("gear1_inner");
     expect(selectSpeedGear(["src/a.ts"])).toBe("gear2_pr");
     expect(selectSpeedGear(["migrations/001.sql"])).toBe("gear3_risk");
+  });
+});
+
+describe("ENG-5-c R2 P1-B/D/E", () => {
+  const o = spec("sql", { status: { type: "text", nullable: true } });
+  const run = (m: string[]) => isCompatible(o, spec("sql", o.fields, m), reader({}));
+  test("P1-B: comments stripped, broad destructive DDL", () => {
+    for (const m of ["-- migrate:up\nDROP TABLE invoices;", "/* hdr */ ALTER TABLE t DROP COLUMN [x];", "DROP TYPE status_enum CASCADE;"]) expect(run([m]).destroys_live_data).toBe(true);
+  });
+  test("P1-D: required transitions on existing fields", () => {
+    const f = (dir: "request" | "response", a: boolean, b: boolean) => isCompatible(spec("http", { x: { type: "text", direction: dir, required: a } }), spec("http", { x: { type: "text", direction: dir, required: b } }), reader({ x: {} }));
+    expect(f("request", false, true).code).toBe("BREAKING_CUTOVER");
+    expect(f("response", true, false).code).toBe("BREAKING_CUTOVER");
+    expect(f("request", true, false).ok).toBe(true);
+  });
+  test("P1-E: linear use-client scanner", () => {
+    const t = performance.now();
+    expect(hasLeadingUseClient("/".repeat(1000) + "\nconst x = 1;")).toBe(false);
+    expect(hasLeadingUseClient("/**/".repeat(500) + "const x = 1;")).toBe(false);
+    expect(performance.now() - t).toBeLessThan(20);
+    expect(hasLeadingUseClient("// c\n/* d */ 'use client'")).toBe(true);
   });
 });

@@ -41,15 +41,26 @@ const SEM_STRICT: (keyof Semantic)[] = ["idempotency_key", "tenant_isolation"];
 const SEM_ANY: (keyof Semantic)[] = ["unit", "tz", "auth_scope", "ordering", "side_effect"];
 
 // ---- migration scan ----
-const DROP_COLUMN_RE = /\bDROP\s+(?:COLUMN\s+)?(?:IF EXISTS\s+)?(?!(?:CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION|TABLE|SCHEMA|INDEX|VIEW|TRIGGER|COLUMN)\b)([\w.]+)/gi;
+const DROP_COLUMN_RE = /\bDROP\s+(?:COLUMN\s+)?(?:IF EXISTS\s+)?(?!(?:CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION|TABLE|SCHEMA|INDEX|VIEW|TRIGGER|COLUMN)\b)\[?([\w.]+)/gi;
+/** Linear comment stripper (line and block comments) run before statement splitting. */
+function stripSqlComments(src: string): string {
+  let out = "", i = 0;
+  while (i < src.length) {
+    if (src.startsWith("--", i)) { const e = src.indexOf("\n", i); i = e < 0 ? src.length : e; }
+    else if (src.startsWith("/*", i)) { const e = src.indexOf("*/", i + 2); out += " "; i = e < 0 ? src.length : e + 2; }
+    else out += src[i++];
+  }
+  return out;
+}
+const DESTRUCTIVE_RE = /\b(?:DROP (?:TABLE|SCHEMA|DATABASE|TYPE|MATERIALIZED VIEW|OWNED)|TRUNCATE|DELETE FROM)\b/i;
 function scanMigration(stmts: string[], reads: ConsumerContract["reads"], id: string, reader: string): { bad?: string; destroys: boolean } {
   let destroys = false, bad: string | undefined;
   const readsColumn = (name: string) => Object.keys(reads).some((r) => r.toLowerCase() === name.toLowerCase());
-  for (const raw of stmts) for (const part of raw.split(";")) {
+  for (const raw of stmts) for (const part of stripSqlComments(raw).split(";")) {
     const s = part.replace(/["`]/g, "").replace(/\s+/g, " ").trim();
     if (!s) continue;
     // Dropping/truncating live data blocks rollback regardless of who reads it.
-    if (/^(DROP (TABLE|SCHEMA)\b|TRUNCATE\b|DELETE FROM\b)/i.test(s)) destroys = true;
+    if (DESTRUCTIVE_RE.test(s)) destroys = true;
     if (/^ALTER TABLE\b/i.test(s)) for (const m of s.matchAll(DROP_COLUMN_RE)) {
       destroys = true;
       const col = m[1]!.split(".").pop()!;
@@ -100,6 +111,8 @@ function diff(kind: BoundaryKind, id: string, o: Record<string, Field>, n: Recor
       continue;
     }
     const dir = dirOf(nf) ?? dirOf(of);
+    if (dir === "request" && of.required === false && nf.required === true) fail("BREAKING_CUTOVER", `${c.reader} writes ${id}.${name}; request field optional -> required`);
+    if (dir === "response" && of.required === true && nf.required === false) fail("BREAKING_CUTOVER", `${c.reader} reads ${id}.${name}; response field may now be omitted`);
     if (!reads[name] && !of.sem && dir !== "request") continue;
     if (narrows(of.type, nf.type) || (base(of.type) !== base(nf.type) && !narrows(nf.type, of.type))) fail("BREAKING", `${rd(name)}; type ${of.type} -> ${nf.type}`);
     else if (dir !== "request" && !!nf.nullable && !of.nullable && !reads[name]?.nullable) fail("BREAKING", `${rd(name)}; migration drops NOT NULL (now nullable)`);
@@ -178,11 +191,12 @@ const unknownRollout = (witness: string): RolloutResult => ({ verdict: "UNKNOWN"
 
 export function evaluateRolloutChoreography(i: RolloutInput): RolloutResult {
   if (!PAIRS.some((k) => i[k])) return unknownRollout("no rollout pairs evaluated");
+  if (Boolean(i.dbNew_appLive) !== Boolean(i.dbLive_appNew) || Boolean(i.pNew_cLive) !== Boolean(i.pLive_cNew)) return unknownRollout("incomplete axis: both pairs of an active axis are required");
   const ok = (k: (typeof PAIRS)[number]) => i[k]?.ok !== false;
   const [p1, p2, d3, d4] = PAIRS.map(ok) as [boolean, boolean, boolean, boolean];
   const destroys = PAIRS.some((k) => i[k]?.destroys_live_data === true);
   // Deploy order cannot fix a table-locking or validation-failing migration.
-  const unsafeMigration = PAIRS.some((k) => i[k]?.ok === false && i[k]?.code === "UNSAFE_MIGRATION");
+  const unsafeMigration = PAIRS.some((k) => i[k]?.ok === false && (i[k]?.code === "UNSAFE_MIGRATION" || i[k]?.code === "PROTOBUF_TAG_CHANGED"));
   const dbFails = !d3 || !d4, serviceFails = !p1 || !p2;
   let verdict: RolloutVerdict;
   if (destroys) verdict = "ROLLBACK_UNSAFE";
@@ -219,7 +233,10 @@ export function formatCheckRolloutMcpResult(r: RolloutResult) {
 
 export type RolloutSpecs = Partial<Record<(typeof PAIRS)[number], { old: BoundarySpec; new: BoundarySpec; consumer: ConsumerContract }>>;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isSpec = (v: unknown): v is BoundarySpec => isObj(v) && typeof v.id === "string" && isObj(v.fields) && (BOUNDARY_KINDS as readonly unknown[]).includes(v.kind);
+const isField = (f: unknown): boolean => isObj(f) && (f.nullable === undefined || typeof f.nullable === "boolean") && (f.required === undefined || typeof f.required === "boolean")
+  && (f.direction === undefined || f.direction === "request" || f.direction === "response") && (f.role === undefined || f.role === "input" || f.role === "output");
+const isSpec = (v: unknown): v is BoundarySpec => isObj(v) && typeof v.id === "string" && isObj(v.fields) && (BOUNDARY_KINDS as readonly unknown[]).includes(v.kind)
+  && (v.migration === undefined || (Array.isArray(v.migration) && v.migration.every((x) => typeof x === "string"))) && Object.values(v.fields).every(isField);
 const isConsumer = (v: unknown): v is ConsumerContract => isObj(v) && typeof v.reader === "string" && isObj(v.reads);
 /** Fails closed (verdict UNKNOWN) on non-objects, empty input, unknown pair keys, unknown kinds or malformed specs. */
 export function rolloutFromSpecs(s: unknown): RolloutResult {

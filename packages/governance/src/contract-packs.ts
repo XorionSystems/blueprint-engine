@@ -4,7 +4,17 @@ import { cleanMcpText, fitMcpBytes } from "../../forge/truth1-static/boundary-co
 export interface PackFile { path: string; text: string }
 export interface PackFinding { pack: string; rule: string; path: string; witness: string }
 interface Pack { id: string; version: string; rules: { rule: string; test: (f: PackFile) => string | null }[] }
-const USE_CLIENT = /^(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*["']use client["']/;
+/** O(n) scanner: skips whitespace, line and block comments, then checks for the directive. */
+export function hasLeadingUseClient(src: string): boolean {
+  let i = 0;
+  for (;;) {
+    while (i < src.length && /\s/.test(src[i]!)) i++;
+    if (src.startsWith("//", i)) { const e = src.indexOf("\n", i); if (e < 0) return false; i = e; }
+    else if (src.startsWith("/*", i)) { const e = src.indexOf("*/", i + 2); if (e < 0) return false; i = e + 2; }
+    else break;
+  }
+  return src.startsWith('"use client"', i) || src.startsWith("'use client'", i);
+}
 const m = (re: RegExp, w: string) => (f: PackFile) => { const x = re.exec(f.text); return x ? `${f.path}: ${w} (${x[0].slice(0, 40)})` : null; };
 const lack = (when: RegExp, need: RegExp, w: string) => (f: PackFile) => (when.test(f.text) && !need.test(f.text) ? `${f.path}: ${w}` : null);
 export const PACK_REGISTRY: Pack[] = [
@@ -12,7 +22,7 @@ export const PACK_REGISTRY: Pack[] = [
   { id: "sqlite-wal-fk", version: "1.0.0", rules: [{ rule: "fk-pragma", test: lack(/sqlite|new Database\(/i, /foreign_keys\s*=\s*(ON|1)/i, "SQLite opened without PRAGMA foreign_keys=ON") }, { rule: "wal", test: lack(/new Database\(/, /journal_mode\s*=\s*WAL/i, "SQLite without WAL") }] },
   { id: "stripe-webhook-idempotency", version: "1.0.0", rules: [{ rule: "verify-signature", test: lack(/stripe/i, /constructEvent|verifyHeader/, "webhook without signature verification") }, { rule: "dedupe-event-id", test: lack(/stripe[\s\S]*webhook|webhook[\s\S]*stripe/i, /event\.id|processed_events|idempotency/i, "webhook handler without event.id dedupe") }] },
   { id: "aws-iam-ddb-eb", version: "1.0.0", rules: [{ rule: "iam-wildcard", test: m(/["']?(?:Action|Resource)["']?\s*:\s*\[?\s*["'](?:\*|[a-z0-9-]+:\*)["']/i, "IAM wildcard") }, { rule: "putevents-failed", test: lack(/PutEvents/, /FailedEntryCount/, "EventBridge PutEvents without FailedEntryCount check") }] },
-  { id: "react-next-boundary", version: "1.0.0", rules: [{ rule: "client-server-leak", test: (f) => (USE_CLIENT.test(f.text) && /server-only|process\.env\.(?!NEXT_PUBLIC_|NODE_ENV\b)\w+|from ["'](node:)?fs["']/.test(f.text) ? `${f.path}: "use client" module touches server-only code/env` : null) }] },
+  { id: "react-next-boundary", version: "1.0.0", rules: [{ rule: "client-server-leak", test: (f) => (hasLeadingUseClient(f.text) && /server-only|process\.env\.(?!NEXT_PUBLIC_|NODE_ENV\b)\w+|from ["'](node:)?fs["']/.test(f.text) ? `${f.path}: "use client" module touches server-only code/env` : null) }] },
   { id: "cpp23-abi-spsc", version: "1.0.0", rules: [{ rule: "abi-std-types", test: m(/extern\s+"C"(?:\s*\{[^}]*|[^;{]*)\bstd::(?:string|vector|map)/, "std type across extern C ABI") }, { rule: "spsc-false-sharing", test: lack(/\bSPSC\b|spsc/i, /alignas\(/, "SPSC indices without alignas cache-line padding") }] },
 ];
 export const listContractPacks = () => PACK_REGISTRY.map((p) => ({ id: `${p.id}@${p.version}`, rules: p.rules.map((r) => r.rule) }));
