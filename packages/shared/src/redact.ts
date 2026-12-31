@@ -31,10 +31,10 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, Kind]> = [
   // Capitalised Bearer/BEARER: any >=16-char token; other cases need a digit/symbol (keeps prose like "bearer responsibilities" intact).
   [/(?<![A-Za-z0-9])["']?authorization["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|(?:[A-Za-z][A-Za-z0-9_-]{0,20}[ \t]+)?(?:[A-Za-z_]{1,16}\s*=\s*)?(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\s,;'"}\]]+))/gi, "SECRET"],
   [/\b(?:Bearer|BEARER)[ \t]+[A-Za-z0-9._~+/=%-]{16,}|\b[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+(?=[A-Za-z0-9._~+/=%-]{0,127}[0-9_~+/=%])[A-Za-z0-9._~+/=%-]{6,}/g, "SECRET"],
-  [/\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9+/]{0,127}[A-Z0-9])[A-Za-z0-9+/]{8,}={0,2}/g, "SECRET"],
+  [/\bBasic[ \t]+[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])/gi, "SECRET"],
   [/(?<![A-Za-z0-9])["']?(?:set-)?cookie["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\r\n]*)/gi, "SECRET"],
   // Bare provider prefixes: no `key=` needed. Digit lookahead keeps identifiers like hf_AutoModelForCausalLM / npm_config_registry_url intact.
-  [/(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|bp_[a-z]+_[A-Za-z0-9_-]{12,}|(?:hf|npm|gsk|xai|exa)_(?=[\w-]{0,63}\d)[\w-]{16,}|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-]))/g, "SECRET"],
+  [/(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|bp_(?:api|tok|git|mcp|ci|live|test)_[A-Za-z0-9_-]{12,}|(?:hf|npm|gsk|xai|exa)_(?=[\w-]{0,63}\d)[\w-]{16,}|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-]))/g, "SECRET"],
   [/<\/?(?:tool_call|tool_use|tool_result|function_calls?|system)>|<\|(?:im_start|im_end|system|endoftext|assistant|user)\|>|\[\/?INST\]|<<\/?SYS>>/gi, "INJECTION"],
 ];
 // name[:=]value; explicit type annotations (`password: string`, `apiKey?: number`) and clean identifier calls (`getToken()`, `validateKey(x)`) are code, not secrets.

@@ -300,6 +300,21 @@ describe("ENG-3 R1 critic regressions", () => {
     expect(sanitizeUntrustedText("x".repeat(40_000)).text.length).toBe(40_000);
     expect(() => new PgProvisionalHoldStore({} as never, { actorSecret: "" })).toThrow("INVALID_ACTOR_SECRET");
   });
+  test("R2 closures: ttl cap, same-shape partial coverage, dotted otp, fixed-only pagination, redact FPs", async () => {
+    const claim = (over: Record<string, unknown> = {}) => ({ tier: "T1_PROVEN_S1_EXTERNAL", state: "PROVEN", kind: "cve", issued_at_ms: 1_000_000, bound_shas: { commit_sha: "a".repeat(40), lockfile_sha: "b".repeat(64) }, ...over }) as DecayClaim;
+    const shas = { commit_sha: "a".repeat(40), lockfile_sha: "b".repeat(64) };
+    expect(evaluateClaimDecay(claim({ ttl_ms: Number.MAX_SAFE_INTEGER }), 1_000_001 + DEFAULT_CLAIM_DECAY_MS.cve!, shas)).toMatchObject({ state: "STALE", may_clear_block: false });
+    expect(evaluateClaimDecay(claim({ ttl_ms: -5 }), 1_001_000, shas)).toMatchObject({ state: "STALE" });
+    const sh = "SELECT * FROM invoices JOIN users";
+    const o = { edge_kind: "SQL_QUERY" as const, source_component: "svc", target_shape: sh, operation: "SELECT", status_class: "OK" as const, observation_count: 3, precision_tier: "RUNTIME_TRACE_VERIFIED" as const, metadata_shape: {}, boundary_ids: ["db:core/public.invoices", "db:core/public.users"] };
+    const r = detectContractDrift([{ edge_kind: "SQL_QUERY", source_component: "svc", target_shape: sh, boundary_id: "db:core/public.invoices" }], [o]);
+    expect(r.drift_events.some((e) => e.kind === "RUNTIME_ONLY_SQL_SEAM" && e.detail.includes("db:core/public.users"))).toBe(true);
+    const { inferObservedFields } = await import("../packages/forge/truth2-traces/sanitizer.ts");
+    expect(JSON.stringify(inferObservedFields({ otp: { value: "ALPHA_BETA" } }))).not.toContain("ALPHA_BETA");
+    const ev = JSON.stringify({ id: "OSV-2", affected: [{ package: { ecosystem: "npm", name: "p" }, ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "1.2.3" }] }] }] });
+    expect(() => parseOsv(JSON.stringify({ vulns: [JSON.parse(ev)], next_page_token: "t" }))).toThrow("next_page_token");
+    for (const s of ["basic Configuration", "bp_profile_loader_config"]) expect(sanitizeUntrustedText(s).text).toBe(s);
+  });
   test("drift: partial boundary coverage + http prefix + windowMs", () => {
     const obs = { edge_kind: "SQL_QUERY" as const, source_component: "svc", target_shape: "q", operation: "SELECT", status_class: "OK" as const, observation_count: 3, precision_tier: "RUNTIME_TRACE_VERIFIED" as const, metadata_shape: {}, boundary_ids: ["db:core/public.invoices", "db:core/public.users"] };
     const r = detectContractDrift([{ edge_kind: "SQL_QUERY", source_component: "svc", target_shape: "x", boundary_id: "db:core/public.invoices" }], [obs]);

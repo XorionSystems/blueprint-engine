@@ -33,7 +33,7 @@ export function inferObservedFields(body: unknown): Record<string, ObservedField
       if (!FIELD_NAME.test(k) || scrubLiteral(k).scrubbed) continue;
       const name = prefix + k, f: ObservedField = { type: null, nullable: val === null };
       if (val !== null) f.type = Array.isArray(val) ? "array" : typeof val;
-      if (typeof val === "string") { if (!SENSITIVE_FIELD.test(k) && ENUM_LIKE.test(val) && !scrubLiteral(val).scrubbed) f.enum_values = [val]; else f.non_enum_string = true; }
+      if (typeof val === "string") { if (!SENSITIVE_FIELD.test(name) && ENUM_LIKE.test(val) && !scrubLiteral(val).scrubbed) f.enum_values = [val]; else f.non_enum_string = true; }
       out[name] = f;
       if (depth < 2 && val && typeof val === "object") walk(val, `${name}.`, depth + 1);
     }

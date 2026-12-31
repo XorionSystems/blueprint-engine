@@ -154,7 +154,8 @@ export function evaluateClaimDecay(claim: DecayClaim, nowUtcMs: number, currentB
   if (claim.tier === "T4_UNTRUSTED_S2") return out("REJECTED", "T4_UNTRUSTED_S2_CANNOT_PROVE_OR_CLEAR_BLOCK");
   if (!canTierProve(claim.tier)) return out("ASSUMED", "TIER_CANNOT_BE_PROVEN");
   if (claim.state !== "PROVEN") return out(claim.state === "ASSUMED" ? "ASSUMED" : "STALE", "NOT_PROVEN_INPUT");
-  const ttl = claim.ttl_ms ?? DEFAULT_CLAIM_DECAY_MS[claim.kind ?? ""], reasons: string[] = [];
+  const def = DEFAULT_CLAIM_DECAY_MS[claim.kind ?? ""], reasons: string[] = [];
+  const own = claim.ttl_ms, ttl = own !== undefined ? (typeof own === "number" && Number.isFinite(own) && own > 0 && def !== undefined ? Math.min(own, def) : undefined) : def;
   if (![nowUtcMs, claim.issued_at_ms].every((n) => Number.isFinite(n) && n >= 0)) reasons.push("BAD_TIMESTAMP");
   else if (!(typeof ttl === "number" && Number.isFinite(ttl) && ttl > 0)) reasons.push("TTL_MISSING");
   else if (claim.issued_at_ms > nowUtcMs) reasons.push("ISSUED_IN_FUTURE");

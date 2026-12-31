@@ -96,10 +96,10 @@ export function detectContractDrift(
   }
 
   // 1b. Partial coverage: every observed boundary id on a matched edge must itself be declared; uncovered ids are runtime-only drift.
-  const declaredIds = [...staticMap.values()].flatMap((s) => (s.boundary_id ? [s.boundary_id] : []));
-  for (const k of matchedKeys) {
+  for (const k of new Set([...matchedKeys, ...[...dynamicAgg.keys()].filter((x) => staticMap.has(x))])) {
     const d = dynamicAgg.get(k)!;
     if (d.edge_kind === "SANITIZER_FINDING") continue;
+    const declaredIds = [...staticMap.values()].filter((s) => s.boundary_id && (s.source_component === d.source_component || (d.boundary_ids ?? []).some((i) => covers(s.boundary_id!, i)))).map((s) => s.boundary_id!);
     for (const id of d.boundary_ids ?? []) {
       if (declaredIds.some((decl) => covers(decl, id))) continue;
       union_edges.push({ edge_kind: d.edge_kind, source_component: d.source_component, target_shape: d.target_shape, observation_count: d.observation_count, boundary_id: id, status: "RUNTIME_ONLY" });
