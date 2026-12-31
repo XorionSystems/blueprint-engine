@@ -5,18 +5,42 @@
 import { clipUntrusted, scrubLiteral } from "../../shared/src/redact.ts";
 export { scrubLiteral };
 
-export type TraceEdgeKind = "HTTP_CALL" | "SQL_QUERY" | "SYSCALL_IO" | "SYSCALL_NET" | "DLOPEN_LOAD" | "FUNCTION_CALL" | "SANITIZER_FINDING";
+export type TraceEdgeKind = "HTTP_CALL" | "SQL_QUERY" | "SYSCALL_IO" | "SYSCALL_NET" | "DLOPEN_LOAD" | "FUNCTION_CALL" | "SANITIZER_FINDING" | "EXEC" | "SECRET_ACCESS" | "PRIV_ESC";
+/** Value-free field shape inferred from an observed payload; enum witnesses are limited to enum-like constants (never free text). */
+export interface ObservedField { type: string | null; nullable: boolean; enum_values?: string[]; non_enum_string?: boolean; }
 export interface SanitizedTraceEdge {
   edge_kind: TraceEdgeKind; source_component: string; target_shape: string; operation: string;
   status_class: "OK" | "ERROR" | "TIMEOUT"; observation_count: number;
   precision_tier: "RUNTIME_TRACE_VERIFIED"; metadata_shape: Record<string, string | number | boolean>;
+  /** Canonical boundary IDs (`packages/shared/src/boundary-id.ts`) this observation maps to. */
+  boundary_ids?: string[]; observed_fields?: Record<string, ObservedField>; observed_at_ms?: number;
 }
 export interface RedactionReport {
   edges: SanitizedTraceEdge[]; dropped_fields_count: number; secret_patterns_scrubbed: number; truncated: number;
 }
 export const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
-  "HTTP_CALL", "SQL_QUERY", "SYSCALL_IO", "SYSCALL_NET", "DLOPEN_LOAD", "FUNCTION_CALL", "SANITIZER_FINDING",
+  "HTTP_CALL", "SQL_QUERY", "SYSCALL_IO", "SYSCALL_NET", "DLOPEN_LOAD", "FUNCTION_CALL", "SANITIZER_FINDING", "EXEC", "SECRET_ACCESS", "PRIV_ESC",
 ]);
+
+const ENUM_LIKE = /^[A-Z][A-Z0-9_]{1,39}$/, FIELD_NAME = /^[A-Za-z_][\w-]{0,63}$/;
+/** Infers `{field: {type, nullable, enum_values?}}` (<= 64 fields, depth 2, dotted names) from a JSON payload without retaining values other than enum-like constants. */
+export function inferObservedFields(body: unknown): Record<string, ObservedField> {
+  const out: Record<string, ObservedField> = {};
+  const walk = (v: unknown, prefix: string, depth: number) => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return;
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (Object.keys(out).length >= 64) return;
+      if (!FIELD_NAME.test(k) || scrubLiteral(k).scrubbed) continue;
+      const name = prefix + k, f: ObservedField = { type: null, nullable: val === null };
+      if (val !== null) f.type = Array.isArray(val) ? "array" : typeof val;
+      if (typeof val === "string") { if (ENUM_LIKE.test(val) && !scrubLiteral(val).scrubbed) f.enum_values = [val]; else f.non_enum_string = true; }
+      out[name] = f;
+      if (depth < 2 && val && typeof val === "object") walk(val, `${name}.`, depth + 1);
+    }
+  };
+  walk(body, "", 1);
+  return out;
+}
 
 /** Normalize dynamic URLs/paths to structural route shapes (strips query strings, UUIDs, numeric IDs). */
 export function normalizeTargetShape(raw: string): { shape: string; scrubbed: number; truncated: number } {

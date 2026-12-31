@@ -52,10 +52,10 @@ describe("Truth 2 Adapters + Static-vs-Dynamic CONTRACT_DRIFT Detector", () => {
     const kinds = drift.drift_events.map((d) => d.kind);
     for (const k of ["RUNTIME_ONLY_DLOPEN", "RUNTIME_ONLY_SQL_SEAM", "RUNTIME_ONLY_OUTBOUND_SOCKET", "RUNTIME_SANITIZER_VIOLATION"]) expect(kinds).toContain(k);
   });
-  test("suppresses single-occurrence transient HTTP noise (< 10% false positive rate on clean corpus)", () => {
-    const declared = Array.from({ length: 20 }, (_, i) => ({ edge_kind: "HTTP_CALL" as const, source_component: "api", target_shape: `/v1/resource/${i}` }));
+  test("suppresses single-occurrence transient non-security noise (HTTP is security-critical: threshold 1) (< 10% false positive rate on clean corpus)", () => {
+    const declared = Array.from({ length: 20 }, (_, i) => ({ edge_kind: "FUNCTION_CALL" as const, source_component: "api", target_shape: `/v1/resource/${i}` }));
     const mkObs = (target_shape: string, observation_count: number) => ({
-      edge_kind: "HTTP_CALL" as const, source_component: "api", target_shape, operation: "GET",
+      edge_kind: "FUNCTION_CALL" as const, source_component: "api", target_shape, operation: "GET",
       status_class: "OK" as const, observation_count, precision_tier: "RUNTIME_TRACE_VERIFIED" as const, metadata_shape: {},
     });
     const observed = [...declared.map((d) => mkObs(d.target_shape, 5)), mkObs("/v1/one-off-probe", 1)];

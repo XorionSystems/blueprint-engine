@@ -1,4 +1,5 @@
 /** Disjoint Evidence-Root Provenance across Truths 1-4 (S25-10). Pure domain (zero I/O). */
+import { createHmac, timingSafeEqual } from "node:crypto";
 export type TruthPlane = "TRUTH_1_STATIC" | "TRUTH_2_TRACE" | "TRUTH_3_FORMAL" | "TRUTH_4_PHYSICS";
 export interface EvidenceRootRef {
   truth: TruthPlane;
@@ -77,4 +78,25 @@ export function verifyDisjointEvidenceRoots(evidences: ReadonlyArray<EvidenceRoo
     claim(owners.fam, fam, e.truth, "GENERATOR_FAMILY");
   }
   return { ok: violations.length === 0, violations: [...new Set(violations)].sort(), canonical_roots };
+}
+
+// ---- Wall #6a: multi-key signing ring (rotation + revocation). HMAC-SHA256, constant-time verify, fail closed. ----
+export interface KeyRing { active_kid: string; keys: Readonly<Record<string, string>>; revoked_kids: ReadonlyArray<string>; }
+export interface RingSignature { kid: string; sig: string; }
+const ringKey = (ring: KeyRing, kid: string): string => {
+  const key = Object.prototype.hasOwnProperty.call(ring.keys, kid) ? ring.keys[kid] : undefined;
+  if (typeof key !== "string" || key.length === 0) throw new Error(`KEYRING_UNKNOWN_OR_EMPTY_KID: ${kid}`);
+  if (ring.revoked_kids.includes(kid)) throw new Error(`KEYRING_REVOKED_KID: ${kid}`);
+  return key;
+};
+const ringMac = (key: string, payload: string) => createHmac("sha256", key).update(payload).digest();
+export function signWithKeyRing(ring: KeyRing, payload: string): RingSignature {
+  return { kid: ring.active_kid, sig: ringMac(ringKey(ring, ring.active_kid), payload).toString("hex") };
+}
+/** Verifies under the signature's own `kid` (so rotated-out-but-not-revoked keys still verify); unknown/revoked kid or malformed sig => false. */
+export function verifyWithKeyRing(ring: KeyRing, payload: string, s: RingSignature): boolean {
+  try {
+    if (typeof s?.kid !== "string" || typeof s.sig !== "string" || !/^[0-9a-f]{64}$/.test(s.sig)) return false;
+    return timingSafeEqual(ringMac(ringKey(ring, s.kid), payload), Buffer.from(s.sig, "hex"));
+  } catch { return false; }
 }
