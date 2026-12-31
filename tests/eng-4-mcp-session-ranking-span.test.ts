@@ -14,6 +14,8 @@ import { MCP_TOOLS, MCP_TOOLS_SHA256, SUPPORTED_MCP_PROTOCOL_VERSIONS, TOOL_DEFS
 import { FactIndexSkewError, type QueryRetrieverPort, type SearchOptions } from "../packages/query-plane/src/retriever.ts";
 import { handleQueryPlaneRequest } from "../packages/query-plane/src/server.ts";
 import { runStdio } from "../packages/query-plane/src/stdio.ts";
+import { resolveServerMode } from "../deploy/self-hosted/bp-server.ts";
+import { createQueryPlaneServer } from "../packages/query-plane/src/server.ts";
 import { canonicalJson, sha256Hex } from "../packages/shared/src/canonical.ts";
 import { loadProjectProfile } from "../packages/shared/src/profile.ts";
 import { RECEIPT_TRUTH_TABLE } from "../packages/shared/src/receipt-policy.ts";
@@ -133,6 +135,17 @@ describe("ENG-4 sessions, ack, fix_path, tiers", () => {
     expect((await call(deps, "bp_get_contract", { node_id: "root", session_id: "sess1", ack_token: tok }, { caller: "callerA" }))._meta.http_status).toBe(200);
     expect((await call(deps, "bp_get_contract", { node_id: "root", session_id: "sess1", ack_token: tok }, { caller: "callerB" }))._meta.http_status).toBe(200); // B's token for A's namespace is irrelevant
   });
+  test("ack at overlay seq N then SAME-reason re-taint at SAME seq N reopens: old token dead, fresh token issued (taint_event_seq)", async () => {
+    let ev = 0; const m = new Map<string, SessionTaintRecord>();
+    const store = { getTaint: async (s: string) => m.get(s) ?? null, recordTaint: async (r: SessionTaintRecord) => { const prev = m.get(r.session_id); if (prev && !r.force_new) return prev; const out = { ...r, force_new: undefined, taint_event_seq: ++ev }; m.set(r.session_id, out); return out; } };
+    const { deps } = mkDeps({ sessionSecret: "s".repeat(32), sessionTaintStore: store }, taintSetup);
+    const a = await call(deps, "bp_get_contract", { node_id: "risky", session_id: "s9" }), t1 = a.structuredContent.ack_token as string;
+    const b = await call(deps, "bp_get_contract", { node_id: "risky", session_id: "s9", ack_token: t1 }); // acks T1, re-taints same reason, same overlay seq
+    expect(b._meta.http_status).toBe(200); const t2 = b.structuredContent.ack_token as string; expect(t2).toBeTruthy(); expect(t2).not.toBe(t1);
+    const c = await call(deps, "bp_get_contract", { node_id: "root", session_id: "s9", ack_token: t1 });
+    expect(c._meta.http_status).toBe(409); expect(c.structuredContent.fix_path.action).toBe("resend_with_ack_token");
+    expect((await call(deps, "bp_get_contract", { node_id: "root", session_id: "s9", ack_token: t2 }))._meta.http_status).toBe(200);
+  });
   test("fix_path on BLOCK 409, snapshot 412 and skew 503; allow_stale gives degraded 200", async () => {
     const { f, deps } = mkDeps({}, (x) => x.nodes.set("held", mkNode("held", { state: "DISPUTED" })));
     const blk = await call(deps, "bp_get_contract", { node_id: "held" });
@@ -250,6 +263,8 @@ describe("ENG-4 source drill-down + governance tools", () => {
     writeFileSync(join(root, "id_rsa.pub"), "k"); mkdirSync(join(root, ".blueprint")); writeFileSync(join(root, ".blueprint", "profile.json"), JSON.stringify({ planner: { sensitive_paths: ["vault"] } })); mkdirSync(join(root, "vault")); writeFileSync(join(root, "vault", "x.txt"), "k");
     symlinkSync(join(root, ".env"), join(root, "innocent.txt"));
     for (const p of [".git/config", ".env", "secrets/api.txt", "id_rsa.pub", "vault/x.txt", "innocent.txt"]) { const r = await call(deps, "bp_read_span", { path: p }); expect(r._meta.http_status).toBe(403); expect(r.content[0].text).toContain(p === "innocent.txt" ? "SENSITIVE_PATH_DENIED" : "SENSITIVE_PATH_DENIED"); }
+    writeFileSync(join(root, ".envrc"), "A=1"); writeFileSync(join(root, "id_rsa"), "k"); // cased variants hit the same file on case-insensitive APFS, and 403 (missing) elsewhere
+    for (const p of [".ENV", ".Git/config", "Secrets/api.txt", ".envrc", "ID_RSA"]) { const r = await call(deps, "bp_read_span", { path: p }); expect(r._meta.http_status).toBe(403); }
     const secret = "password = \"" + "Zq9".repeat(12) + "\"";
     writeFileSync(join(root, "long.ts"), "a".repeat(16384 - 20) + secret + "\nnext");
     const r = await call(deps, "bp_read_span", { path: "long.ts" });
@@ -335,5 +350,16 @@ describe("ENG-4 kernel recordTaint dedupe (live PG)", () => {
       const reopened = await ledger.recordTaint({ ...rec, tainted_at_seq: 9, reasons: ["A"] });
       expect(await count()).toBe(3); expect(reopened.tainted_at_seq).toBe(9);
     } finally { await admin.close(); await ledger.close(); }
+  });
+});
+
+describe("ENG-4 stdio never listens; remote needs PG nonce store", () => {
+  test("--stdio with BP_BIND_HOST=0.0.0.0 selects stdio with zero HTTP listener", () => {
+    expect(resolveServerMode(["--stdio"], "0.0.0.0")).toEqual({ mode: "stdio", listen: false });
+    expect(resolveServerMode([], "0.0.0.0")).toEqual({ mode: "http", listen: true });
+  });
+  test("non-loopback bind without consumeOverrideNonce throws REMOTE_REQUIRES_PG_NONCE_STORE", () => {
+    const { deps } = mkDeps();
+    expect(() => createQueryPlaneServer(deps, { hostname: "0.0.0.0", port: 0, allowedHosts: ["x"], bearerTokens: ["t".repeat(20)] })).toThrow("REMOTE_REQUIRES_PG_NONCE_STORE");
   });
 });

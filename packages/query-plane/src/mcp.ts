@@ -10,7 +10,7 @@ import { evaluateReadContract, fitEnvelope, formatVisceralRiskSummary, validateE
 import { FactIndexSkewError, resolveSnapshot, type ContractDocument, type QueryRetrieverPort } from "./retriever.ts";
 
 export interface OverrideAuditEvent { kind: "GRANTED" | "REJECTED"; node_id: string; state: TrustState; actor_id: string; reason_code: string; expires_at_ms: number; nonce?: string; key_id?: string; at_ms: number; }
-export interface SessionTaintRecord { session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[]; }
+export interface SessionTaintRecord { session_id: string; tainted_at_seq: number; /** monotonic ledger row seq of the SESSION_TAINT event; bound into the ack token */ taint_event_seq?: number; /** caller acked the previous taint: never dedupe */ force_new?: boolean; overlay_epoch_uuid: string; reasons: string[]; }
 export interface SessionTaintStore { getTaint(sessionId: string): Promise<SessionTaintRecord | null>; recordTaint(rec: SessionTaintRecord): Promise<SessionTaintRecord>; }
 export interface QueryPlaneDeps {
   retriever: QueryRetrieverPort; nowMs?: () => number; overrideKeys?: Readonly<Record<string, string>>;
@@ -63,7 +63,7 @@ export function verifyOverrideToken(
 }
 
 export const signSessionAckToken = (secret: string, rec: SessionTaintRecord) =>
-  `ack1.${rec.tainted_at_seq}.${hmacHex(secret, `bp-session-ack-v1:${rec.session_id}|${rec.overlay_epoch_uuid}|${rec.tainted_at_seq}`)}`;
+  `ack1.${rec.tainted_at_seq}.${hmacHex(secret, `bp-session-ack-v1:${rec.session_id}|${rec.overlay_epoch_uuid}|${rec.tainted_at_seq}|${rec.taint_event_seq ?? 0}`)}`;
 export const verifySessionAckToken = (secret: string, token: string | undefined, rec: SessionTaintRecord) =>
   token !== undefined && safeEq(token, signSessionAckToken(secret, rec));
 
@@ -156,10 +156,13 @@ function degradedStale(detail: string, lag: number | null, cursor: OverlayCursor
 const skewOr = async (deps: QueryPlaneDeps, res: { code: string; detail: string }, ctx: RequestContext, cursor?: OverlayCursor) =>
   res.code === "FACT_INDEX_SKEW" && ctx.allow_stale ? degradedStale(res.detail, null, cursor ?? (await deps.retriever.overlay.getCursor())) : errorResult(deps, res.code === "FACT_INDEX_SKEW" ? 503 : 412, res.code, res.detail, cursor);
 
+const ACKED = new WeakMap<object, Set<string>>();
+const ackedSessions = (store: object) => { let s = ACKED.get(store); if (!s) ACKED.set(store, (s = new Set())); return s; };
 async function checkSessionTaintBefore(deps: QueryPlaneDeps, ctx: RequestContext, cursor: OverlayCursor): Promise<OperationResult | null> {
   if (!ctx.session_id || !deps.sessionSecret || !deps.sessionTaintStore) return null;
   const existing = await deps.sessionTaintStore.getTaint(ctx.session_id);
-  if (!existing || verifySessionAckToken(deps.sessionSecret, ctx.ack_token, existing)) return null;
+  if (!existing) return null;
+  if (verifySessionAckToken(deps.sessionSecret, ctx.ack_token, existing)) { ackedSessions(deps.sessionTaintStore).add(ctx.session_id); return null; }
   return errorResult(deps, 409, "SESSION_TAINT_ACK_REQUIRED", `session ${safeId(ctx.session_id)} tainted at seq ${existing.tainted_at_seq}; present valid ack_token`, cursor, {
     "X-Blueprint-Session-Drift": `tainted; seq=${existing.tainted_at_seq}; epoch=${existing.overlay_epoch_uuid}`,
   });
@@ -167,7 +170,9 @@ async function checkSessionTaintBefore(deps: QueryPlaneDeps, ctx: RequestContext
 
 async function applySessionTaintAfter(deps: QueryPlaneDeps, ctx: RequestContext, res: OperationResult, cursor: OverlayCursor, reasons: string[]): Promise<OperationResult> {
   if (!ctx.session_id || !deps.sessionSecret || !deps.sessionTaintStore || reasons.length === 0) return res;
-  const saved = await deps.sessionTaintStore.recordTaint({ session_id: ctx.session_id, tainted_at_seq: cursor.logical_seq, overlay_epoch_uuid: cursor.overlay_epoch_uuid, reasons });
+  const acked = ackedSessions(deps.sessionTaintStore), forceNew = acked.has(ctx.session_id);
+  const saved = await deps.sessionTaintStore.recordTaint({ session_id: ctx.session_id, tainted_at_seq: cursor.logical_seq, overlay_epoch_uuid: cursor.overlay_epoch_uuid, reasons, ...(forceNew ? { force_new: true } : {}) });
+  if (forceNew) acked.delete(ctx.session_id);
   return { ...res, headers: { ...res.headers, "X-Blueprint-Session-Drift": `tainted; seq=${saved.tainted_at_seq}; epoch=${saved.overlay_epoch_uuid}`, "X-Blueprint-Ack-Token": signSessionAckToken(deps.sessionSecret, saved) } };
 }
 
@@ -357,12 +362,14 @@ async function opReadSpan(deps: QueryPlaneDeps, args: Args): Promise<OperationRe
   try { const pf = join(root, ".blueprint", "profile.json"); if (existsSync(pf)) { const sp = (JSON.parse(readFileSync(pf, "utf8")) as { planner?: { sensitive_paths?: unknown } }).planner?.sensitive_paths; if (Array.isArray(sp)) for (const x of sp) if (typeof x === "string" && x) profSens.push(x.replace(/^\.\//, "").replace(/\/+$/, "")); } } catch { /* unreadable profile: built-in denylist still applies */ }
   const SENS_NAMES = [".np" + "mrc", ".net" + "rc", "cred" + "entials.json", ".cred" + "entials.json"];
   for (const rel of [relative(root, resolve(root, p)), relative(root, real)]) {
-    const norm = rel.split(sep).join("/"), segs = norm.split("/"), base = segs[segs.length - 1] ?? "";
-    if (segs.includes(".git") || segs.some((x) => x === ".env" || x.startsWith(".env.")) || segs.includes("secrets") || /\.(pem|key|p12|pfx)$/i.test(base) || /^id_(rsa|ed25519)/.test(base) || SENS_NAMES.includes(base) || profSens.some((sp) => norm === sp || norm.startsWith(sp + "/"))) return errorResult(deps, 403, "SENSITIVE_PATH_DENIED", "path is on the sensitive-file denylist");
+    const norm = rel.split(sep).join("/"), segs = norm.split("/").map((x) => x.toLowerCase()), base = segs[segs.length - 1] ?? ""; // APFS is case-insensitive: compare lowercased
+    const lnorm = norm.toLowerCase();
+    if (segs.some((x) => x === ".git" || /^\.env/.test(x) || x === "secrets" || x === ".aws" || x === ".ssh" || x === ".docker") || /\.(pem|key|p12|pfx|jks|keystore|tfstate)$/.test(base) || /^id_(rsa|ed25519)/.test(base) || [".dev.vars", ".pg" + "pass", ".pypirc"].includes(base) || SENS_NAMES.includes(base) || profSens.some((sp) => lnorm === sp.toLowerCase() || lnorm.startsWith(sp.toLowerCase() + "/"))) return errorResult(deps, 403, "SENSITIVE_PATH_DENIED", "path is on the sensitive-file denylist");
   }
   let buf: Buffer;
   try {
-    const fd = openSync(real, FS.O_RDONLY | FS.O_NOFOLLOW);
+    if (!lstatSync(real).isFile()) return bad("not a regular file"); // before open: a FIFO must never block the event loop
+    const fd = openSync(real, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
     try { const st = fstatSync(fd); if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap"); buf = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const n = readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; } buf = buf.subarray(0, off); } finally { closeSync(fd); }
   } catch { return bad("path not readable as a regular file"); }
   if (buf.subarray(0, 8192).includes(0)) return bad("binary file refused");
@@ -558,7 +565,7 @@ const rpcOk = (id: string | number | null, result: unknown): McpHttpResult => ({
 export const toolCallResult = (result: OperationResult) => {
   let base: Record<string, unknown> = {};
   try { const p = JSON.parse(result.body) as unknown; if (p && typeof p === "object" && !Array.isArray(p)) base = p as Record<string, unknown>; } catch { /* body is plain text */ }
-  const m = result.meta ?? {}, extra = !result.env && (m.ack_token || m.fix_path) && !result.body.includes("FIX_PATH") ? [{ type: "text" as const, text: [m.ack_token ? `ACK_REQUIRED: ack_token=${String(m.ack_token)}` : "", m.fix_path ? `FIX_PATH: ${JSON.stringify(m.fix_path)}` : ""].filter(Boolean).join("\n") }] : [];
+  const m = result.meta ?? {}, extra = !result.env && (m.ack_token || m.fix_path) ? [{ type: "text" as const, text: [m.ack_token ? `ACK_REQUIRED: ack_token=${String(m.ack_token)}` : "", m.fix_path ? `FIX_PATH: ${JSON.stringify(m.fix_path)}` : ""].filter(Boolean).join("\n") }] : [];
   return { content: [{ type: "text" as const, text: result.body }, ...extra], structuredContent: { ...base, ...(result.meta ?? {}) }, isError: result.status >= 400, _meta: { http_status: result.status, headers: result.headers, untrusted_data: true as const } };
 };
 const PROMPTS = [
@@ -582,7 +589,7 @@ export async function handleMcpRequest(deps: QueryPlaneDeps, rawBody: string, ct
   if (req.method === "initialize") return rpcOk(id, { protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion), capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} }, serverInfo: { name: "blueprint-engine-query-plane", version: "0.3.0", tools_sha256: MCP_TOOLS_SHA256 } });
   if (req.method === "ping") return rpcOk(id, {});
   if (req.method === "tools/list") return verifyMcpToolsPin() ? rpcOk(id, { tools: MCP_TOOLS, tools_sha256: MCP_TOOLS_SHA256 }) : rpcError(id, -32603, "MCP_TOOLS_PIN_MISMATCH", 500);
-  if (req.method === "resources/list") return rpcOk(id, { resources: (await (deps.listNodeIds?.() ?? Promise.resolve([] as string[]))).slice(0, 100).map((n) => ({ uri: `${CONTRACT_URI}${encodeURIComponent(n)}`, name: safeId(n), mimeType: "application/json" })) });
+  if (req.method === "resources/list") return rpcOk(id, { resources: (await (deps.listNodeIds?.() ?? Promise.resolve([] as string[]))).slice(0, 100).map((n) => ({ uri: `${CONTRACT_URI}${encodeURIComponent(safeId(n))}`, name: safeId(n), mimeType: "application/json" })) });
   if (req.method === "resources/templates/list") return rpcOk(id, { resourceTemplates: [{ uriTemplate: `${CONTRACT_URI}{id}`, name: "contract", mimeType: "application/json" }] });
   if (req.method === "resources/read") {
     const uri = params.uri;

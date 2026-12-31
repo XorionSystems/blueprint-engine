@@ -306,29 +306,30 @@ export class GovernanceLedger {
     }
   }
 
-  async getTaint(sessionId: string): Promise<{ session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] } | null> {
-    const rows = (await this.sql`SELECT overlay_epoch_uuid::text AS ep, overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${`session:${sessionId}`} ORDER BY seq DESC LIMIT 1`) as Array<{ ep: string | null; overlay_seq: string | number | null; payload_json: unknown }>;
+  async getTaint(sessionId: string): Promise<{ session_id: string; tainted_at_seq: number; taint_event_seq: number; overlay_epoch_uuid: string; reasons: string[] } | null> {
+    const rows = (await this.sql`SELECT seq, overlay_epoch_uuid::text AS ep, overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${`session:${sessionId}`} ORDER BY seq DESC LIMIT 1`) as Array<{ seq: string | number; ep: string | null; overlay_seq: string | number | null; payload_json: unknown }>;
     if (rows.length === 0) return null;
     const p = typeof rows[0]!.payload_json === "string" ? JSON.parse(rows[0]!.payload_json) : (rows[0]!.payload_json as Record<string, unknown>);
-    return { session_id: sessionId, tainted_at_seq: Number(rows[0]!.overlay_seq ?? 0), overlay_epoch_uuid: rows[0]!.ep ?? "", reasons: Array.isArray(p?.reasons) ? p.reasons.map(String) : [] };
+    return { session_id: sessionId, tainted_at_seq: Number(rows[0]!.overlay_seq ?? 0), taint_event_seq: Number(rows[0]!.seq), overlay_epoch_uuid: rows[0]!.ep ?? "", reasons: Array.isArray(p?.reasons) ? p.reasons.map(String) : [] };
   }
 
-  async recordTaint(rec: { session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] }) {
+  /** `force_new`: the caller acknowledged the current taint, so NEVER dedupe: append a fresh SESSION_TAINT row (new ledger seq = taint_event_seq). */
+  async recordTaint(rec: { session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[]; force_new?: boolean }) {
     return this.sql.begin(async (tx) => {
       const subjectId = `session:${rec.session_id}`;
       await tx`SELECT pg_advisory_xact_lock(732004, hashtext(${`bp:${subjectId}`}))`;
-      const prevRows = (await tx`SELECT overlay_epoch_uuid::text AS ep, overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${subjectId} ORDER BY seq DESC LIMIT 1`) as Array<{ ep: string | null; overlay_seq: string | number | null; payload_json: unknown }>;
+      const prevRows = (await tx`SELECT seq, overlay_epoch_uuid::text AS ep, overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${subjectId} ORDER BY seq DESC LIMIT 1`) as Array<{ seq: string | number; ep: string | null; overlay_seq: string | number | null; payload_json: unknown }>;
       const prevPayload = prevRows[0] ? (typeof prevRows[0].payload_json === "string" ? JSON.parse(prevRows[0].payload_json) : (prevRows[0].payload_json as Record<string, unknown>)) : null;
       const prevReasons = Array.isArray(prevPayload?.reasons) ? prevPayload.reasons.map(String) : [];
       const mergedReasons = [...new Set([...prevReasons, ...rec.reasons])].sort(cmpCodeUnit);
-      if (prevRows[0] && rec.tainted_at_seq <= Number(prevRows[0].overlay_seq ?? 0) && rec.overlay_epoch_uuid === prevRows[0].ep && mergedReasons.length === new Set(prevReasons).size && mergedReasons.every((r) => prevReasons.includes(r))) return { session_id: rec.session_id, tainted_at_seq: Number(prevRows[0].overlay_seq ?? 0), overlay_epoch_uuid: prevRows[0].ep ?? rec.overlay_epoch_uuid, reasons: mergedReasons }; // dedupe only when reasons AND seq/epoch are unchanged: an advanced seq re-taints (invalidates the old ack token)
+      if (!rec.force_new && prevRows[0] && rec.tainted_at_seq <= Number(prevRows[0].overlay_seq ?? 0) && rec.overlay_epoch_uuid === prevRows[0].ep && mergedReasons.length === new Set(prevReasons).size && mergedReasons.every((r) => prevReasons.includes(r))) return { session_id: rec.session_id, tainted_at_seq: Number(prevRows[0].overlay_seq ?? 0), taint_event_seq: Number(prevRows[0].seq), overlay_epoch_uuid: prevRows[0].ep ?? rec.overlay_epoch_uuid, reasons: mergedReasons }; // dedupe only when reasons AND seq/epoch are unchanged: an advanced seq re-taints (invalidates the old ack token)
       const nextSeq = Math.max(prevRows[0] ? Number(prevRows[0].overlay_seq ?? 0) : 0, rec.tainted_at_seq);
       await tx`SELECT pg_advisory_xact_lock(732003)`; // global lock only for the sequential ledger-chain append
-      await this.appendTx(tx, {
+      const row = await this.appendTx(tx, {
         kind: "SESSION_TAINT", subject_id: subjectId, state: "TAINTED", actor_id: "query-plane",
         overlay_epoch_uuid: rec.overlay_epoch_uuid, overlay_seq: nextSeq, payload: { reasons: mergedReasons },
       });
-      return { session_id: rec.session_id, tainted_at_seq: nextSeq, overlay_epoch_uuid: rec.overlay_epoch_uuid, reasons: mergedReasons };
+      return { session_id: rec.session_id, tainted_at_seq: nextSeq, taint_event_seq: row.seq, overlay_epoch_uuid: rec.overlay_epoch_uuid, reasons: mergedReasons };
     });
   }
 }

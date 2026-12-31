@@ -78,7 +78,7 @@ export function fitEnvelope(env: CanonicalEnvelope, opts: { maxTotalBytes?: numb
   const max = Math.min(MAX_ENVELOPE_BYTES, Math.max(MIN_ENVELOPE_BYTES, opts.maxTotalBytes ?? MAX_ENVELOPE_BYTES));
   const summaryBytes = Buffer.byteLength(env.summary, "utf8");
   if (summaryBytes > 2048) throw new Error(`SUMMARY_TOO_LARGE: ${summaryBytes} > 2048 bytes`);
-  const lim = max <= 2048 ? 6 : max <= 4096 ? 16 : MAX_FLAG_ENTRIES, PIN = new Set(["OVERRIDE_APPLIED", "SNAPSHOT_PINNED", "FAST_INNER_1HOP_NOT_MERGE_CERTIFYING"]), cap = (a: string[]) => [...a].sort((x, y) => Number(PIN.has(y)) - Number(PIN.has(x)) || cmpCodeUnit(x, y)).slice(0, lim).sort(cmpCodeUnit);
+  const lim = max <= 2048 ? 6 : max <= 4096 ? 16 : MAX_FLAG_ENTRIES, PIN = new Set(["OVERRIDE_APPLIED", "SNAPSHOT_PINNED", "FAST_INNER_1HOP_NOT_MERGE_CERTIFYING", ...FAIL_CLOSED_STATES]), cap = (a: string[]) => [...a].sort((x, y) => Number(PIN.has(y)) - Number(PIN.has(x)) || cmpCodeUnit(x, y)).slice(0, lim).sort(cmpCodeUnit);
   const taint = cap(env._prefix.taint_flags), drift = cap(env._prefix.drift_flags);
   const flagsCut = env._prefix.taint_flags.length - taint.length + env._prefix.drift_flags.length - drift.length;
   const all = Object.entries(env.handles).sort(([a], [b]) => cmpCodeUnit(a, b)), start = Math.max(0, Math.min(all.length, opts.offset ?? 0));

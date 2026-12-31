@@ -44,6 +44,9 @@ export function resolveRemoteAccess(bindHost: string, allowedRaw: string | undef
   return { allowedHosts, bearerTokens };
 }
 
+/** `--stdio` always wins: stdio never opens a TCP listener, whatever BP_BIND_HOST says. */
+export const resolveServerMode = (argv: ReadonlyArray<string>, _bindHost: string): { mode: "stdio" | "http"; listen: boolean } => (argv.includes("--stdio") ? { mode: "stdio", listen: false } : { mode: "http", listen: true });
+
 async function applyDirMigrations(dbUrl: string, subdir: "overlay" | "fact-index", initTable: string): Promise<string[]> {
   const dir = join(MIGRATIONS_DIR, subdir);
   if (!existsSync(dir)) throw new Error(`MIGRATIONS_DIR_MISSING: ${dir}`);
@@ -109,7 +112,7 @@ export async function startSelfHostedServer(): Promise<void> {
     },
   };
 
-  if (argv.includes("--stdio")) { await runStdio(deps); await closeAll(); return; }
+  if (!resolveServerMode(argv, bindHost).listen) { await runStdio(deps); await closeAll(); return; }
   const server = createQueryPlaneServer(deps, { hostname: bindHost, port, ...(remote.allowedHosts.length ? { allowedHosts: remote.allowedHosts } : {}), ...(remote.bearerTokens.length ? { bearerTokens: remote.bearerTokens } : {}) });
   console.log(JSON.stringify({ event: "bp_server_listening", host: server.hostname, port: server.port, data_checksums: checksums.data_checksums }));
 

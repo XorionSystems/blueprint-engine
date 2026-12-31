@@ -155,7 +155,9 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
   }
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost", "[::1]"]);
 export function createQueryPlaneServer(deps: QueryPlaneDeps, opts: QueryPlaneServerOptions = {}): ReturnType<typeof Bun.serve> {
+  if (!LOOPBACK_HOSTS.has(opts.hostname ?? "127.0.0.1") && !deps.consumeOverrideNonce) throw new Error("REMOTE_REQUIRES_PG_NONCE_STORE: non-loopback bind needs deps.consumeOverrideNonce (PG-backed)");
   const auth: ServerAuth = { ...(opts.allowedHosts ? { allowedHosts: opts.allowedHosts } : {}), ...(opts.bearerTokens ? { bearerTokens: opts.bearerTokens } : {}) };
   return Bun.serve({ hostname: opts.hostname ?? "127.0.0.1", port: opts.port ?? 0, maxRequestBodySize: MCP_MAX_BODY_BYTES + 1024, fetch: (req) => handleQueryPlaneRequest(deps, req, auth) });
 }
