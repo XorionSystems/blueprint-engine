@@ -21,6 +21,25 @@ describe("ENG-2 overlay state machine, concurrency, boundary taint", () => {
   beforeAll(async () => { await resetOverlay(); store = new PgOverlayStore({ connectionUrl: OVERLAY_URL }); });
   afterAll(async () => { await store.close(); cleanup(); });
 
+  test("P1-3a: STALE toolchain node stays STALE when retry omits toolchain_digest", async () => {
+    expect((await store.ingestNode(n("tcs-1", "r", [], { toolchain_digest: "tc-A" }), "t")).state).toBe("FRESH");
+    expect((await store.ingestNode(n("tcs-1", "r", [], { toolchain_digest: "tc-B" }), "t")).state).toBe("STALE");
+    expect((await store.ingestNode(n("tcs-1", "r", []), "t")).state).toBe("STALE");
+  });
+
+  test("P1-4: deferred BOUNDARY_CHANGED survives plain ingest; resolving sticky states -> TAINTED_PENDING_REVERIFY", async () => {
+    const B = "db:core/public.p14.col";
+    await store.ingestBatchWithDrift([n(B, "repo-a"), n("p14-d", "repo-b", [dep(B)]), n("p14-h", "repo-b", [dep(B)])], [], "t");
+    await store.recordRuntimeDrift("p14-d", [{ kind: "RACE", severity: "HIGH" }], "t");
+    await (store as any).sql`UPDATE bp_overlay_nodes SET state = 'PROVISIONAL_HOLD'::trust_state WHERE logical_node_id = 'p14-h'`;
+    await store.taintBoundaryDependents(B, { sourceRepoId: "repo-a", reason: "r", actor: "ci" });
+    expect(await store.getEffectiveState("p14-d")).toBe("DISPUTED");
+    await store.ingestNode(n("p14-d", "repo-b", [dep(B)]), "t");
+    expect(await store.getEffectiveState("p14-d")).toBe("DISPUTED");
+    expect((await store.resolveDisputed("p14-d", { actor: "a", reason: "r", depClosureSha: "closure-c1" })).state).toBe("TAINTED_PENDING_REVERIFY");
+    expect((await store.resolveProvisionalHold("p14-h", { actor: "a", resolution: "RESOLVED_S1", reason: "r" })).state).toBe("TAINTED_PENDING_REVERIFY");
+  });
+
   test("resolveDisputed: audited DISPUTED -> FRESH, validates actor/reason/closure/state", async () => {
     await store.ingestNode(n("d-1", "r"), "t");
     await store.recordRuntimeDrift("d-1", [{ kind: "RACE", severity: "HIGH" }], "t");
@@ -137,15 +156,18 @@ describe("ENG-2 governance kernel & tenancy scaling", () => {
     expect(DEFAULT_PG_POOL_MAX).toBe(2);
     let last = { seq: 0, entry_hash: "" };
     for (let i = 0; i < 7; i++) last = await ledger.append({ kind: "GOAL", subject_id: `G-${i}`, state: "ACHIEVED", proof_class: "E2E_OUTCOME", actor_id: "ci" });
-    const total = Number(((await new SQL(OVERLAY_URL)`SELECT count(*)::int AS c FROM bp_ledger`) as Array<{ c: number }>)[0]!.c);
+    const s1 = new SQL(OVERLAY_URL), s2 = new SQL(OVERLAY_URL);
+    try {
+    const total = Number(((await s1`SELECT count(*)::int AS c FROM bp_ledger`) as Array<{ c: number }>)[0]!.c);
     const full = await ledger.verifyChain({ batchSize: 2, minCount: 7, expectedHeadHash: last.entry_hash });
     expect(full).toMatchObject({ ok: true, verifiedCount: total, lastSeq: last.seq, lastHash: last.entry_hash });
     const head3 = await ledger.verifyChain({ batchSize: 3, expectedHeadHash: "0".repeat(64) });
     expect(head3.reason).toBe("HEAD_HASH_MISMATCH");
-    const first4 = (await new SQL(OVERLAY_URL)`SELECT seq, entry_hash FROM bp_ledger ORDER BY seq ASC LIMIT 4`) as Array<{ seq: string; entry_hash: string }>;
+    const first4 = (await s2`SELECT seq, entry_hash FROM bp_ledger ORDER BY seq ASC LIMIT 4`) as Array<{ seq: string; entry_hash: string }>;
     const resumed = await ledger.verifyChain({ fromSeq: Number(first4[3]!.seq), expectedPrevHash: first4[3]!.entry_hash, batchSize: 2 });
     expect(resumed).toMatchObject({ ok: true, verifiedCount: total - 4, lastSeq: last.seq });
     expect((await ledger.verifyChain({ fromSeq: Number(first4[3]!.seq), expectedPrevHash: "bad" })).reason).toBe("PREV_HASH_MISMATCH");
+    } finally { await s1.close(); await s2.close(); }
   });
 
   test("Wall #1: OVERRIDE_ROT_ALERT per rule/actor above threshold; seam policy stratified by risk", async () => {

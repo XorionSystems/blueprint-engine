@@ -241,7 +241,7 @@ export class PgOverlayStore {
     return rows[0]?.retracted === true;
   }
 
-  private async taintDependentsAndInvalidatePausesTx(tx: SQL, rootIds: ReadonlyArray<string>, seq: number, extraContractSha?: string): Promise<string[]> {
+  private async taintDependentsAndInvalidatePausesTx(tx: SQL, rootIds: ReadonlyArray<string>, seq: number, extraContractSha?: string, boundary = false): Promise<string[]> {
     let taintedIds: string[] = [];
     if (rootIds.length > 0) {
       const taintedRows = (await tx`
@@ -250,7 +250,8 @@ export class PgOverlayStore {
           UNION
           SELECT e.from_node_id FROM bp_overlay_edges e JOIN rev_deps r ON e.to_node_id = r.node_id WHERE e.kind = 'DEPENDS_ON'
         )
-        UPDATE bp_overlay_nodes n SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${seq},
+        UPDATE bp_overlay_nodes n SET state = CASE WHEN ${boundary} AND n.state IN ('DISPUTED','PROVISIONAL_HOLD','LEASE_EXPIRED_UNVERIFIED') THEN n.state ELSE 'TAINTED_PENDING_REVERIFY'::trust_state END, overlay_seq = ${seq},
+          drift_flags = CASE WHEN ${boundary} AND n.state IN ('DISPUTED','PROVISIONAL_HOLD','LEASE_EXPIRED_UNVERIFIED') AND NOT ('BOUNDARY_CHANGED' = ANY(n.drift_flags)) THEN array_append(n.drift_flags, 'BOUNDARY_CHANGED') ELSE n.drift_flags END,
           taint_flags = CASE WHEN 'ANCESTOR_RETRACTED' = ANY(n.taint_flags) THEN n.taint_flags ELSE array_append(n.taint_flags, 'ANCESTOR_RETRACTED') END
         WHERE n.logical_node_id IN (SELECT node_id FROM rev_deps) AND n.state <> 'RETRACTED_NO_REPLACEMENT'
         RETURNING n.logical_node_id
@@ -340,10 +341,13 @@ export class PgOverlayStore {
     const prevDigest = prevRows[0]?.drift_flags?.find((f) => f.startsWith(TC_PREFIX))?.slice(TC_PREFIX.length);
     const toolchainOnly = prevRows.length > 0 && !contentChanged && !!input.toolchain_digest && !!prevDigest && prevDigest !== input.toolchain_digest && initialState === "FRESH";
     if (toolchainOnly && o.allowStaleToolchain !== true) initialState = "STALE";
+    // A STALE node with unchanged content and a stored digest never self-clears by omitting toolchain_digest.
+    else if (prevRows.length > 0 && prevRows[0]!.state === "STALE" && !contentChanged && !!prevDigest && !input.toolchain_digest && initialState === "FRESH") initialState = "STALE";
     // Fail-closed STALE keeps the previously verified digest (so a retry still differs); otherwise advance; omitted digest preserves the stored one.
     const storedDigest = toolchainOnly && o.allowStaleToolchain !== true ? prevDigest : (input.toolchain_digest ?? prevDigest);
     const taintFlags = [...taintSet].sort(cmpCodeUnit), risks = [...new Set(input.non_omittable_risks ?? [])].sort(cmpCodeUnit);
-    const driftFlags = [...new Set([...(input.drift_flags ?? []).filter((f) => !f.startsWith(TC_PREFIX)), ...(storedDigest ? [TC_PREFIX + storedDigest] : [])])].sort(cmpCodeUnit), negProbesJson = JSON.stringify([...(input.negative_dep_probes ?? [])].sort(cmpCodeUnit));
+    const keepBoundary = (initialState === "DISPUTED" || initialState === "PROVISIONAL_HOLD" || initialState === "LEASE_EXPIRED_UNVERIFIED") && !!prevRows[0]?.drift_flags?.includes("BOUNDARY_CHANGED");
+    const driftFlags = [...new Set([...(input.drift_flags ?? []).filter((f) => !f.startsWith(TC_PREFIX)), ...(keepBoundary ? ["BOUNDARY_CHANGED"] : []), ...(storedDigest ? [TC_PREFIX + storedDigest] : [])])].sort(cmpCodeUnit), negProbesJson = JSON.stringify([...(input.negative_dep_probes ?? [])].sort(cmpCodeUnit));
 
     await tx`
       INSERT INTO bp_overlay_nodes (logical_node_id, repo_id, git_commit_sha, dep_closure_sha, ir_schema_version, canonical_sha256, is_confirmed, source_time, valid_from, valid_to, state, replaced_by_node_id, overlay_seq, non_omittable_risks, drift_flags, taint_flags, negative_dep_probes_json)
@@ -553,10 +557,12 @@ export class PgOverlayStore {
     return this.sql.begin(async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(732004, hashtext(${`bp:node:${nodeId}`}))`;
       const { epUuid, seq } = await this.bumpEpochTx(tx);
-      const rows = (await tx`SELECT state, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${nodeId} FOR UPDATE`) as Array<{ state: TrustState; dep_closure_sha: string }>;
+      const rows = (await tx`SELECT state, dep_closure_sha, drift_flags, taint_flags FROM bp_overlay_nodes WHERE logical_node_id = ${nodeId} FOR UPDATE`) as Array<{ state: TrustState; dep_closure_sha: string; drift_flags: string[] | null; taint_flags: string[] | null }>;
       if (rows.length === 0) throw new Error(`NODE_NOT_FOUND: ${nodeId}`);
       if (rows[0]!.state !== from) throw new Error(`NOT_${from}: ${nodeId} is ${rows[0]!.state}`);
       guard?.(rows[0]!);
+      // Deferred boundary taint: a sticky node resolving to FRESH must be re-verified against the changed boundary.
+      if (to === "FRESH" && (rows[0]!.drift_flags?.includes("BOUNDARY_CHANGED") || rows[0]!.taint_flags?.includes("BOUNDARY_CHANGED"))) to = "TAINTED_PENDING_REVERIFY";
       await tx`UPDATE bp_overlay_nodes SET state = ${to}::trust_state, overlay_seq = ${seq} WHERE logical_node_id = ${nodeId}`;
       await after?.(tx);
       await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, ${kind}, ${nodeId}, ${actor}, ${JSON.stringify({ from, to, reason, ...extra })}::jsonb)`;
@@ -595,7 +601,7 @@ export class PgOverlayStore {
         state = CASE WHEN state IN ('FRESH','SUSPECTED','STALE','TAINTED_PENDING_REVERIFY') THEN 'TAINTED_PENDING_REVERIFY'::trust_state ELSE state END, overlay_seq = ${seq},
         drift_flags = CASE WHEN state IN ('DISPUTED','PROVISIONAL_HOLD','LEASE_EXPIRED_UNVERIFIED') AND NOT ('BOUNDARY_CHANGED' = ANY(drift_flags)) THEN array_append(drift_flags, 'BOUNDARY_CHANGED') ELSE drift_flags END,
         taint_flags = CASE WHEN 'BOUNDARY_CHANGED' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'BOUNDARY_CHANGED') END WHERE logical_node_id = ANY(${roots}::text[])`;
-      const transitive = await this.taintDependentsAndInvalidatePausesTx(tx, roots, seq);
+      const transitive = await this.taintDependentsAndInvalidatePausesTx(tx, roots, seq, undefined, true);
       const all = [...new Set([...roots, ...transitive])].sort(cmpCodeUnit);
       await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, 'BOUNDARY_TAINTED', ${boundaryId}, ${p.actor}, ${JSON.stringify({ source_repo_id: p.sourceRepoId, reason: p.reason, tainted: all })}::jsonb)`;
       return all;
