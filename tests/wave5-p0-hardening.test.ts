@@ -114,6 +114,12 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     } finally { await store.close(); await factIdx.close(); }
   });
 
+  test("shared stripControlAndBidi strips Unicode Bidi + ANSI (CVE-2021-42574)", () => {
+    const trojan = "safe\u202Egnirts\x1B[31mRED\x1B[0m\u2066hidden\u2069";
+    expect(hasBidiOrControl(trojan)).toBe(true);
+    expect(stripControlAndBidi(trojan)).toBe("safegnirtsREDhidden");
+  });
+
   test("repo-intake neutralizes hostile .git/config fsmonitor and excludes symlinks, LFS pointers, and bidi paths", async () => {
     const dir = mkTmp(), pwnFile = join(dir, "pwned.marker");
     const sh = (...a: string[]) => expect(spawnSync("git", a, { cwd: dir, encoding: "utf8" }).status).toBe(0);

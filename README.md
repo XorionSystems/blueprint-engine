@@ -1,6 +1,6 @@
 # Xorion Blueprint Core Engine (`blueprint-engine`)
 
-Decoupled **4-Layer Verification Engine** (Static Check, Runtime Check, Outside Review, Build Check), and **Fast Progressive Agent Query Plane (HTTP + MCP)** for software code contracts.
+Decoupled **4-Layer Verification Engine** (Static Check, Runtime Check, Outside Review, Build Check) and **Fast Progressive Agent Query Plane (HTTP + MCP)** for software code contracts.
 
 > **Zero runtime npm dependencies · 15 Postgres 16 SQL tables · Clang 19 C++23 AST + Polyglot intake · Compact (< 2 KB) MCP responses.**
 > Hosted platform & documentation: [https://xorionsystems.cloud](https://xorionsystems.cloud)
