@@ -16,3 +16,4 @@ __pycache__/
 tmp/
 artifacts/
 backups/
+.blueprint/runs/
