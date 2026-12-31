@@ -29,7 +29,7 @@ export function compileResearchTruthPacket(i: ResearchInput) {
   const claims: Claim[] = [...(i.claims ?? [])];
   for (const a of i.s1Advisories ?? []) {
     const pinned = !!i.lockfileText && i.lockfileText.includes(a.pkg) && i.lockfileText.includes(a.version);
-    claims.push({ id: `S1-${a.pkg}@${a.version}`, text: a.advisory, source_kind: "S1_LOCKFILE", state: pinned ? "PROVEN" : "ASSUMED", ...(pinned ? { ref: "lockfile", sha256: cur.lockfile!, ttl_ms: 86_400_000, bound_at: now } : { spike_cmd: `grep -F ${a.pkg} bun.lock` }) });
+    claims.push({ id: `S1-${a.pkg}@${a.version}`, text: a.advisory, source_kind: "S1_LOCKFILE_ADVISORY", state: pinned ? "PROVEN" : "ASSUMED", ...(pinned ? { ref: "lockfile", sha256: cur.lockfile!, ttl_ms: 86_400_000, bound_at: now } : { spike_cmd: `grep -F ${a.pkg} bun.lock` }) });
   }
   (i.s2Snippets ?? []).forEach((s, n) => claims.push({ id: `S2-${n + 1}`, text: s.text, source_kind: "S2_WEB_DISCOVERY", state: "ASSUMED", ref: s.url, spike_cmd: "git rev-parse HEAD" }));
   return {

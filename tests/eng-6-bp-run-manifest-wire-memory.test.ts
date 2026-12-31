@@ -18,13 +18,22 @@ describe("manifest + antidotes", () => {
   test("Trap #4 semantic tier: comment-only auth edit is R0, logic is R2, migration R3", () => {
     expect(R.classifySemanticRiskTier("src/auth/oauth.ts", "+// explain\n-// old")).toBe("R0");
     expect(R.classifySemanticRiskTier("README.md")).toBe("R0");
-    expect(R.classifySemanticRiskTier("src/auth/oauth.ts", "+const token = mint()")).toBe("R2");
+    expect(R.classifySemanticRiskTier("src/auth/oauth.ts", "+const token = mint()")).toBe("R3");
+    expect(R.classifySemanticRiskTier("include/api.hpp", "+#define ABI_VER 2")).toBe("R3");
+    expect(R.classifySemanticRiskTier("migrations/001.sql", "")).toBe("R3");
+    expect(R.classifySemanticRiskTier("migrations/001.sql", "  \n")).toBe("R3");
+    expect(R.classifySemanticRiskTier("src/billing/calc.ts", "+  * price")).toBe("R3");
+    expect(R.classifySemanticRiskTier("src/x.c", "+#include <x.h>")).not.toBe("R0");
+    expect(R.classifySemanticRiskTier("db/a.sql", "+-- note")).toBe("R0");
+    expect(R.classifySemanticRiskTier("db/a.sql", "+--x")).toBe("R3");
+    expect(R.classifySemanticRiskTier("src/job.py", "+# note")).toBe("R0");
     expect(R.classifySemanticRiskTier("db/migrations/001.sql", "+ALTER TABLE t ADD c int")).toBe("R3");
     expect(R.classifySemanticRiskTier("src/util.ts", "+const a = 1")).toBe("R1");
   });
   test("Trap #7 S2 laundering + unbound PROVEN rejected", () => {
-    const m = base({ truth_packet: [{ id: "a", text: "x", state: "PROVEN", source_kind: "S2_WEB_DISCOVERY", ref: "u", sha256: "h", ttl_ms: 1 }, { id: "b", text: "x", state: "PROVEN" }] });
-    expect(codes(R.checkClaims(m))).toEqual(["S2_LAUNDERING_FORBIDDEN", "PROVEN_UNBOUND"]);
+    const m = base({ truth_packet: [{ id: "a", text: "x", state: "PROVEN", source_kind: "S2_WEB_DISCOVERY", ref: "u", sha256: "h", ttl_ms: 1 }, { id: "b", text: "x", state: "PROVEN" },
+      { id: "c", text: "x", state: "PROVEN", source_kind: "S1_X", ref: "https://evil.example/a", sha256: "h", ttl_ms: 1 }, { id: "d", text: "x", state: "PROVEN", source_kind: "REPO_FILE", ref: "f", sha256: "h", ttl_ms: 1 }] });
+    expect(codes(R.checkClaims(m))).toEqual(["S2_LAUNDERING_FORBIDDEN", "PROVEN_UNBOUND", "S2_LAUNDERING_FORBIDDEN"]);
   });
   test("research tags S2 as ASSUMED and demotes drifted/expired PROVEN to STALE", () => {
     const root = repo({});
@@ -67,8 +76,8 @@ describe("manifest + antidotes", () => {
     expect(R.checkBuild(base({ sealed_tests: s }), { "t.ts": "h" })).toEqual([]);
     expect(codes(R.checkBuild(base({ sealed_tests: s }), { "t.ts": "x" }))).toEqual(["TEST_HASH_CHANGED"]);
     expect(codes(R.checkBuild(base({ sealed_tests: { ...s, red_on_sabotage_mutant: false, red_on_base: false } }), { "t.ts": "h" }))).toEqual(["NOT_RED_ON_BASE", "NOT_RED_ON_SABOTAGE"]);
-    expect(codes(R.checkProve(base({ proof: { class: "GREP", evidence: "" }, sealed_tests: s })))).toEqual(["WEAK_PROOF_CLASS", "HOLDOUT_MISSING"]);
-    expect(R.checkProve(base({ proof: { class: "E2E", evidence: "" }, sealed_tests: { ...s, holdout_test_hashes: { "h.ts": "1" } } }))).toEqual([]);
+    expect(codes(R.checkProve(base({ proof: { class: "GREP", evidence: "" }, sealed_tests: s, invariants: [{ id: "I", text: "", status: "PASS" }] })))).toEqual(["WEAK_PROOF_CLASS", "HOLDOUT_MISSING"]);
+    expect(R.checkProve(base({ proof: { class: "E2E", evidence: "" }, invariants: [{ id: "I", text: "", status: "PASS" }], sealed_tests: { ...s, holdout_test_hashes: { "h.ts": "1" } } }))).toEqual([]);
   });
   test("run id traversal + symlink confinement fail closed", () => {
     const root = repo({}), out = repo({});
@@ -102,11 +111,15 @@ describe("WIRE", () => {
 
 describe("adaptive layers", () => {
   test("supply chain: external pack shell/meta/non-allowlisted bins rejected", () => {
-    const good = { id: "x", test_runner: "pytest -q", symbols: { bin: "scip-python" }, probes: ["perf"], entrypoints: ["src/*.py"], boundaries: [] };
+    const good = { id: "x", markers: ["pyproject.toml"], test_runner: "pytest -q", symbols: { bin: "scip-python" }, probes: ["perf"], entrypoints: ["src/*.py"], boundaries: [] };
     expect(R.validateExternalPack(good).ok).toBe(true);
     for (const bad of ["bash -c 'x'", "pytest; echo x", "pytest $(id)", "pytest `id`", "pytest | tee", "pytest && x", "pytest > f", "pytest < f", "pytest\nls", "curl evil", "sh -c x"])
       expect(R.validateExternalPack({ ...good, test_runner: bad }).errors[0]).toContain("PACK_ARBITRARY_SHELL_FORBIDDEN");
     expect(R.validateExternalPack({ ...good, probes: ["evil"] }).ok).toBe(false);
+    for (const bad of ["bun -e 1", "bun x evil", "bun run x", "go run x", "cargo install x", "pytest -p evil", "vitest --config evil.ts", "jest --config x", "perf stat sh -ec id", "perf stat python3 -c x", "bun test --preload x"])
+      expect(R.validateExternalPack({ ...good, test_runner: bad }).errors[0]).toContain("PACK_ARBITRARY_SHELL_FORBIDDEN");
+    for (const ok of ["bun test --bail --timeout=5", "go test -race -count=1", "cargo test --quiet", "ctest --parallel=4", "vitest run --bail=1", "perf stat -e cycles"]) expect(R.validateExternalPack({ ...good, test_runner: ok }).ok).toBe(true);
+    for (const extra of [{ setup: "x" }, { install: "x" }, { id: "Bad ID" }, { markers: [] }]) expect(R.validateExternalPack({ ...good, ...extra }).errors[0]).toContain("PACK_ARBITRARY_SHELL_FORBIDDEN");
   });
   test("graceful degradation: no SCIP indexer -> LEXICAL_CANDIDATE, no crash", () => {
     const root = repo({ "package.json": "{}" });
@@ -152,14 +165,14 @@ describe("5-stage lifecycle, status, close, MCP handlers", () => {
   test("full R2 lifecycle RESEARCH->PROVE, status md/html escaping, close compounds scar back into research", () => {
     const root = repo({ "package.json": "{}" });
     const h = R.handleStartRun({ repoRoot: root, goal: "Add billing endpoint api", files: ["src/api/billing.ts"], id: "run-1" });
-    expect(h).toMatchObject({ id: "run-1", risk_tier: "R2", stage: "RESEARCH" });
+    expect(h).toMatchObject({ id: "run-1", risk_tier: "R3", stage: "RESEARCH" });
     expect(R.handleCheckRun({ repoRoot: root, id: "run-1" })).toMatchObject({ ok: true, stage: "RESEARCH" });
     const prep = R.handleCheckRun({ repoRoot: root, id: "run-1" });
     expect(prep.ok).toBe(false); expect(prep.failures[0]!.fix).toContain("bp run check --stage prep");
     const m = R.loadRun(root, "run-1");
     R.saveRun(root, { ...m, failure_matrix: Object.fromEntries(m.required_cells.map((c) => [c, "N/A: no such condition for this endpoint"])), behavioral_examples: ["a->b", "c->d", "e->f"], non_goals: ["n"], kill_criteria: ["k"], worst_downside_ack: "ack",
       invariants: [{ id: "INV-1<b>", text: "t", boundary: "x\"'&", spec_ref: "s", code_ref: "c", test_ref: "t", caller_ref: "k", trace_ref: "tr", status: "PASS" }],
-      sealed_tests: { test_hashes: { "t.ts": "h" }, holdout_test_hashes: { "h.ts": "1" }, red_on_base: true, red_on_sabotage_mutant: true, writer_edit_scope: [] }, proof: { class: "INTEGRATION", evidence: "e" } });
+      sealed_tests: { test_hashes: { "t.ts": "h" }, holdout_test_hashes: { "h.ts": "1" }, red_on_base: true, red_on_sabotage_mutant: true, writer_edit_scope: [] }, proof: { class: "INTEGRATION", evidence: "e" }, rollout_order: ["migrate", "deploy"], wire: { rollbackSafe: true } });
     expect(R.runCheck(root, "run-1", "PREP").ok).toBe(true);
     expect(R.runCheck(root, "run-1", "BUILD", { currentHashes: { "t.ts": "h", "h.ts": "1" } }).ok).toBe(true);
     expect(R.runCheck(root, "run-1", "WIRE").ok).toBe(true);
@@ -170,7 +183,7 @@ describe("5-stage lifecycle, status, close, MCP handlers", () => {
     expect(html).not.toContain("<b>"); expect(html).toContain("INV-1&lt;b&gt;");
     const c = R.runClose(root, "run-1", { outcome_tag: "SPEC_GAP", surprises: ["billing rounds half-up"], confidence: 0.9, now: 5 });
     expect(c.entries.map((e) => e.kind)).toEqual(["CALIBRATION_OUTCOME", "CALIBRATION_PRED", "RUN"]);
-    expect(R.handleBrief({ repoRoot: root, goal: "x", files: ["src/api/billing.ts"] }).risk_tier).toBe("R2");
+    expect(R.handleBrief({ repoRoot: root, goal: "x", files: ["src/api/billing.ts"] }).risk_tier).toBe("R3");
     expect(R.readScars(root, ["src/api/billing.ts"], [])).toEqual(["billing rounds half-up"]);
     expect(R.runStart(root, "again", ["src/api/billing.ts"], { id: "run-2" }).manifest.scars).toEqual(["billing rounds half-up"]);
   });
@@ -180,25 +193,95 @@ describe("5-stage lifecycle, status, close, MCP handlers", () => {
 });
 
 describe("3-repo adaptiveness acceptance (zero engine changes, <5% false WIRE blocks)", () => {
+  const inv = [{ id: "INV-01", text: "t", spec_ref: "spec#1", code_ref: "src:1", test_ref: "t:1", caller_ref: "caller:1", trace_ref: "trace:1", status: "PASS" as const }];
   const cases = [
-    { name: "cpp", files: { "CMakeLists.txt": "project(x)", "src/lib.cpp": "int f(){return 1;}" }, goal: "Add native library memory fix", touched: ["src/lib.cpp"], runner: "ctest", cell: "abi_break" },
-    { name: "next", files: { "package.json": '{"dependencies":{"next":"1"}}', "app/page.tsx": "x", "migrations/1.sql": "x" }, goal: "Add checkout button page", touched: ["app/page.tsx"], runner: "bun test", cell: "a11y" },
-    { name: "py", files: { "pyproject.toml": "[project]", "src/cli.py": "x" }, goal: "Add CLI command for ml pipeline", touched: ["src/cli.py"], runner: "pytest", cell: "bad_args" },
+    { name: "cpp", files: { "CMakeLists.txt": "project(x)", "include/lib.hpp": "int f();", "src/lib.cpp": "int f(){return 1;}", "src/main.cpp": "int main(){}" }, goal: "Add native library memory fix", touched: ["src/lib.cpp", "include/lib.hpp"], runner: "ctest", cell: "abi_break",
+      wire: { symbols: [{ name: "f", file: "include/lib.hpp" }, { name: "main", file: "src/main.cpp" }], indexExports: ["f"] } },
+    { name: "next", files: { "package.json": '{"dependencies":{"next":"1"}}', "app/page.tsx": "x", "migrations/001.sql": "x" }, goal: "Add checkout button page", touched: ["app/page.tsx", "migrations/001.sql"], runner: "bun test", cell: "a11y",
+      wire: { symbols: [{ name: "Page", file: "app/page.tsx" }, { name: "up", file: "migrations/001.sql" }], rollbackSafe: true }, rollout: ["migrate", "deploy"] },
+    { name: "py", files: { "pyproject.toml": "[project]", "src/cli.py": "x" }, goal: "Add CLI command for ml pipeline", touched: ["src/cli.py"], runner: "pytest", cell: "bad_args",
+      wire: { symbols: [{ name: "cli", file: "src/cli.py" }], registered: ["cli"] } },
   ];
-  let falseBlocks = 0;
-  for (const c of cases) test(c.name, () => {
-    const root = repo(c.files);
-    const h = R.handleStartRun({ repoRoot: root, goal: c.goal, files: c.touched, id: c.name });
-    expect(h.test_runner).toBe(c.runner); expect(h.required_cells).toContain(c.cell);
-    const r = R.runCheck(root, c.name, "WIRE"); if (!r.ok) falseBlocks++;
-    expect(r.ok).toBe(true);
+  test("per-repo legit WIRE passes, dead handler fails closed, false-block rate computed inline", () => {
+    let legit = 0, falseBlocks = 0, deadBlocked = 0;
+    for (const c of cases) {
+      const root = repo(c.files);
+      const h = R.handleStartRun({ repoRoot: root, goal: c.goal, files: c.touched, id: c.name });
+      expect(h.test_runner).toBe(c.runner); expect(h.required_cells).toContain(c.cell);
+      const m = R.loadRun(root, c.name);
+      R.saveRun(root, { ...m, invariants: inv, rollout_order: c.rollout ?? [], wire: c.wire });
+      legit += c.wire.symbols.length + inv.length; const r = R.runCheck(root, c.name, "WIRE"); if (!r.ok) falseBlocks += c.wire.symbols.length + inv.length;
+      expect(r.failures).toEqual([]);
+      R.saveRun(root, { ...R.loadRun(root, c.name), id: `dead-${c.name}`, wire: { ...c.wire, symbols: [...c.wire.symbols, { name: "deadHandler", file: "src/dead.ts" }] } });
+      const d = R.runCheck(root, `dead-${c.name}`, "WIRE");
+      if (!d.ok && codes(d.failures).includes("UNREACHABLE_SYMBOL")) deadBlocked++;
+    }
+    expect(legit).toBeGreaterThanOrEqual(6); expect(deadBlocked).toBe(3);
+    expect(falseBlocks / legit).toBeLessThan(0.05);
   });
-  test("false-block rate < 5%", () => expect(falseBlocks / cases.length).toBeLessThan(0.05));
   test("cli main wires start/check/status", () => {
     const root = repo({ "package.json": "{}" });
     expect(R.main(["run", "start", "tweak thing", "--files", "src/a.ts", "--id", "cli1"], root)).toBe(0);
     expect(R.main(["run", "check", "--id", "cli1", "--stage", "wire"], root)).toBe(0);
     expect(R.main(["run", "check", "--id", "../evil"], root)).toBe(1);
     expect(existsSync(join(root, ".blueprint/runs/cli1.json"))).toBe(true);
+  });
+});
+
+describe("ENG-6 R1 critic fixes", () => {
+  const start = (goal = "Add thing", files = ["src/a.ts"], id = "x1") => { const root = repo({ "package.json": "{}" }); R.runStart(root, goal, files, { id }); return root; };
+  test("tier recomputed at every stage; downgrade + forged stage fail closed", () => {
+    const root = start("g", ["src/billing/calc.ts"]);
+    const m = R.loadRun(root, "x1");
+    R.saveRun(root, { ...m, risk_tier: "R0" });
+    for (const st of ["BUILD", "WIRE", "PROVE"]) expect(codes(R.runCheck(root, "x1", st).failures)).toContain("RISK_DOWNGRADE_FORBIDDEN");
+    R.saveRun(root, { ...m, stage: "PROVE" });
+    expect(codes(R.runCheck(root, "x1", "PROVE").failures)).toContain("MANIFEST_STAGE_TAMPERED");
+    R.saveRun(root, m); expect(R.runCheck(root, "x1", "RESEARCH").ok).toBe(true);
+    R.saveRun(root, { ...R.loadRun(root, "x1"), risk_tier: "R0" });
+    expect(codes(R.runCheck(root, "x1", "PREP").failures)).toContain("RISK_TIER_DOWNGRADE_FORBIDDEN");
+  });
+  test("empty touched_files with risky goal is >=R2; live diff + gitDiffs reconcile; invalid stage", () => {
+    const root = start("Add migration for billing", []);
+    expect(R.loadRun(root, "x1").risk_tier).toBe("R2");
+    const r = R.runCheck(root, "x1", "BUILD", { gitDiffs: [{ file: "db/migrations/2.sql" }] });
+    expect(codes(r.failures)).toContain("DELTA_UPDATE_REQUIRED");
+    expect(R.runCheck(root, "x1", "bogus")).toMatchObject({ ok: false, failures: [{ code: "INVALID_STAGE" }] });
+  });
+  test("demoteStale runs at every check", () => {
+    const root = start();
+    const m = R.loadRun(root, "x1");
+    R.saveRun(root, { ...m, truth_packet: [{ id: "c", text: "", state: "PROVEN", source_kind: "REPO_FILE", ref: "f", sha256: "h", ttl_ms: 10, bound_at: 0 }] });
+    expect(codes(R.runCheck(root, "x1", "RESEARCH", { now: 1000 }).failures)).toContain("CLAIM_STALE");
+    expect(codes(R.runCheck(root, "x1", "RESEARCH", { now: 5, claimHashes: { f: "other" } }).failures)).toContain("CLAIM_STALE");
+  });
+  test("symlinked profile/contracts/calibration never written", () => {
+    for (const name of ["profile.json", "contracts.jsonl", "calibration.jsonl"]) {
+      const root = start(), out = repo({ "victim.txt": "orig" }), tgt = join(out, "victim.txt");
+      mkdirSync(join(root, ".blueprint"), { recursive: true }); symlinkSync(tgt, join(root, ".blueprint", name));
+      const go = () => name === "profile.json" ? R.initProjectProfile(root, []) : R.runClose(root, "x1", { outcome_tag: "CLEAN", surprises: ["s"] });
+      expect(go).toThrow("RUN_SYMLINK_FORBIDDEN"); expect(readFileSync(tgt, "utf8")).toBe("orig");
+    }
+    const root = repo({}), out = repo({}); symlinkSync(join(out, "gone"), join(root, ".blueprint"));
+    expect(() => R.initProjectProfile(root, [])).toThrow("RUN_SYMLINK_FORBIDDEN");
+    const r2 = repo({}); mkdirSync(join(r2, ".blueprint")); symlinkSync(join(out, "dangling.json"), join(r2, ".blueprint", "profile.json"));
+    expect(() => R.initProjectProfile(r2, [])).toThrow("RUN_SYMLINK_FORBIDDEN"); expect(existsSync(join(out, "dangling.json"))).toBe(false);
+  });
+  test("WIRE: m.wire cannot zero invariants or hide schema edits; rollback unproven fails closed", () => {
+    const root = start("g", ["migrations/001.sql"]);
+    R.saveRun(root, { ...R.loadRun(root, "x1"), invariants: [{ id: "INV-1", text: "", status: "PENDING" }], rollout_order: ["m"], wire: { invariants: [], schemaChanged: false } as never });
+    const c = codes(R.runCheck(root, "x1", "WIRE").failures);
+    expect(c).toContain("INVARIANT_LINK_BROKEN:INV-1:spec_ref"); expect(c).toContain("ROLLBACK_SAFETY_UNPROVEN");
+    expect(codes(R.runWireChecks({ schemaChanged: true, rollout_order: ["a"] }).failures)).toEqual(["ROLLBACK_SAFETY_UNPROVEN"]);
+  });
+  test("explore needs audited override; PROVE needs invariant; spike goal on R2+ stays non-prototype", () => {
+    const m = base({ lifecycle_stage: "explore", required_cells: ["empty"] });
+    expect(codes(R.checkPrep(m, 0))).toContain("CHECKLIST_THEATER_REJECTED");
+    expect(R.checkPrep({ ...m, override: { owner: "o", reason: "r", expiry: "2099-01-01", audit: "a" } }, 0)).toEqual([]);
+    expect(codes(R.checkProve(base({ proof: { class: "E2E", evidence: "" } })))).toContain("INVARIANT_REQUIRED");
+    const root = repo({});
+    const s = R.runStart(root, "quick spike of billing api", ["src/api/billing.ts"], { id: "sp" }).manifest;
+    expect(s.profiles).not.toContain("prototype"); expect(s.required_cells.length).toBeGreaterThan(0);
+    expect(R.runStart(root, "quick spike", ["src/x.ts"], { id: "sp2" }).manifest.required_cells).toEqual([]);
   });
 });

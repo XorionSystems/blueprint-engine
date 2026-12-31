@@ -33,6 +33,7 @@ export function runWireChecks(w: WireInput): { ok: boolean; failures: Failure[] 
   }
   if ((w.schemaChanged || w.apiChanged) && !(w.rollout_order ?? []).length) f("ROLLOUT_ORDER_MISSING", "schema/API edit", "declare rollout_order");
   if ((w.schemaChanged || w.apiChanged) && w.rollbackSafe === false) f("ROLLBACK_UNSAFE", "no safe rollback", "add backward-compatible step / down migration");
+  else if ((w.schemaChanged || w.apiChanged) && w.rollbackSafe !== true) f("ROLLBACK_SAFETY_UNPROVEN", "schema/API edit without rollbackSafe===true", "prove rollback safety explicitly");
   for (const n of w.newFiles ?? []) if (/\b(TODO|FIXME|XXX)\b|NotImplemented|throw new Error\(["']stub/.test(n.text)) f("STUB_LEFTOVER", n.path, `remove stub/TODO in ${n.path}`);
   for (const p of w.pins ?? []) if (p.declared !== p.actual) f("STALE_PIN", `${p.name}: ${p.declared} != ${p.actual}`, `regenerate ${p.name}`);
   return { ok: !out.length, failures: out };

@@ -1,5 +1,6 @@
 /** Single Run Manifest: schema, semantic risk tiering, mid-flight drift reconciliation, fail-closed validators. Zero-dep, network-free. */
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "node:fs";
 import { join, sep } from "node:path";
 
 export type Tier = "R0" | "R1" | "R2" | "R3";
@@ -39,24 +40,43 @@ function runFile(root: string, id: string, create: boolean): string {
   if (existsSync(f) && lstatSync(f).isSymbolicLink()) throw new Error("RUN_SYMLINK_FORBIDDEN");
   return f;
 }
-export const saveRun = (root: string, m: RunManifest): void => writeFileSync(runFile(root, m.id, true), JSON.stringify(m, null, 2));
+const lst = (p: string) => { try { return lstatSync(p); } catch { return null; } };
+/** The ONLY writer under .blueprint/: lstat every dir + target (no symlinks, even dangling), realpath confinement, O_NOFOLLOW open. */
+export function safeWriteBlueprintFile(root: string, rel: string, content: string, append = false): void {
+  const parts = rel.split("/");
+  if (parts[0] !== ".blueprint" || parts.length < 2 || parts.some((p) => !p || p === "." || p === "..")) throw new Error("RUN_PATH_ESCAPE");
+  const real = realpathSync(root); let cur = root;
+  for (const p of parts.slice(0, -1)) { cur = join(cur, p); if (lst(cur)?.isSymbolicLink()) throw new Error("RUN_SYMLINK_FORBIDDEN"); if (!existsSync(cur)) mkdirSync(cur); }
+  if (!realpathSync(cur).startsWith(real + sep)) throw new Error("RUN_PATH_ESCAPE");
+  const f = join(cur, parts.at(-1)!);
+  if (lst(f)?.isSymbolicLink()) throw new Error("RUN_SYMLINK_FORBIDDEN");
+  const fd = openSync(f, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | (append ? constants.O_APPEND : constants.O_TRUNC), 0o644);
+  try { writeSync(fd, content); } finally { closeSync(fd); }
+}
+export function saveRun(root: string, m: RunManifest): void {
+  if (typeof m.id !== "string" || !RUN_ID_RE.test(m.id)) throw new Error("RUN_ID_INVALID");
+  safeWriteBlueprintFile(root, `.blueprint/runs/${m.id}.json`, JSON.stringify(m, null, 2));
+}
 export function loadRun(root: string, id: string): RunManifest {
   const f = runFile(root, id, false);
   if (!existsSync(f)) throw new Error("RUN_NOT_FOUND");
   return JSON.parse(readFileSync(f, "utf8")) as RunManifest;
 }
 
-// ---- Trap #4: semantic-diff risk classifier ----
-const COMMENT = /^\s*(\/\/|#|\*|\/\*|\*\/|--|<!--|"""|''')/, DOC = /\.(md|mdx|txt|rst)$|(^|\/)docs?\//i;
-const R3_PATH = /(^|\/)(migrations?|schema)\/|\.sql$|\.hpp?$|(^|\/)abi\b/i, R2_PATH = /auth|payment|billing|stripe|money|crypto|secret|permission|\.proto$|openapi|CMakeLists/i;
+// ---- Trap #4: semantic-diff risk classifier (path first; comment downgrade is extension-aware) ----
+const DOC = /\.(md|mdx|txt|rst)$|(^|\/)docs?\//i;
+const R3_PATH = /(^|\/)(migrations?)\/|\.sql$|\.hpp?$|billing|stripe|payment|auth|oauth|crypto|secret|(^|[/_.-])abi\b/i, R2_PATH = /(^|\/)(api|routes?|schema)\/|security|policy|webhook|mcp|deploy|money|permission|\.proto$|openapi|CMakeLists/i;
 const R3_LINE = /\b(ALTER|CREATE|DROP)\s+TABLE\b|\bmigrat|\bABI\b|boundary:/i, R2_LINE = /\b(auth\w*|token|password|charge|payment|price|amount|balance|refund|permission|session)\b/i;
+const CMT_RE = (f: string): RegExp | null => /\.(c|cc|cpp|h|hpp|ts|tsx|js|jsx|go|rs|java)$/i.test(f) ? /^\s*\/\// : /\.(py|sh|ya?ml|toml)$/i.test(f) ? /^\s*#/ : /\.sql$/i.test(f) ? /^\s*-- / : null;
 export function classifySemanticRiskTier(file: string, diff?: string): Tier {
   if (DOC.test(file)) return "R0";
-  const lines = diff === undefined ? null : diff.split("\n").filter((l) => /^[+-](?![+-]{2})/.test(l)).map((l) => l.slice(1)).filter((l) => l.trim());
-  if (lines && lines.every((l) => COMMENT.test(l))) return "R0";
-  if (R3_PATH.test(file) || lines?.some((l) => R3_LINE.test(l))) return "R3";
-  if (R2_PATH.test(file) || lines?.some((l) => R2_LINE.test(l))) return "R2";
-  return "R1";
+  const path: Tier = R3_PATH.test(file) ? "R3" : R2_PATH.test(file) ? "R2" : "R1";
+  if (!diff || !diff.trim()) return path;
+  const lines = diff.split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---) /.test(l)).map((l) => l.slice(1)).filter((l) => l.trim());
+  const cm = CMT_RE(file);
+  if (lines.length && cm && lines.every((l) => cm.test(l))) return "R0";
+  const line: Tier = lines.some((l) => R3_LINE.test(l)) ? "R3" : lines.some((l) => R2_LINE.test(l)) ? "R2" : "R1";
+  return TIER_RANK[line] > TIER_RANK[path] ? line : path;
 }
 export const computeRiskTier = (changes: { file: string; diff?: string }[]): Tier =>
   changes.reduce<Tier>((t, c) => { const x = classifySemanticRiskTier(c.file, c.diff); return TIER_RANK[x] > TIER_RANK[t] ? x : t; }, "R0");
@@ -78,12 +98,13 @@ export const cellOk = (v: unknown): boolean => typeof v === "string" && (NA_OK.t
 export function checkRisk(m: RunManifest, computed: Tier): Failure[] {
   return TIER_RANK[m.risk_tier] < TIER_RANK[computed] ? [F("RISK_DOWNGRADE_FORBIDDEN", `${m.risk_tier} < computed ${computed}`, "restore computed risk_tier")] : [];
 }
+export const VERIFIED_KINDS = ["REPO_FILE", "S1_LOCKFILE_ADVISORY", "DB_CATALOG", "HUMAN_SIGNED"];
 export function checkClaims(m: RunManifest): Failure[] {
   const out: Failure[] = [];
   for (const c of m.truth_packet) {
     if (c.state === "PROVEN") {
-      if (c.source_kind === "S2_WEB_DISCOVERY") out.push(F("S2_LAUNDERING_FORBIDDEN", c.id, "keep S2 claims ASSUMED until an S1 ref+sha256 proves them"));
-      else if (!c.ref || !c.sha256 || !c.ttl_ms) out.push(F("PROVEN_UNBOUND", c.id, "bind ref + sha256 + ttl_ms or mark ASSUMED"));
+      if (!c.ref || !c.sha256 || !c.ttl_ms) out.push(F("PROVEN_UNBOUND", c.id, "bind ref + sha256 + ttl_ms or mark ASSUMED"));
+      else if (/^https?:\/\//i.test(c.ref) || !VERIFIED_KINDS.includes(c.source_kind ?? "")) out.push(F("S2_LAUNDERING_FORBIDDEN", c.id, "keep web/unverified claims ASSUMED until a verified-kind ref+sha256 proves them"));
     } else if (c.state === "STALE") out.push(F("CLAIM_STALE", c.id, "re-prove claim against current hashes"));
     else if (c.state === "ASSUMED" && !c.spike_cmd) out.push(F("ASSUMED_NO_SPIKE", c.id, "add 5s read-only spike_cmd"));
     else if (c.state === "UNKNOWN" && !c.owner_question) out.push(F("UNKNOWN_NO_QUESTION", c.id, "add owner_question"));
@@ -98,7 +119,7 @@ export function checkOverride(o: Override | undefined, now: number): Failure[] {
 }
 export function checkPrep(m: RunManifest, now: number): Failure[] {
   const out = checkOverride(m.override, now);
-  if (TIER_RANK[m.risk_tier] < 2 || (m.lifecycle_stage === "explore" && !out.length)) return out;
+  if (TIER_RANK[m.risk_tier] < 2 || (m.lifecycle_stage === "explore" && !!m.override && !out.length)) return out;
   for (const k of m.required_cells) if (!cellOk(m.failure_matrix[k])) out.push(F("CHECKLIST_THEATER_REJECTED", k, `fill cell "${k}" with a checkable condition`));
   const n = m.behavioral_examples?.length ?? 0;
   if (n < 3 || n > 5) out.push(F("INTENT_EXAMPLES_REQUIRED", `${n} examples`, "add 3-5 input->output examples incl. 1 surprising edge"));
@@ -123,7 +144,33 @@ export function checkProve(m: RunManifest): Failure[] {
   if (TIER_RANK[m.risk_tier] < 2) return [];
   const out: Failure[] = [];
   if (!["INTEGRATION", "E2E", "LIVE"].includes(m.proof?.class ?? "")) out.push(F("WEAK_PROOF_CLASS", m.proof?.class ?? "none", "run an INTEGRATION/E2E/LIVE proof (not grep/mock-only)"));
+  if (!m.invariants.length) out.push(F("INVARIANT_REQUIRED", m.id, "R2/R3 PROVE needs >=1 INV-*"));
   for (const i of m.invariants) if (i.status !== "PASS") out.push(F("INVARIANT_NOT_PASS", i.id, "prove invariant end-to-end"));
   if (!m.sealed_tests?.holdout_test_hashes || !Object.keys(m.sealed_tests.holdout_test_hashes).length) out.push(F("HOLDOUT_MISSING", m.id, "seal 1-2 hidden holdout cases"));
+  return out;
+}
+
+// ---- tier helpers + tamper-evident stage receipts (sibling jsonl; hash chain over prev|stage|tier|files|time) ----
+export const maxTier = (...t: Tier[]): Tier => t.reduce((a, b) => (TIER_RANK[b] > TIER_RANK[a] ? b : a), "R0" as Tier);
+export const goalTier = (goal: string, files: string[]): Tier => (!files.length && /migrat|auth|payment|schema|billing|deploy|security/i.test(goal) ? "R2" : "R0");
+export interface Receipt { prev: string; stage: Stage; risk_tier: Tier; files_sha256: string; checked_at: number; hash: string }
+const sh = (s: string) => createHash("sha256").update(s).digest("hex");
+const rh = (r: Omit<Receipt, "hash">) => sh([r.prev, r.stage, r.risk_tier, r.files_sha256, r.checked_at].join("|"));
+const rcpt = (root: string, id: string) => join(runDir(root, false), `${id}.receipts.jsonl`);
+export function loadReceipts(root: string, id: string): Receipt[] {
+  const f = rcpt(root, id);
+  if (lst(f)?.isSymbolicLink()) throw new Error("RUN_SYMLINK_FORBIDDEN");
+  return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Receipt) : [];
+}
+export function sealReceipt(root: string, id: string, stage: Stage, tier: Tier, files: string[], now: number): void {
+  const prev = loadReceipts(root, id).at(-1)?.hash ?? "", r = { prev, stage, risk_tier: tier, files_sha256: sh([...files].sort().join("\n")), checked_at: now };
+  safeWriteBlueprintFile(root, `.blueprint/runs/${id}.receipts.jsonl`, JSON.stringify({ ...r, hash: rh(r) }) + "\n", true);
+}
+export function verifyReceipts(m: RunManifest, rs: Receipt[]): Failure[] {
+  let prev = "", top: Tier = "R0";
+  for (const r of rs) { if (r.prev !== prev || r.hash !== rh(r)) return [F("MANIFEST_STAGE_TAMPERED", "receipt chain broken", "restore .blueprint/runs receipts")]; prev = r.hash; top = maxTier(top, r.risk_tier); }
+  const want = Math.min(rs.length ? STAGES.indexOf(rs.at(-1)!.stage) + 1 : 0, STAGES.length - 1), out: Failure[] = [];
+  if (STAGES.indexOf(m.stage) !== want) out.push(F("MANIFEST_STAGE_TAMPERED", `stage ${m.stage} != sealed ${STAGES[want]}`, "restore manifest stage; stages advance only via bp run check"));
+  if (TIER_RANK[m.risk_tier] < TIER_RANK[top]) out.push(F("RISK_TIER_DOWNGRADE_FORBIDDEN", `${m.risk_tier} < sealed ${top}`, "restore sealed risk_tier"));
   return out;
 }
