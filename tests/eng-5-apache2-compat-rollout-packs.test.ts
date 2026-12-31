@@ -252,7 +252,7 @@ describe("shadow contracts", () => {
 describe("contract packs", () => {
   const bad6 = [
     { path: "a.sql", text: "SET search_path = x;" }, { path: "db.ts", text: "new Database('x.db')" },
-    { path: "wh.ts", text: "import stripe; // webhook handler\nreq.body" }, { path: "p.json", text: '{"Action": "*"}' },
+    { path: "wh.ts", text: "import stripe; const webhook = 1;\nreq.body" }, { path: "p.json", text: '{"Action": "*"}' },
     { path: "c.tsx", text: '"use client"\nimport "server-only"' }, { path: "q.hpp", text: 'extern "C" std::string f(); // SPSC' },
   ];
   test("6 packs pinned, each catches its footgun, clean passes", () => {
@@ -260,7 +260,7 @@ describe("contract packs", () => {
     const hit = new Set(evaluateContractPacks(bad6).map((f) => f.pack));
     expect(hit.size).toBe(6);
     const clean = [{ path: "a.sql", text: "SET LOCAL x = 1; select pg_advisory_xact_lock(1)" }, { path: "db.ts", text: "new Database(); PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL" },
-      { path: "wh.ts", text: "stripe webhook constructEvent(); event.id" }, { path: "c.tsx", text: '"use client"\nexport const A = 1' }, { path: "q.hpp", text: "SPSC alignas(64) std::atomic<int> h;" }];
+      { path: "wh.ts", text: "stripe webhook constructEvent(); if (seen.has(event.id)) return;" }, { path: "c.tsx", text: '"use client"\nexport const A = 1' }, { path: "q.hpp", text: "SPSC alignas(64) std::atomic<int> h;" }];
     expect(evaluateContractPacks(clean)).toEqual([]);
     expect(Buffer.byteLength(formatCheckPacksMcpResult(evaluateContractPacks(bad6)).content[0]!.text, "utf8")).toBeLessThanOrEqual(2048);
     const quoted = Array.from({ length: 8 }, (_, i) => ({ pack: "p", rule: "r", path: "x", witness: '"\\'.repeat(100) + i }));
@@ -270,7 +270,7 @@ describe("contract packs", () => {
   test("pack footguns: SET anchoring, SESSION, extern C block, comments before use client, NODE_ENV, unknown only", () => {
     const hit = (text: string) => evaluateContractPacks([{ path: "f", text }], ["pg-pgbouncer-tx"]).length;
     expect(hit("UPDATE t SET col = 1 WHERE id = 2")).toBe(0);
-    expect(hit("set search_path to x")).toBe(1);
+    expect(evaluateContractPacks([{ path: "f.sql", text: "set search_path to x" }], ["pg-pgbouncer-tx"]).length).toBe(1); // lowercase SQL only in .sql (R2 P1-B)
     expect(hit("BEGIN; SET SESSION statement_timeout = 5")).toBe(1);
     expect(hit("select pg_try_advisory_lock(1)")).toBe(1);
     const react = (text: string) => evaluateContractPacks([{ path: "c.tsx", text }], ["react-next-boundary"]).length;

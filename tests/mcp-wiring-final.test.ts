@@ -34,7 +34,7 @@ describe("final thin MCP wiring", () => {
   test("bp_check_packs: finds a real violation, rejects malformed/oversized", async () => {
     const hit = await run(base, "bp_check_packs", { files: [{ path: "c.tsx", text: '"use client"\nexport const k = process.env.SECRET_KEY;' }] });
     expect(hit.r.status).toBe(200); expect(hit.j.ok).toBe(false); expect(hit.j.findings[0].pack).toContain("react-next-boundary"); expect(hit.j._prefix.startsWith("bp_check_packs FAIL")).toBe(true);
-    expect((await run(base, "bp_check_packs", { files: [{ path: "w.ts", text: "import Stripe from 'stripe'; // webhook" }], packs: ["stripe-webhook-idempotency"] })).j.ok).toBe(false);
+    expect((await run(base, "bp_check_packs", { files: [{ path: "w.ts", text: "import Stripe from 'stripe'; export function webhook() {}" }], packs: ["stripe-webhook-idempotency"] })).j.ok).toBe(false);
     expect((await run(base, "bp_check_packs", { files: [{ path: "ok.ts", text: "export const x = 1;" }] })).j.ok).toBe(true);
     const big = { path: "b.ts", text: "x".repeat(300 * 1024) };
     for (const bad of [{}, { files: [] }, { files: [{ path: "a" }] }, { files: [{ path: "a", text: "t", x: 1 }] }, { files: [big] }, { files: Array.from({ length: 65 }, (_, i) => ({ path: `${i}`, text: "" })) }, { files: [{ path: "a", text: "t" }], packs: ["nope"] }, { files: [{ path: "a", text: "t" }], packs: [1] }])

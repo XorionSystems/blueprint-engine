@@ -33,12 +33,63 @@ function abiStdTypes(f: PackFile): string | null {
 }
 const m = (re: RegExp, w: string) => (f: PackFile) => { const x = re.exec(f.text); return x ? `${f.path}: ${w} (${x[0].slice(0, 40)})` : null; };
 const lack = (when: RegExp, need: RegExp, w: string) => (f: PackFile) => (when.test(f.text) && !need.test(f.text) ? `${f.path}: ${w}` : null);
+/** O(n) single-pass comment stripper (no backtracking): drops line, block and (for .sql) `--` comments outside string and JS regex literals; keeps newlines. `py` keeps `//` (floor division). */
+const RX_KW = /(?:^|[^\w$.])(?:return|case|throw|typeof|void|in|of|delete|new|else|do|yield|await)$/;
+export function stripComments(src: string, sql = false, py = false): string {
+  const parts: string[] = []; let i = 0, noRx = -1, lastSig = "\n", lastSigPos = -1; const n = src.length;
+  const sig = (end: number) => { lastSig = src[end]!; lastSigPos = end; };
+  while (i < n) {
+    const c = src[i]!;
+    if (c === "/" && src[i + 1] === "/" && !py || sql && c === "-" && src[i + 1] === "-") { while (i < n && src[i] !== "\n") i++; parts.push(" "); }
+    else if (c === "/" && src[i + 1] === "*" && !py) { const e = src.indexOf("*/", i + 2); const j = e < 0 ? n : e + 2; const nl = src.slice(i, j).replace(/[^\n]/g, ""); parts.push(" " + nl); if (nl) lastSig = "\n"; i = j; }
+    else if (c === '"' || c === "'" || c === "`") { let j = i + 1; while (j < n && src[j] !== c && (c === "`" || src[j] !== "\n")) j += src[j] === "\\" ? 2 : 1; j = Math.min(j + 1, n); parts.push(src.slice(i, j)); sig(j - 1); i = j; }
+    else if (c === "\\") { const j = Math.min(i + 2, n); parts.push(src.slice(i, j)); sig(j - 1); i = j; }
+    else if (c === "/" && !sql && !py && i >= noRx && regexAllowed(src, lastSig, lastSigPos)) {
+      let j = i + 1, cls = false;
+      while (j < n && src[j] !== "\n" && (cls || src[j] !== "/")) { const d = src[j]; if (d === "\\") j++; else if (d === "[") cls = true; else if (d === "]") cls = false; j++; }
+      if (j < n && src[j] === "/") { j++; while (j < n && /[a-z]/i.test(src[j]!)) j++; parts.push(src.slice(i, j)); sig(j - 1); i = j; }
+      else { noRx = j; parts.push(c); sig(i); i++; }
+    }
+    else { parts.push(c); if (c === "\n") lastSig = "\n"; else if (c !== " " && c !== "\t") sig(i); i++; }
+  }
+  return parts.join("");
+}
+/** True when a `/` after the last significant char starts a regex literal (not division). Reads only flat `src`. */
+function regexAllowed(src: string, lastSig: string, pos: number): boolean {
+  if (lastSig === "\n" || "=([,:;!&|?{}~+-*%^<>".includes(lastSig)) return true;
+  return RX_KW.test(src.slice(Math.max(0, pos - 10), pos + 1));
+}
+const CODE_CACHE = new WeakMap<PackFile, { path: string; text: string; out: string }>();
+const code = (f: PackFile) => { const c = CODE_CACHE.get(f); if (c && c.path === f.path && c.text === f.text) return c.out; const out = stripComments(f.text, /\.sql$/i.test(f.path), /\.py$/i.test(f.path)); CODE_CACHE.set(f, { path: f.path, text: f.text, out }); return out; };
+const mc = (re: RegExp, w: string) => (f: PackFile) => { const x = re.exec(code(f)); return x ? `${f.path}: ${w} (${x[0].slice(0, 40)})` : null; };
+const SERVER_MOD = /^(?:node:)?(?:fs|fs\/promises|crypto|child_process|net|tls|dns|pg|postgres|bun:sqlite)$/;
+/** "use client" leak: server-only marker, private env, or a value (non-type) import of a Node/DB module or `/server/` path. */
+function clientLeak(f: PackFile): string | null {
+  if (!hasLeadingUseClient(f.text)) return null;
+  const t = code(f), w = (x: string) => `${f.path}: "use client" module touches server-only code/env (${x.slice(0, 40).trim()})`;
+  const a = /server-only|process\.env\.(?!NEXT_PUBLIC_|NODE_ENV\b)\w+|\brequire\(\s*["'](?:node:)?(?:fs|child_process|pg|bun:sqlite)["']\s*\)/.exec(t); if (a) return w(a[0]);
+  const bare = /\bimport\s*["']((?:node:)?fs)["']/.exec(t); if (bare) return w(bare[0]);
+  for (const x of t.matchAll(/\bimport\s+(?!type\b)(\*\s+as\s+\w+|\w+(?:\s*,\s*\{[^{}]*\})?|\{[^{}]*\})\s*from\s*["']([^"']+)["']/g)) {
+    const spec = x[1]!, from = x[2]!;
+    if (!SERVER_MOD.test(from) && !/(?:^|\/)server\//.test(from)) continue;
+    if (spec.startsWith("{") && spec.slice(1, -1).split(",").every((p) => !p.trim() || /^type\s/.test(p.trim()))) continue;
+    return w(x[0]);
+  }
+  return null;
+}
+const isWebhook = (f: PackFile, t: string) => /stripe/i.test(`${f.path}\n${t}`) && (/webhook|stripe-signature/i.test(`${f.path}\n${t}`) || /(?:\bcase\s*|[=!]==?\s*|\.on\(\s*)["\'`](?:checkout\.session|payment_intent|invoice|customer\.subscription|charge)\.[a-z_.]+["\'`]|["\'`](?:checkout\.session|payment_intent|invoice|customer\.subscription|charge)\.[a-z_.]+["\'`]\s*:/.test(t));
+const stripeRule = (bad: (t: string) => boolean, w: string) => (f: PackFile) => { const t = code(f); return isWebhook(f, t) && bad(t) ? `${f.path}: ${w}` : null; };
+const PG_SQL = /\b(?:LISTEN\s+\w+|pg_(?:try_)?advisory_lock\s*\(|PREPARE\s+\w+\s+AS\b|CREATE\s+TEMP(?:ORARY)?\s+TABLE\b|RESET\s+ALL\b|DEALLOCATE\s+(?:ALL|\w+))|(?:^|[;`"'])\s*SET\s+(?:SESSION\s+)?(?!LOCAL\b|TRANSACTION\b)[a-z_][a-z0-9_.]*(?:\s+[a-z_][a-z0-9_.]*)?\s*(?:=|\bTO\b)/i;
+// Non-.sql: UPPERCASE SQL keywords only (lowercase SQL inside TS strings is an intentional FP trade-off); only the pg_*advisory_lock function stays case-insensitive.
+const PG_CODE = /\b(?:LISTEN\s+\w+|PREPARE\s+\w+\s+AS\b|CREATE\s+TEMP(?:ORARY)?\s+TABLE\b|RESET\s+ALL\b|DEALLOCATE\s+(?:ALL|\w+))|(?:^|[;`"'])\s*SET\s+(?:SESSION\s+)?(?!LOCAL\b|TRANSACTION\b)[a-zA-Z_][\w.]*(?:\s+[a-zA-Z_][\w.]*)?\s*(?:=|\bTO\b)/;
+const PG_ADV = /\bpg_(?:try_)?advisory_lock\s*\(/i;
+const pgSessionState = (f: PackFile) => { const t = code(f), x = /\.sql$/i.test(f.path) ? PG_SQL.exec(t) : PG_CODE.exec(t) ?? PG_ADV.exec(t); return x ? `${f.path}: session state breaks PgBouncer transaction pooling (${x[0].slice(0, 40)})` : null; };
 export const PACK_REGISTRY: Pack[] = [
-  { id: "pg-pgbouncer-tx", version: "1.0.0", rules: [{ rule: "no-session-state", test: m(/\b(?:LISTEN\s+\w+|pg_(?:try_)?advisory_lock\(|PREPARE\s+\w+\s+AS)|(?:^|;)\s*SET\s+(?!LOCAL\b)\w+(?:\s+\w+)?\s*(?:=|\bTO\b)/i, "session state breaks PgBouncer transaction pooling") }] },
+  { id: "pg-pgbouncer-tx", version: "1.0.0", rules: [{ rule: "no-session-state", test: pgSessionState }] },
   { id: "sqlite-wal-fk", version: "1.0.0", rules: [{ rule: "fk-pragma", test: lack(/sqlite|new Database\(/i, /foreign_keys\s*=\s*(ON|1)/i, "SQLite opened without PRAGMA foreign_keys=ON") }, { rule: "wal", test: lack(/new Database\(/, /journal_mode\s*=\s*WAL/i, "SQLite without WAL") }] },
-  { id: "stripe-webhook-idempotency", version: "1.0.0", rules: [{ rule: "verify-signature", test: lack(/stripe/i, /constructEvent|verifyHeader/, "webhook without signature verification") }, { rule: "dedupe-event-id", test: (f) => { const lc = f.text.toLowerCase(); return lc.includes("stripe") && lc.includes("webhook") && !/event\.id|processed_events|idempotency/i.test(f.text) ? `${f.path}: webhook handler without event.id dedupe` : null; } }] },
-  { id: "aws-iam-ddb-eb", version: "1.0.0", rules: [{ rule: "iam-wildcard", test: m(/["']?(?:Action|Resource)["']?\s*:[\s\[]*["'](?:\*|[a-z0-9-]+:\*)["']/i, "IAM wildcard") }, { rule: "putevents-failed", test: lack(/PutEvents/, /FailedEntryCount/, "EventBridge PutEvents without FailedEntryCount check") }] },
-  { id: "react-next-boundary", version: "1.0.0", rules: [{ rule: "client-server-leak", test: (f) => (hasLeadingUseClient(f.text) && /server-only|process\.env\.(?!NEXT_PUBLIC_|NODE_ENV\b)\w+|from ["'](node:)?fs["']/.test(f.text) ? `${f.path}: "use client" module touches server-only code/env` : null) }] },
+  { id: "stripe-webhook-idempotency", version: "1.0.0", rules: [{ rule: "verify-signature", test: stripeRule((t) => !/\b(?:constructEvent|verifyHeader)(?:Async)?\b/.test(t), "webhook without signature verification") }, { rule: "dedupe-event-id", test: stripeRule((t) => !(/\bprocessed_events\b|\bwebhook_events\b|idempotenc|\bON\s+CONFLICT\b/i.test(t) || (/\b(?:event|evt|ev|webhookEvent)\.id\b/.test(t) && /\b(?:seen|processed|dedupe|processedEvents)\b/i.test(t))), "webhook handler without event.id dedupe") }] },
+  { id: "aws-iam-ddb-eb", version: "1.0.0", rules: [{ rule: "iam-wildcard", test: m(/["']?(?:Action|Resource)["']?\s*:[\s\[]*["'](?:\*|[a-z0-9-]+:\*)["']/i, "IAM wildcard") }, { rule: "putevents-failed", test: (f) => { const t = code(f); return /\b(?:PutEvents|putEvents|PutEventsCommand)\b/.test(t) && !/\bFailedEntryCount\b/.test(t) ? `${f.path}: EventBridge PutEvents without FailedEntryCount check` : null; } }] },
+  { id: "react-next-boundary", version: "1.0.0", rules: [{ rule: "client-server-leak", test: clientLeak }] },
   { id: "cpp23-abi-spsc", version: "1.0.0", rules: [{ rule: "abi-std-types", test: abiStdTypes }, { rule: "spsc-false-sharing", test: lack(/\bSPSC\b|spsc/i, /alignas\(/, "SPSC indices without alignas cache-line padding") }] },
 ];
 export const listContractPacks = () => PACK_REGISTRY.map((p) => ({ id: `${p.id}@${p.version}`, rules: p.rules.map((r) => r.rule) }));
