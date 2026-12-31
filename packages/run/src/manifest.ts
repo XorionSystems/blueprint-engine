@@ -153,10 +153,10 @@ export function checkProve(m: RunManifest): Failure[] {
 // ---- tier helpers + tamper-evident stage receipts (sibling jsonl; hash chain over prev|stage|tier|files|time) ----
 export const maxTier = (...t: Tier[]): Tier => t.reduce((a, b) => (TIER_RANK[b] > TIER_RANK[a] ? b : a), "R0" as Tier);
 export const goalTier = (goal: string, files: string[]): Tier => (!files.length && /migrat|auth|payment|schema|billing|deploy|security/i.test(goal) ? "R2" : "R0");
-export interface Receipt { prev: string; stage: Stage | "INIT"; risk_tier: Tier; manifest_sha256: string; files: string[]; files_sha256: string; base_commit_sha: string; head_sha?: string; tree_sha?: string; checked_at: number; hash: string; sig?: string; unsigned_local_receipt?: boolean }
+export interface Receipt { prev: string; stage: Stage | "INIT" | "AMEND"; rewind_to?: Stage; risk_tier: Tier; manifest_sha256: string; files: string[]; files_sha256: string; base_commit_sha: string; head_sha?: string; tree_sha?: string; checked_at: number; hash: string; sig?: string; unsigned_local_receipt?: boolean }
 export interface GitState { head?: string; tree?: string }
 const sh = (s: string) => createHash("sha256").update(s).digest("hex");
-const rh = (r: Omit<Receipt, "hash" | "sig" | "unsigned_local_receipt">) => sh([r.prev, r.stage, r.risk_tier, r.manifest_sha256, r.files_sha256, r.base_commit_sha, r.head_sha ?? "", r.tree_sha ?? "", r.checked_at].join("|"));
+const rh = (r: Omit<Receipt, "hash" | "sig" | "unsigned_local_receipt">) => sh([r.prev, r.stage, r.rewind_to ?? "", r.risk_tier, r.manifest_sha256, r.files_sha256, r.base_commit_sha, r.head_sha ?? "", r.tree_sha ?? "", r.checked_at].join("|"));
 const canon = (v: unknown): unknown => Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon((v as Record<string, unknown>)[k])])) : v;
 /** Per-stage frozen subset: INIT binds identity; RESEARCH adds truth_packet; PREP+ adds the plan (BUILD/WIRE/PROVE legitimately add sealed_tests/wire/proof/invariant status+refs). */
 const msha = (m: RunManifest, s: string) => { const n = s === "INIT" ? 0 : Math.min(STAGES.indexOf(s as Stage) + 1, 2), x = { id: m.id, goal: m.goal, base_commit_sha: m.base_commit_sha, started_at: m.metrics.started_at, ...(n >= 1 ? { truth_packet: m.truth_packet } : {}), ...(n >= 2 ? { failure_matrix: m.failure_matrix, behavioral_examples: m.behavioral_examples, non_goals: m.non_goals, kill_criteria: m.kill_criteria, worst_downside_ack: m.worst_downside_ack, required_cells: m.required_cells, invariant_ids: m.invariants.map((i) => [i.id, i.text]) } : {}) }; return sh(JSON.stringify(canon(JSON.parse(JSON.stringify(x))))); };
@@ -167,9 +167,9 @@ export function loadReceipts(root: string, id: string): Receipt[] {
   if (lst(f)?.isSymbolicLink()) throw new Error("RUN_SYMLINK_FORBIDDEN");
   return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Receipt) : [];
 }
-export function sealReceipt(root: string, m: RunManifest, stage: Stage | "INIT", tier: Tier, now: number, key = "", allowUnsigned = false, g: GitState = {}): void {
+export function sealReceipt(root: string, m: RunManifest, stage: Stage | "INIT" | "AMEND", tier: Tier, now: number, key = "", allowUnsigned = false, g: GitState = {}, rewind?: Stage): void {
   if (!key && !allowUnsigned) throw new Error("RECEIPT_KEY_MISSING");
-  const files = [...m.touched_files].sort(), r = { prev: loadReceipts(root, m.id).at(-1)?.hash ?? "", stage, risk_tier: tier, manifest_sha256: msha(m, stage), files, files_sha256: sh(files.join("\n")), base_commit_sha: m.base_commit_sha ?? "", head_sha: g.head ?? "", tree_sha: g.tree ?? "", checked_at: now }, hash = rh(r);
+  const files = [...m.touched_files].sort(), r = { prev: loadReceipts(root, m.id).at(-1)?.hash ?? "", stage, risk_tier: tier, ...(rewind ? { rewind_to: rewind } : {}), manifest_sha256: msha(m, rewind ? (rewind === "PREP" ? "RESEARCH" : "PREP") : stage), files, files_sha256: sh(files.join("\n")), base_commit_sha: m.base_commit_sha ?? "", head_sha: g.head ?? "", tree_sha: g.tree ?? "", checked_at: now }, hash = rh(r);
   safeWriteBlueprintFile(root, `.blueprint/runs/${m.id}.receipts.jsonl`, JSON.stringify({ ...r, hash, ...(key ? { sig: sig(key, hash) } : { unsigned_local_receipt: true }) }) + "\n", true);
 }
 /** m must be the manifest as loaded from disk. Fail closed without a key unless allowUnsigned (local dev, never certified). The per-stage frozen subset is enforced against the latest receipt. A signed chain is ALWAYS HMAC-verified, even with allowUnsigned. */
@@ -184,8 +184,9 @@ export function verifyReceipts(m: RunManifest, rs: Receipt[], key = "", allowUns
     dropped.push(...r.files.filter((f) => !m.touched_files.includes(f))); prev = r.hash; top = maxTier(top, r.risk_tier);
   }
   const last = rs.at(-1)!;
-  if (last.manifest_sha256 !== msha(m, last.stage)) return T("manifest edited after seal (per-stage frozen subset mismatch)");
-  const want = Math.min(STAGES.indexOf(last.stage as Stage) + 1, STAGES.length - 1), out: Failure[] = [];
+  if (last.stage === "AMEND" && last.rewind_to !== "PREP" && last.rewind_to !== "WIRE") return T("bad AMEND rewind target");
+  if (last.manifest_sha256 !== msha(m, last.stage === "AMEND" ? (last.rewind_to === "PREP" ? "RESEARCH" : "PREP") : last.stage)) return T("manifest edited after seal (per-stage frozen subset mismatch)");
+  const want = last.stage === "AMEND" ? STAGES.indexOf(last.rewind_to!) : Math.min(STAGES.indexOf(last.stage as Stage) + 1, STAGES.length - 1), out: Failure[] = [];
   if (dropped.length) out.push(F("MANIFEST_FILES_DROPPED", [...new Set(dropped)].join(","), "touched_files is a ratchet: restore dropped files"));
   if (STAGES.indexOf(m.stage) !== want) out.push(F("MANIFEST_STAGE_TAMPERED", `stage ${m.stage} != sealed ${STAGES[want]}`, "restore manifest stage; stages advance only via bp run check"));
   if (TIER_RANK[m.risk_tier] < TIER_RANK[top]) out.push(F("RISK_TIER_DOWNGRADE_FORBIDDEN", `${m.risk_tier} < sealed ${top}`, "restore sealed risk_tier"));

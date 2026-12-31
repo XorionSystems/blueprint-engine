@@ -388,3 +388,48 @@ describe("ENG-6 R2 critic fixes", () => {
   });
 });
 
+
+describe("ENG-6 R5 critic fixes (ENG-6-f)", () => {
+  const gx = (d: string, ...a: string[]) => spawnSync("git", ["-C", d, "-c", "user.email=t@t", "-c", "user.name=t", ...a], { encoding: "utf8" });
+  const gitRepo = (files: Record<string, string>) => { const d = repo(files); gx(d, "init", "-q"); gx(d, "add", "-A"); gx(d, "commit", "-qm", "i"); return d; };
+  test("P1-1: repo-local filter driver fails closed", () => {
+    const g = gitRepo({ "package.json": "{}", "src/a.ts": "export const a = 1;\n" }); R.runStart(g, "Add thing", ["src/a.ts"], { id: "f1" });
+    gx(g, "config", "--local", "filter.hide.clean", "cat");
+    expect(codes(R.runCheck(g, "f1", "RESEARCH").failures)).toContain("GIT_UNSAFE_FILTER_CONFIG");
+  });
+  test("P1-2/3: R1->R3 escalation lifecycle via runAmend, dirty tree at WIRE/PROVE", () => {
+    const g = gitRepo({ "package.json": "{}", "src/a.ts": "export const a = 1;\n" }); const id = "e1";
+    R.runStart(g, "Add thing", ["src/a.ts"], { id }); expect(R.runCheck(g, id, "RESEARCH").ok).toBe(true);
+    R.saveRun(g, { ...R.loadRun(g, id), behavioral_examples: ["a->b", "c->d", "e->f"], non_goals: ["n"], kill_criteria: ["k"], worst_downside_ack: "ack", invariants: [{ id: "I1", text: "t", spec_ref: "s", status: "PENDING" as const }] });
+    expect(R.runCheck(g, id, "PREP").ok).toBe(true);
+    mkdirSync(join(g, "migrations")); writeFileSync(join(g, "migrations/001.sql"), "ALTER TABLE t ADD COLUMN y;\n"); gx(g, "add", "-A"); gx(g, "commit", "-qm", "mig");
+    const hs = { "t.ts": "h" };
+    expect(codes(R.runCheck(g, id, "BUILD", { currentHashes: hs }).failures)).toContain("ESCALATED_REQUIRES_AMEND_PREP");
+    expect(R.runAmend(g, id, "PREP").ok).toBe(true); expect(R.loadRun(g, id).metrics.rework_loops).toBe(1); expect(R.loadRun(g, id).stage).toBe("PREP");
+    const cells = R.runCheck(g, id, "PREP").failures.filter((f) => f.code === "CHECKLIST_THEATER_REJECTED").map((f) => f.detail);
+    expect(cells.length).toBeGreaterThan(0);
+    const m = R.loadRun(g, id);
+    R.saveRun(g, { ...m, risk_tier: "R3", touched_files: [...m.touched_files, "migrations/001.sql"], failure_matrix: { ...m.failure_matrix, ...Object.fromEntries(cells.map((c) => [c, "N/A: no such condition for this change"])) } });
+    expect(R.runCheck(g, id, "PREP").ok).toBe(true);
+    R.saveRun(g, { ...R.loadRun(g, id), sealed_tests: { test_hashes: hs, holdout_test_hashes: { "h.ts": "1" }, red_on_base: true, red_on_sabotage_mutant: true, writer_edit_scope: [] }, proof: { class: "INTEGRATION", evidence: "e" }, rollout_order: ["migrate", "deploy"], wire: { rollbackSafe: true }, invariants: [{ id: "I1", text: "t", spec_ref: "s", code_ref: "c", test_ref: "t", caller_ref: "k", trace_ref: "tr", status: "PASS" as const }] });
+    expect(R.runCheck(g, id, "BUILD", { currentHashes: { ...hs, "h.ts": "1" } }).ok).toBe(true);
+    writeFileSync(join(g, "src/a.ts"), "export const a = 2;\n");
+    expect(codes(R.runCheck(g, id, "WIRE").failures)).toContain("DIRTY_TREE_AT_WIRE");
+    gx(g, "commit", "-qam", "edit");
+    expect(R.runCheck(g, id, "WIRE").ok).toBe(true);
+    writeFileSync(join(g, "src/a.ts"), "export const a = 3;\n");
+    expect(codes(R.runCheck(g, id, "PROVE").failures)).toContain("DIRTY_TREE_AT_PROVE");
+    gx(g, "checkout", "--", "src/a.ts");
+    expect(R.runCheck(g, id, "PROVE")).toMatchObject({ ok: true, certified: true });
+  });
+  test("signed chain cannot be bypassed by allowUnsignedLocal; unsigned local PROVE is uncertified", () => {
+    const g = gitRepo({ "package.json": "{}" }); R.runStart(g, "Add thing", ["src/a.ts"], { id: "u1" });
+    expect(codes(R.runCheck(g, "u1", "RESEARCH", { receiptKey: "", allowUnsignedLocal: true }).failures)).toContain("MANIFEST_STAGE_TAMPERED");
+    const saved = process.env.BP_RECEIPT_KEY; delete process.env.BP_RECEIPT_KEY;
+    try {
+      const u = gitRepo({ "package.json": "{}" }); R.runStart(u, "Add thing", ["src/a.ts"], { id: "u2", allowUnsignedLocal: true });
+      for (const st of ["RESEARCH", "PREP", "BUILD", "WIRE"]) { if (st === "PREP") R.saveRun(u, { ...R.loadRun(u, "u2") }); expect(R.runCheck(u, "u2", st, { allowUnsignedLocal: true }).ok).toBe(true); }
+      expect(R.runCheck(u, "u2", "PROVE", { allowUnsignedLocal: true })).toMatchObject({ ok: true, certified: false, unsigned_local_only: true });
+    } finally { process.env.BP_RECEIPT_KEY = saved; }
+  });
+});

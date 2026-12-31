@@ -4,7 +4,7 @@ export * from "./research.ts";
 export * from "./wire-check.ts";
 export * from "./adaptive.ts";
 export * from "./memory.ts";
-export { runStart, runCheck, runStatus, runClose, main } from "./cli.ts";
+export { runStart, runCheck, runAmend, runStatus, runClose, main } from "./cli.ts";
 import { inferGoalProfiles, detectStackPacks } from "./adaptive.ts";
 import { loadRun, computeRiskTier, type Stage } from "./manifest.ts";
 import { readScars } from "./research.ts";

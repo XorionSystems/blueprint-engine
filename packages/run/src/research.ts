@@ -12,7 +12,7 @@ export interface ResearchInput {
 }
 /** Auto-demote PROVEN claims whose bound sha256 drifted from current hashes or whose ttl elapsed. */
 export const demoteStale = (claims: Claim[], current: Record<string, string>, now: number): Claim[] =>
-  claims.map((c) => c.state === "PROVEN" && (current[c.ref ?? ""] !== c.sha256 || now - (c.bound_at ?? 0) > (c.ttl_ms ?? 0) || (c.bound_at ?? 0) > now) ? { ...c, state: "STALE" as const } : c);
+  claims.map((c) => c.state === "PROVEN" && (!Number.isFinite(c.bound_at) || !Number.isFinite(c.ttl_ms) || current[c.ref ?? ""] !== c.sha256 || now - (c.bound_at ?? 0) > (c.ttl_ms ?? 0) || (c.bound_at ?? 0) > now) ? { ...c, state: "STALE" as const } : c);
 /** Past scars from `.blueprint/contracts.jsonl` scoped to touched files/boundaries. */
 export function readScars(root: string, files: string[], boundaries: string[]): string[] {
   const p = join(root, ".blueprint", "contracts.jsonl");
