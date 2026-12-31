@@ -21,15 +21,14 @@ import type { DbGraph } from "./db-intake.ts";
 export interface RunBpIngestOptions {
   repoRoot: string; postgresUrls?: string[]; sqlitePaths?: string[];
   sqliteSafetyOpts?: { maxFkOrphans?: number; maxWalBytes?: number; maxFkScanBytes?: number; filesystemType?: string };
-  migrationDirs?: string[]; repoId?: string; maxFileBytes?: number; overlayUrl?: string; factUrl?: string; codebaseOpts?: IngestCodebaseOptions; excludeGenerated?: boolean; logicalDb?: string;
+  migrationDirs?: string[]; repoId?: string; maxFileBytes?: number; overlayUrl?: string; factUrl?: string; codebaseOpts?: IngestCodebaseOptions; logicalDb?: string;
 }
 export type DatabaseResult = PgSchema | SqliteSchema | { kind: "postgres" | "sqlite"; target: string; error: string; schema_sha256: null };
 export interface IngestBundle {
   bundle_sha256: string; repo: IngestedRepo; databases: DatabaseResult[]; migrations: MigrationDirResult[];
-  codebase: CodebaseIntake; db_graph: DbGraph; boundary_warnings: string[]; blocks: IngestBlock[]; cursor: OverlayCursor; envelope: string;
+  codebase: CodebaseIntake; db_graph: DbGraph; profile_sha256: string | null; boundary_warnings: string[]; blocks: IngestBlock[]; cursor: OverlayCursor; envelope: string;
 }
 
-const GENERATED_RE = /(?:^|\/)(?:generated|__generated__|gen)\/|\.(?:generated|gen)\.[a-z]+$|\.pb\.go$|_pb2\.py$/i;
 const dbName = (url: string): string => { try { return decodeURIComponent(new URL(url).pathname.replace(/^\//, "")) || "(unknown)"; } catch { return "(unparseable-url)"; } };
 
 const MIGRATION_HINTS: Record<string, [string, string]> = {
@@ -53,11 +52,12 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   const repoRoot = resolve(opts.repoRoot), blocks: IngestBlock[] = [];
   let boundaryMap: RepoBoundaryMap | null = null;
   try { boundaryMap = loadRepoBoundaryMap(repoRoot); } catch (e) { blocks.push(mkBlock("BOUNDARY_MAP_INVALID", "repo:.blueprint/boundary-map.json", (e as Error).message.slice(0, 160), "Fix or remove .blueprint/boundary-map.json (service, optional logical_db/db_aliases/upstream_base_urls/event_bus).")); }
+  let profile_sha256: string | null = null;
+  try { profile_sha256 = loadProjectProfile(repoRoot).profile_sha256; } catch (e) { blocks.push(mkBlock("PROFILE_INVALID", "repo:.blueprint/profile.json", (e as Error).message.slice(0, 160), "Fix or remove .blueprint/profile.json (bp-profile/1.0).")); }
   const repo = await ingestGitRepo(repoRoot, { ...(opts.repoId ? { repoId: opts.repoId } : {}), ...(opts.maxFileBytes ? { maxFileBytes: opts.maxFileBytes } : {}) });
   for (const w of repo.warnings) blocks.push(mkBlock(w.startsWith("MULTIPLE_ROOT") ? "MULTIPLE_ROOT_COMMITS" : "CASE_COLLISION_PORTABILITY", `repo:${w.split(":")[1] ?? ""}`, w.slice(0, 200), "Pin identity with --repo-id / .blueprint-repo-id, or rename case-colliding paths for portable checkouts."));
   for (const ex of repo.excluded) {
     if (ex.reason === "UNSAFE_PATH") blocks.push(mkBlock("UNSAFE_REPO_PATH", `repo:${ex.path}`, `Rejected unsafe repository tree path "${ex.path}".`, "Remove path traversal or absolute path entries from the git tree before re-running `bp-ingest`."));
-    else if (opts.excludeGenerated && ex.reason === "OVERSIZED" && GENERATED_RE.test(ex.path)) continue; // profile ingest.exclude_generated: oversized generated code is not a coverage gap
     else if (ex.reason === "SUBMODULE" || SEAM_CODE_RE.test(ex.path)) {
       blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", `repo:${ex.path}`, `Excluded seam/source target "${ex.path}" (${ex.reason}) skipped scan.`, `Split, normalize, or inline "${ex.path}" (${ex.reason}) so it can be scanned completely.`));
       if (ex.reason === "SUBMODULE" || CPP_RE.test(ex.path)) blocks.push(mkBlock("CLOSURE_INCOMPLETE_UNVERIFIED", `repo:${ex.path}`, `Excluded C/C++ source "${ex.path}" (${ex.reason}) leaves closure unverified.`, `Split, normalize, or remove "${ex.path}" (${ex.reason}) so C/C++ closure can be hashed.`));
@@ -76,7 +76,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   for (const p of opts.sqlitePaths ?? []) {
     const abs = resolve(p), label = abs.split("/").pop()!;
     let opened = true;
-    try { databases.push(ingestSqliteSchema(abs)); }
+    try { databases.push({ ...ingestSqliteSchema(abs), label }); }
     catch (e) {
       const floor = e instanceof SqliteVersionFloorError; opened = floor;
       databases.push({ kind: "sqlite", target: label, error: floor ? "SQLITE_VERSION_FLOOR" : (e as Error).message.split(":")[0]!, schema_sha256: null });
@@ -102,10 +102,12 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
 
   const codebase = await ingestCodebase(repoRoot, repo, { ...opts.codebaseOpts, boundaryMap });
   blocks.push(...codebase.blocks);
-  const db_graph = buildDbSchemaGraph(repo.repo_id, { pg: databases.filter((d): d is PgSchema => d.kind === "postgres" && !("error" in d)), sqlite: databases.filter((d): d is SqliteSchema => d.kind === "sqlite" && !("error" in d)), migrations, boundaryMap, ...(opts.logicalDb ? { logicalDb: opts.logicalDb } : {}) });
-  const boundary_warnings = !boundaryMap && !opts.logicalDb && db_graph.nodes.some((n) => n.kind === "db_table") ? [`BOUNDARY_MAP_REQUIRED: db boundaries namespaced unmapped:${repo.repo_id}; add .blueprint/boundary-map.json {service, logical_db} to join across repos`] : [];
+  let db_graph: DbGraph = { nodes: [], edges: [] };
+  try { db_graph = buildDbSchemaGraph(repo.repo_id, { pg: databases.filter((d): d is PgSchema => d.kind === "postgres" && !("error" in d)), sqlite: databases.filter((d): d is SqliteSchema => d.kind === "sqlite" && !("error" in d)), migrations, boundaryMap, ...(opts.logicalDb ? { logicalDb: opts.logicalDb } : {}) }); }
+  catch (e) { blocks.push(mkBlock("DB_SCHEMA_INGEST_FAILED", "db:schema", `Could not build the DB schema graph: ${(e as Error).message.slice(0, 120)}`, "Fix the offending table/column identifier or db_aliases entry and re-run `bp-ingest`; the rest of the bundle is unaffected.")); }
+  const boundary_warnings = !opts.logicalDb && !boundaryMap?.logical_db && db_graph.nodes.some((n) => n.kind === "db_table") ? [`BOUNDARY_MAP_REQUIRED: db boundaries namespaced unmapped:${repo.repo_id}; add .blueprint/boundary-map.json {service, logical_db} to join across repos`] : [];
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
-  const bundle_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-bundle/1", repo_sha256: repo.repo_sha256, databases: databases.map((d) => ({ kind: d.kind, sha: d.schema_sha256, error: "error" in d ? d.error : null })), migrations: migrations.map((m) => m.migrations_sha256), codebase_sha256: codebase.codebase_sha256, blocks }));
+  const bundle_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-bundle/1", repo_sha256: repo.repo_sha256, databases: databases.map((d) => ({ kind: d.kind, sha: d.schema_sha256, error: "error" in d ? d.error : null })), migrations: migrations.map((m) => m.migrations_sha256), codebase_sha256: codebase.codebase_sha256, profile_sha256, boundary_map: boundaryMap, logical_db: opts.logicalDb ?? null, db_graph_sha256: sha256Hex(canonicalJson(db_graph)), blocks }));
   const codes = [...new Set(blocks.map((b) => b.code))].sort();
 
   let cursor: OverlayCursor = { overlay_epoch_uuid: "UNBOUND_LOCAL_SNAPSHOT", logical_seq: 0 };
@@ -115,7 +117,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
       const closureComplete = !codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED"), nodeId = `repo:${repo.repo_id}`, depClosureSha = codebase.closure.closure_hash ?? `sha256:${bundle_sha256}`, srcTime = new Date().toISOString();
       const nonOmit = codes.includes("MIGRATION_DUPLICATE_PREFIX") ? (["schema_drop"] as const) : [], driftFlags = codes.slice(0, 8), taintFlags = blocks.length > 0 ? ["INGEST_BLOCKS_PRESENT"] : [];
       const dbNodes = db_graph.nodes, dbEdges = db_graph.edges;
-      const verified = codebase.graph.nodes.filter((n) => n.precision_tier === "COMPILER_EXACT" || n.precision_tier === "SCHEMA_VERIFIED");
+      const verified = codebase.graph.nodes.filter((n) => n.kind !== "boundary" && n.precision_tier === "COMPILER_EXACT" || n.precision_tier === "SCHEMA_VERIFIED");
       const verifiedIds = new Set(verified.map((n) => n.logical_node_id)), verifiedById = new Map(verified.map((n) => [n.logical_node_id, n]));
       const depsByFrom = new Map<string, Array<{ to_node_id: string; precision: "COMPILER_EXACT" | "SCHEMA_VERIFIED" }>>();
       const addDep = (from: string, to: string, precision: "COMPILER_EXACT" | "SCHEMA_VERIFIED") => {
@@ -169,7 +171,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
   const envelope = serializePrefixSafeEnvelope(buildEnvelope(bundle_sha256, repo, databases.length, migrations.length, blocks, codes, cursor));
   const check = validateEnvelopeJson(envelope);
   if (!check.ok) throw new Error(`INGEST_ENVELOPE_INVALID: ${check.errors.join(",")}`);
-  return { bundle_sha256, repo, databases, migrations, codebase, db_graph, boundary_warnings, blocks, cursor, envelope };
+  return { bundle_sha256, repo, databases, migrations, codebase, db_graph, profile_sha256, boundary_warnings, blocks, cursor, envelope };
 }
 
 function buildEnvelope(sha: string, repo: IngestedRepo, nDb: number, nMig: number, blocks: IngestBlock[], codes: string[], cursor: OverlayCursor): CanonicalEnvelope {
@@ -186,7 +188,7 @@ function buildEnvelope(sha: string, repo: IngestedRepo, nDb: number, nMig: numbe
 }
 
 const INGEST_USAGE =
-  "usage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--max-clang-files N] [--frontend-timeout-ms N] [--tu-cache-dir DIR|off] [--max-graph-nodes N] [--max-graph-edges N] [--max-file-bytes N] [--repo-id ID] [--scip FILE[,FILE]]... [--auto] [--json] [--help]\n" +
+  "usage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--max-clang-files N] [--frontend-timeout-ms N] [--tu-cache-dir DIR|off] [--max-graph-nodes N] [--max-graph-edges N] [--max-file-bytes N] [--repo-id ID] [--logical-db NAME] [--scip FILE[,FILE]]... [--auto] [--json] [--help]\n" +
   "  env: BP_OVERLAY_URL, BP_FACT_URL, BP_TU_CACHE_DIR (used when corresponding CLI flags are omitted)";
 
 function parseIntFlag(flag: string, raw: string, min: number, max = Number.MAX_SAFE_INTEGER): number {
@@ -201,7 +203,7 @@ function parseArgs(argv: string[]) {
     overlayUrl: process.env.BP_OVERLAY_URL?.trim() || undefined, factUrl: process.env.BP_FACT_URL?.trim() || undefined,
     maxClangFiles: undefined as number | undefined, frontendTimeoutMs: undefined as number | undefined,
     tuCacheDir: undefined as string | undefined, maxGraphNodes: undefined as number | undefined, maxGraphEdges: undefined as number | undefined,
-    json: false, help: false, auto: false, scip: [] as string[], repoId: undefined as string | undefined, maxFileBytes: undefined as number | undefined,
+    json: false, help: false, auto: false, scip: [] as string[], repoId: undefined as string | undefined, logicalDb: undefined as string | undefined, maxFileBytes: undefined as number | undefined,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!, val = () => { const v = argv[++i]; if (v === undefined) throw new Error(`${a} requires a value`); return v; };
@@ -219,6 +221,7 @@ function parseArgs(argv: string[]) {
     else if (a === "--max-graph-edges") o.maxGraphEdges = parseIntFlag(a, val(), 1);
     else if (a === "--max-file-bytes") o.maxFileBytes = parseIntFlag(a, val(), 1);
     else if (a === "--repo-id") { const v = val().trim(); if (!v) throw new Error(`${a} requires a value`); o.repoId = v; }
+    else if (a === "--logical-db") { const v = val().trim(); if (!v) throw new Error(`${a} requires a value`); o.logicalDb = v; }
     else if (a === "--scip") o.scip.push(...val().split(",").map((x) => x.trim()).filter(Boolean));
     else if (a === "--auto") o.auto = true;
     else if (a === "--json") o.json = true;
@@ -261,7 +264,7 @@ export async function main(argv: string[]): Promise<number> {
   if (args.auto) await autoDetect(args, codebaseOptsObj);
   let bundle: IngestBundle;
   try {
-    bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations, repoId: args.repoId, maxFileBytes: args.maxFileBytes, overlayUrl: args.overlayUrl, factUrl: args.factUrl, codebaseOpts: Object.keys(codebaseOptsObj).length > 0 ? codebaseOptsObj : undefined, excludeGenerated: profileIngest.exclude_generated === true });
+    bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations, repoId: args.repoId, maxFileBytes: args.maxFileBytes, overlayUrl: args.overlayUrl, factUrl: args.factUrl, codebaseOpts: Object.keys(codebaseOptsObj).length > 0 ? codebaseOptsObj : undefined, ...(args.logicalDb ? { logicalDb: args.logicalDb } : {}) });
   } catch (e) { console.error(`bp-ingest failed: ${(e as Error).message}`); return 1; }
   if (args.json) {
     const { files, ...repoRest } = bundle.repo;

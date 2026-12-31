@@ -7,7 +7,7 @@ import { dirname, normalize, posix } from "node:path";
 import { lexLangFor, stripCommentsAndStrings } from "../../forge/truth1-static/closure-hash.ts";
 import type { ClangExtraction } from "../../forge/truth1-static/scip-clang-adapter.ts";
 import { seamBoundaryLink } from "./seam-boundary.ts";
-import type { RepoBoundaryMap } from "../../shared/src/boundary-id.ts";
+import { assertBoundaryAnchor, classifyBoundaryAuthority, type RepoBoundaryMap } from "../../shared/src/boundary-id.ts";
 import type { Seam } from "../../forge/truth1-static/seam-extractor.ts";
 import type { PrecisionTier } from "../../overlay/src/types.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
@@ -304,9 +304,10 @@ export function buildCodeGraph(repoRoot: string, repo: IngestedRepo, clangByFile
     const label = s.name ? `${s.kind}:${s.name}` : s.kind;
     addContained({ logical_node_id: `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`, file_path: s.file, symbol_name: label, kind: "seam", line: s.line, precision_tier: s.precision_tier, summary_text: `Seam ${label} (${s.precision_tier}) at ${s.file}:${s.line}` }, "EXPOSES_SEAM");
     const link = seamBoundaryLink(s, repo.repo_id, opts.boundaryMap), seamId = `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`;
-    if (link) { // boundary node is repo-neutral (same id from every repo); edge from_node_id stays repo-owned
-      if (!nodeMap.has(link.boundary_id)) nodeMap.set(link.boundary_id, { logical_node_id: link.boundary_id, file_path: ".", symbol_name: link.boundary_id, kind: "boundary", line: null, precision_tier: s.precision_tier, summary_text: `Boundary ${link.boundary_id}` });
-      addEdge(seamId, link.boundary_id, link.edge_kind, s.precision_tier);
+    if (link && (nodeMap.has(link.boundary_id) || nodeMap.size < maxNodes)) { // boundary node is repo-neutral; edge from_node_id stays repo-owned; RD-3: regex seams are never verified
+      const auth = classifyBoundaryAuthority(link); assertBoundaryAnchor(auth, link);
+      if (!nodeMap.has(link.boundary_id)) nodeMap.set(link.boundary_id, { logical_node_id: link.boundary_id, file_path: ".", symbol_name: link.boundary_id, kind: "boundary", line: null, precision_tier: "LEXICAL_CANDIDATE", summary_text: `Boundary ${link.boundary_id}` });
+      addEdge(seamId, link.boundary_id, link.edge_kind, "LEXICAL_CANDIDATE");
     }
   }
   const coveredFiles = new Set([...nodeMap.values()].map((n) => n.file_path));

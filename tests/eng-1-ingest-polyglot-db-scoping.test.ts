@@ -55,14 +55,14 @@ describe("ENG-1 #2 DB schema graph", () => {
     const g = buildDbSchemaGraph("r1", { sqlite: ingestSqliteSchema(dbp, { sqliteVersion: "3.51.3" }), migrations: ingestMigrationDir(join(d, "mig")) });
     expect(g.nodes.every((n) => n.precision_tier === "SCHEMA_VERIFIED")).toBe(true);
     const ids = new Set(g.nodes.map((n) => n.logical_node_id));
-    for (const id of ["db:unmapped:r1/main.users", "db:unmapped:r1/main.posts.uid", "db:unmapped:r1/public.teams"]) expect(ids.has(id)).toBe(true);
+    for (const id of ["db:unmapped:r1/main.users", "db:unmapped:r1/main.posts.uid", "db:unmapped:r1/main.teams"]) expect(ids.has(id)).toBe(true);
     expect(g.nodes.some((n) => n.kind === "db_migration")).toBe(true);
     const fks = g.edges.filter((e) => e.edge_kind === "REFERENCES_FK").map((e) => `${e.from_node_id}>${e.to_node_id}`);
-    expect(fks).toEqual(["db:unmapped:r1/main.posts>db:unmapped:r1/main.users", "db:unmapped:r1/public.teams>db:unmapped:r1/public.orgs"]);
+    expect(fks).toEqual(["db:unmapped:r1/main.posts>db:unmapped:r1/main.users", "db:unmapped:r1/main.teams>db:unmapped:r1/main.orgs"]);
     expect(g.edges.some((e) => e.edge_kind === "HAS_COLUMN")).toBe(true);
   });
   test("synthetic PG constraint 'f' yields an FK edge", () => {
-    const pg = { tables: [{ schema: "public", name: "a" }, { schema: "public", name: "b" }], columns: [{ schema: "public", table: "a", name: "bid" }], constraints: [{ schema: "public", table: "a", type: "f", definition: "FOREIGN KEY (bid) REFERENCES public.b(id)" }] };
+    const pg = { database: "d", schema_sha256: "b".repeat(64), tables: [{ schema: "public", name: "a" }, { schema: "public", name: "b" }], columns: [{ schema: "public", table: "a", name: "bid" }], constraints: [{ schema: "public", table: "a", type: "f", ref_schema: "public", ref_table: "b", definition: "FOREIGN KEY (bid) REFERENCES public.b(id)" }] };
     const g = buildDbSchemaGraph("r1", { pg: pg as never });
     expect(g.edges.some((e) => e.edge_kind === "REFERENCES_FK" && e.from_node_id === "db:unmapped:r1/public.a" && e.to_node_id === "db:unmapped:r1/public.b")).toBe(true);
   });

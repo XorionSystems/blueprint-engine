@@ -10,7 +10,7 @@
     "goals": { "type": "array", "items": { "type": "string", "maxLength": 64 } },
     "namespaces": { "type": "object", "additionalProperties": false, "properties": { "service": { "type": "string", "maxLength": 128 }, "db": { "type": "string", "maxLength": 128 } } },
     "ingest": { "type": "object", "additionalProperties": false, "properties": {
-      "max_clang_files": { "type": "integer", "minimum": 0 }, "max_graph_nodes": { "type": "integer", "minimum": 1 }, "max_graph_edges": { "type": "integer", "minimum": 1 },
+      "max_clang_files": { "type": "integer", "minimum": 0, "maximum": 2000 }, "max_graph_nodes": { "type": "integer", "minimum": 1, "maximum": 50000 }, "max_graph_edges": { "type": "integer", "minimum": 1, "maximum": 200000 },
       "frontend_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 600000 }, "tu_cache": { "type": "string", "maxLength": 512 }, "exclude_generated": { "type": "boolean" } } },
     "boundaries": { "type": "object", "additionalProperties": false, "properties": {
       "enabled_kinds": { "type": "array", "items": { "enum": ["db", "http", "event", "rpc", "gql", "env", "ext"] } },

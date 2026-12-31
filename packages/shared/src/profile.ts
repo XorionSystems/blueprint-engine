@@ -1,7 +1,7 @@
 /** `.blueprint/profile.json` (bp-profile/1.0) strict loader. Zero-dep. Precedence: floors > cli > env > profile.json > goal preset > stack preset > defaults. */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { join, sep } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import schema from "../../../schemas/profile.v1.schema.json";
+import { readBlueprintFile } from "./boundary-id.ts";
 import { canonicalJson, sha256Hex } from "./canonical.ts";
 
 type J = Record<string, unknown>;
@@ -39,6 +39,7 @@ function merge(lo: J, hi: J): J {
   for (const [k, v] of Object.entries(hi)) {
     const l = out[k];
     if (isObj(l) && isObj(v)) out[k] = merge(l, v);
+    else if (k === "impacted_args" || k === "full_args") out[k] = v; // argv order is semantic: replace, never sort
     else if (Array.isArray(l) && Array.isArray(v)) out[k] = [...new Set([...l, ...v].map((x) => JSON.stringify(x)))].sort().map((x) => JSON.parse(x));
     else if (MIN_STRICT.has(k) && typeof l === "number" && typeof v === "number") out[k] = Math.min(l, v);
     else if (k === "mode" && l === "enforce") out[k] = "enforce";
@@ -47,13 +48,17 @@ function merge(lo: J, hi: J): J {
   return out;
 }
 const freeze = <T>(o: T): T => { if (typeof o === "object" && o !== null) { Object.values(o).forEach(freeze); Object.freeze(o); } return o; };
-const readProfile = (repoRoot: string): J => {
-  const f = join(repoRoot, ".blueprint", "profile.json");
-  if (!existsSync(f)) return {};
-  const real = realpathSync(f), root = realpathSync(repoRoot);
-  if (!real.startsWith(root + sep)) throw new Error("PROFILE_PATH_ESCAPES_REPO");
-  return JSON.parse(readFileSync(real, "utf8")) as J;
+const readProfile = (repoRoot: string): J => { const raw = readBlueprintFile(repoRoot, "profile.json", "PROFILE"); return raw === null ? {} : (JSON.parse(raw) as J); };
+const D = "\\d+";
+/** Per-runner safe argv allowlist: no `--version`/`--help`/collect-only/dry-run style flags that turn the gate into a no-op. */
+const RUNNER_ARGS: Record<string, RegExp> = {
+  bun: new RegExp(`^(?:test|--bail|--randomize|--timeout|--timeout=${D}|--concurrency=${D})$`), pytest: new RegExp(`^(?:-q|-x|-v|--tb=short|--tb=line|--maxfail=${D})$`),
+  go: /^(?:test|-v|-race|-count=1|-short|-timeout=\d+(?:ns|us|ms|s|m|h))$/, cargo: /^(?:test|--quiet|--no-fail-fast|--release)$/, ctest: new RegExp(`^(?:--output-on-failure|--stop-on-failure|--parallel=${D})$`),
+  vitest: /^(?:run|--bail=1|--reporter=verbose)$/, jest: /^(?:--ci|--bail|--runInBand)$/,
 };
+function checkRunnerArgs(bin: string | undefined, args: string[]): void {
+  args.forEach((a, i) => { if (!bin || !(RUNNER_ARGS[bin]!.test(a) || (bin === "bun" && /^\d+$/.test(a) && args[i - 1] === "--timeout"))) throw new Error(`PROFILE_INVALID_TEST_RUNNER_ARGS: "${a.slice(0, 40)}" not allowed for ${String(bin)}`); });
+}
 
 export function loadProjectProfile(repoRoot: string, cliOverrides: J = {}, envOverrides: J = {}): LoadedProfile {
   const file = readProfile(repoRoot);
@@ -64,7 +69,10 @@ export function loadProjectProfile(repoRoot: string, cliOverrides: J = {}, envOv
   validate(resolved, schema as unknown as J, ""); // floors: planner.max_retries<=2 etc. enforced by schema bounds; secret scrubbing / S2->PROVEN / RETRACTED_NO_REPLACEMENT are not configurable (unknown keys rejected)
   const bin = (resolved.test_runner as J | undefined)?.bin;
   if (bin !== undefined && (!TEST_RUNNER_ALLOWLIST.includes(bin as string) || SHELL_META.test(bin as string))) throw new Error(`PROFILE_INVALID: test_runner.bin "${String(bin)}" not allowlisted`);
-  for (const a of [...(((resolved.test_runner as J | undefined)?.impacted_args as string[]) ?? []), ...(((resolved.test_runner as J | undefined)?.full_args as string[]) ?? [])]) if (/[;&|`$<>\n]/.test(a)) throw new Error("PROFILE_INVALID: test_runner args contain shell metacharacters");
+  const tr = (resolved.test_runner as J | undefined) ?? {};
+  for (const k of ["impacted_args", "full_args"]) { const args = (tr[k] as string[] | undefined) ?? []; if (args.some((a) => /[;&|`$<>\n]/.test(a))) throw new Error("PROFILE_INVALID: test_runner args contain shell metacharacters"); checkRunnerArgs(bin as string | undefined, args); }
+  const tu = (resolved.ingest as J | undefined)?.tu_cache;
+  if (typeof tu === "string" && tu !== "off") { const r = relative(resolve(repoRoot), resolve(repoRoot, tu)); if (tu.split(/[\\/]/).includes("..") || r === ".." || r.startsWith("..") || isAbsolute(r)) throw new Error("PROFILE_INVALID: ingest.tu_cache must stay inside the repo"); }
   const profile = freeze(JSON.parse(canonicalJson(resolved)) as ProjectProfile);
   return Object.freeze({ profile, profile_sha256: sha256Hex(canonicalJson(profile)) });
 }

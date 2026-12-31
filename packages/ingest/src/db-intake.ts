@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson, cmpCodeUnit as cmp, sha256Hex } from "../../shared/src/canonical.ts";
-import { makeBoundaryId, resolveLogicalDb, type RepoBoundaryMap } from "../../shared/src/boundary-id.ts";
+import { assertBoundaryAnchor, classifyBoundaryAuthority, encodeSeg, makeBoundaryId, resolveLogicalDb, type RepoBoundaryMap } from "../../shared/src/boundary-id.ts";
 import { createPgPool } from "../../shared/src/pg-pool.ts";
 
 const sortRows = <T>(rows: T[]): T[] => rows.map((r) => [canonicalJson(r), r] as const).sort((a, b) => cmp(a[0], b[0])).map((x) => x[1]);
@@ -13,7 +13,7 @@ const NOT_SYSTEM = (col: string) => `${col} NOT IN ('pg_catalog','information_sc
 export const PG_INTROSPECTION_QUERIES = {
   tables: `SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS kind, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS rls_forced, c.reltuples::float8 AS reltuples FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND ${NOT_SYSTEM("n.nspname")}`,
   columns: `SELECT n.nspname AS schema, c.relname AS "table", a.attname AS name, a.attnum::int AS pos, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, t.typname AS udt_name, (NOT a.attnotnull) AS is_nullable, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default, a.attidentity::text AS is_identity, a.attgenerated::text AS is_generated FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t ON t.oid = a.atttypid LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f') AND ${NOT_SYSTEM("n.nspname")}`,
-  constraints: `SELECT n.nspname AS schema, c.relname AS "table", con.conname AS name, con.contype::text AS type, con.convalidated AS is_validated, pg_catalog.pg_get_constraintdef(con.oid) AS definition FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE ${NOT_SYSTEM("n.nspname")}`,
+  constraints: `SELECT n.nspname AS schema, c.relname AS "table", con.conname AS name, con.contype::text AS type, con.convalidated AS is_validated, pg_catalog.pg_get_constraintdef(con.oid) AS definition, fn.nspname AS ref_schema, fc.relname AS ref_table FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace WHERE ${NOT_SYSTEM("n.nspname")}`,
   indexes: `SELECT n.nspname AS schema, t.relname AS "table", i.relname AS name, ix.indisvalid AS is_valid, ix.indisready AS is_ready, pg_catalog.pg_get_indexdef(ix.indexrelid) AS definition FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE ${NOT_SYSTEM("n.nspname")}`,
   triggers: `SELECT n.nspname AS schema, c.relname AS "table", t.tgname AS name, t.tgenabled::text AS enabled_mode, pg_catalog.pg_get_triggerdef(t.oid) AS definition FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND ${NOT_SYSTEM("n.nspname")}`,
   views: `SELECT n.nspname AS schema, c.relname AS name, coalesce(c.reloptions, ARRAY[]::text[]) AS reloptions, pg_catalog.pg_get_viewdef(c.oid) AS definition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'v' AND ${NOT_SYSTEM("n.nspname")}`,
@@ -69,7 +69,7 @@ export class SqliteVersionFloorError extends Error {
   constructor(message: string, readonly version: string) { super(message); }
 }
 
-export interface SqliteSchema { kind: "sqlite"; journal_mode: string; objects: unknown[]; tables: unknown[]; schema_sha256: string; }
+export interface SqliteSchema { kind: "sqlite"; label?: string; journal_mode: string; objects: unknown[]; tables: unknown[]; schema_sha256: string; }
 
 export function ingestSqliteSchema(dbPath: string, opts: { sqliteVersion?: string } = {}): SqliteSchema {
   if (!existsSync(dbPath)) throw new Error(`SQLITE_NOT_FOUND: ${dbPath}`);
@@ -196,7 +196,7 @@ export function ingestMigrationDir(dirPath: string): MigrationDirResult {
     const ID = "(?:\"[^\"]+\"|`[^`]+`|\\w+)", QID = `${ID}(?:\\s*\\.\\s*${ID})*`;
     const re = new RegExp(`create\\s+(?:(?:global\\s+|local\\s+)?(?:temp|temporary)\\s+|unlogged\\s+)?table\\s+(?:if\\s+not\\s+exists\\s+)?(${QID})\\s*\\(([\\s\\S]*?)\\)\\s*(?:;|$|with\\b|inherits\\b|partition\\b|using\\b|tablespace\\b|without\\b)`, "gi");
     const colRe = new RegExp(`^\\s*(${ID})\\s+\\w`), refRe = new RegExp(`references\\s+(${QID})`, "gi");
-    const unq = (x: string) => x.trim().replace(/^["`]|["`]$/g, ""), last = (q: string) => { const p = q.split(/\s*\.\s*/).map(unq); return p.length > 1 ? p.slice(-2).join(".") : `public.${p[0]}`; }; // schema-qualified: app.users != audit.users
+    const unq = (x: string) => x.trim().replace(/^(["`])([\s\S]*)\1$/, "$2").replace(/""/g, '"'), parts = (q: string) => (q.match(/"(?:[^"]|"")+"|`[^`]+`|\w+/g) ?? []).map(unq), last = (q: string) => { const p = parts(q); return p.length > 1 ? p.slice(-2).join("\0") : p[0]!; }; // schema-qualified "schema\0table"; bare names get the engine default schema in buildDbSchemaGraph
     for (const m of sql.matchAll(re)) {
       const body = m[2]!, cols: string[] = []; let depth = 0, cur = "";
       for (const ch of body + ",") {
@@ -211,33 +211,47 @@ export function ingestMigrationDir(dirPath: string): MigrationDirResult {
 }
 
 export interface DbGraph { nodes: ExtractedSymbolNode[]; edges: ExtractedGraphEdge[]; }
-/** SCHEMA_VERIFIED db_table/db_column/db_constraint/db_migration nodes + HAS_COLUMN / HAS_CONSTRAINT / REFERENCES_FK edges, keyed by canonical `db:<logical_db>/<schema>.<table>[.<col>]`. */
+/** db_table/db_column/db_constraint/db_migration nodes + HAS_COLUMN / HAS_CONSTRAINT / REFERENCES_FK edges keyed by canonical `db:<logical_db>/<schema>.<table>[.<col>]`.
+ *  RD-3: a node is SCHEMA_VERIFIED only when its extractor artifact carries a real sha256; otherwise it downgrades to LEXICAL_CANDIDATE. */
 export function buildDbSchemaGraph(repoId: string, opts: { pg?: PgSchema | PgSchema[]; sqlite?: SqliteSchema | SqliteSchema[]; migrations?: MigrationDirResult | MigrationDirResult[]; boundaryMap?: RepoBoundaryMap | null; logicalDb?: string }): DbGraph {
   const arr = <T>(v: T | T[] | undefined): T[] => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
   const nodes = new Map<string, ExtractedSymbolNode>(), edges = new Map<string, ExtractedGraphEdge>();
-  const ldb = resolveLogicalDb(opts.boundaryMap, repoId, opts.logicalDb);
-  const split = (q: string): [string, string] => { const i = q.indexOf("."); return i < 0 ? ["public", q] : [q.slice(0, i), q.slice(i + 1)]; };
-  const tid = (q: string, c?: string) => { const [schema, table] = split(q); return makeBoundaryId({ kind: "db", logical_db: ldb, schema, table, ...(c !== undefined ? { column: c } : {}) }); };
-  const node = (id: string, name: string, kind: ExtractedSymbolNode["kind"], file: string) => { if (!nodes.has(id)) nodes.set(id, { logical_node_id: id, file_path: file, symbol_name: name, kind, line: null, precision_tier: "SCHEMA_VERIFIED", summary_text: `${kind} ${name}` }); };
-  const edge = (from_node_id: string, to_node_id: string, edge_kind: ExtractedGraphEdge["edge_kind"]) => { edges.set(`${from_node_id}\0${to_node_id}\0${edge_kind}`, { from_node_id, to_node_id, edge_kind, precision_tier: "SCHEMA_VERIFIED" }); };
-  const table = (name: string, file: string) => node(tid(name), name, "db_table", file);
-  const col = (t: string, c: string, file: string) => { const id = tid(t, c); node(id, `${t}.${c}`, "db_column", file); edge(tid(t), id, "HAS_COLUMN"); };
+  const pgs = arr(opts.pg), sqs = arr(opts.sqlite), base = resolveLogicalDb(opts.boundaryMap, repoId, opts.logicalDb), multi = pgs.length + sqs.length > 1;
+  const defSchema = sqs.length > 0 && pgs.length === 0 ? "main" : "public";
+  // per-input logical db: db_aliases[key] (db name / file label) wins; with several inputs and no alias a stable per-input suffix keeps `public.users` of two DBs apart
+  let ldb = base, src: { sourceKind: string; artifactSha256: string | null | undefined } = { sourceKind: "sql_ast", artifactSha256: null };
+  const useInput = (key: string) => { ldb = opts.boundaryMap?.db_aliases?.[key] ?? (multi ? `${base}@${key}` : base); };
+  const qs = (q: string): [string, string] => { const i = q.indexOf("\0"); return i < 0 ? [defSchema, q] : [q.slice(0, i), q.slice(i + 1)]; };
+  const tid = (q: string, c?: string) => { const [schema, table] = qs(q); return makeBoundaryId({ kind: "db", logical_db: ldb, schema, table, ...(c !== undefined ? { column: c } : {}) }); };
+  const node = (id: string, name: string, kind: ExtractedSymbolNode["kind"], file: string) => {
+    if (nodes.has(id)) return;
+    const auth = classifyBoundaryAuthority(src); assertBoundaryAnchor(auth, src);
+    nodes.set(id, { logical_node_id: id, file_path: file, symbol_name: name, kind, line: null, precision_tier: auth === "SCHEMA_VERIFIED" ? "SCHEMA_VERIFIED" : "LEXICAL_CANDIDATE", summary_text: `${kind} ${name}` });
+  };
+  const tier = (): "SCHEMA_VERIFIED" | "LEXICAL_CANDIDATE" => (classifyBoundaryAuthority(src) === "SCHEMA_VERIFIED" ? "SCHEMA_VERIFIED" : "LEXICAL_CANDIDATE");
+  const edge = (from_node_id: string, to_node_id: string, edge_kind: ExtractedGraphEdge["edge_kind"]) => { edges.set(`${from_node_id}\0${to_node_id}\0${edge_kind}`, { from_node_id, to_node_id, edge_kind, precision_tier: tier() }); };
+  const table = (name: string, file: string) => node(tid(name), qs(name).join("."), "db_table", file);
+  const col = (t: string, c: string, file: string) => { const id = tid(t, c); node(id, `${qs(t).join(".")}.${c}`, "db_column", file); edge(tid(t), id, "HAS_COLUMN"); };
   const fk = (a: string, b: string, file: string) => { table(a, file); table(b, file); edge(tid(a), tid(b), "REFERENCES_FK"); };
-  const con = (t: string, name: string, file: string) => { table(t, file); const id = `${tid(t)}#constraint:${name}`; node(id, `${t}#${name}`, "db_constraint", file); edge(tid(t), id, "HAS_CONSTRAINT"); };
-  const qual = (s: unknown, n: unknown) => `${s || "public"}.${n}`;
-  for (const pg of arr(opts.pg)) {
+  const con = (t: string, name: string, file: string) => { table(t, file); const id = `${tid(t)}#constraint:${encodeSeg(name, "constraint")}`; node(id, `${qs(t).join(".")}#${name}`, "db_constraint", file); edge(tid(t), id, "HAS_CONSTRAINT"); };
+  const qual = (s: unknown, n: unknown) => `${s || defSchema}\0${n}`;
+  for (const pg of pgs) {
+    useInput(pg.database); src = { sourceKind: "pg_catalog", artifactSha256: pg.schema_sha256 };
     for (const t of pg.tables as Array<{ schema: string; name: string }>) table(qual(t.schema, t.name), "db:postgres");
     for (const c of pg.columns as Array<{ schema: string; table: string; name: string }>) { const t = qual(c.schema, c.table); table(t, "db:postgres"); col(t, c.name, "db:postgres"); }
-    for (const c of pg.constraints as Array<{ schema: string; table: string; name?: string; type: string; definition: string }>) {
+    for (const c of pg.constraints as Array<{ schema: string; table: string; name?: string; type: string; ref_schema?: string | null; ref_table?: string | null }>) {
       const t = qual(c.schema, c.table); if (c.name) con(t, c.name, "db:postgres");
-      const m = c.type === "f" ? /REFERENCES\s+((?:"[^"]+"|\w+)(?:\.(?:"[^"]+"|\w+))?)/i.exec(c.definition) : null;
-      if (m) { const p = m[1]!.replace(/"/g, "").split("."); fk(t, p.length > 1 ? p.join(".") : `public.${p[0]}`, "db:postgres"); }
+      if (c.type === "f" && c.ref_table) fk(t, qual(c.ref_schema, c.ref_table), "db:postgres");
     }
   }
-  for (const sq of arr(opts.sqlite)) for (const t of sq.tables as Array<{ name: string; columns: Array<{ name: string }>; foreign_keys: Array<{ table: string }> }>) {
-    const q = qual("main", t.name); table(q, "db:sqlite"); for (const c of t.columns) col(q, c.name, "db:sqlite"); for (const f of t.foreign_keys) fk(q, qual("main", f.table), "db:sqlite");
+  for (const [si, sq] of sqs.entries()) {
+    useInput(sq.label ?? `sqlite${si}`); src = { sourceKind: "sqlite_catalog", artifactSha256: sq.schema_sha256 };
+    for (const t of sq.tables as Array<{ name: string; columns: Array<{ name: string }>; foreign_keys: Array<{ table: string }> }>) {
+      const q = qual("main", t.name); table(q, "db:sqlite"); for (const c of t.columns) col(q, c.name, "db:sqlite"); for (const f of t.foreign_keys) fk(q, qual("main", f.table), "db:sqlite");
+    }
   }
   for (const m of arr(opts.migrations)) {
+    ldb = base; src = { sourceKind: "sql_ast", artifactSha256: m.migrations_sha256 };
     const ddl = ((m as unknown as { ddl?: Array<{ file: string; creates: Array<{ table: string; refs: string[]; columns?: string[] }> }> }).ddl) ?? [];
     for (const f of m.files) { const mid = `db:${repoId}:migration:${m.dir_name}/${f.file}`; node(mid, `${m.dir_name}/${f.file}`, "db_migration", `${m.dir_name}/${f.file}`); }
     for (const d of ddl) for (const c of d.creates) { table(c.table, `${m.dir_name}/${d.file}`); for (const cn of c.columns ?? []) col(c.table, cn, `${m.dir_name}/${d.file}`); edge(`db:${repoId}:migration:${m.dir_name}/${d.file}`, tid(c.table), "DEFINES"); for (const r of c.refs) fk(c.table, r, `${m.dir_name}/${d.file}`); }

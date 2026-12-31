@@ -30,8 +30,15 @@ function readJsonArg(pathOrDash: string): unknown {
 /** Allowlisted polyglot test runners: strict argv arrays, never a shell. */
 export function resolveTestRunner(tests: readonly string[], profileRunner?: { bin?: string; impacted_args?: readonly string[] }): { cmd: string; args: string[]; env?: Record<string, string>; needsFile?: string } | null {
   if (tests.length === 0 || tests.some((t) => !/^[\w./@+-]+$/.test(t) || t.startsWith("-"))) return null;
-  // profile `test_runner` (allowlisted bin, argv only, never a shell) replaces the built-in bun/js mapping for JS/TS tests
-  if (profileRunner?.bin && TEST_RUNNER_ALLOWLIST.includes(profileRunner.bin) && tests.every((t) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(t))) return { cmd: profileRunner.bin, args: [...(profileRunner.impacted_args ?? ["test"]), "--", ...tests.map((t) => `./${t}`)] };
+  // profile `test_runner` (allowlisted bin, argv only, never a shell): applies only when its language matches the tests; mandatory subcommand is always present
+  const JS = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, LANG: Record<string, RegExp> = { bun: JS, vitest: JS, jest: JS, pytest: /\.py$/i, go: /_test\.go$/i, cargo: /\.rs$/i, ctest: /\.(c|cc|cpp|cxx)$/i };
+  const pb = profileRunner?.bin, sub = ({ bun: "test", go: "test", cargo: "test", vitest: "run" } as Record<string, string | undefined>)[pb ?? ""];
+  if (pb && TEST_RUNNER_ALLOWLIST.includes(pb) && LANG[pb]!.test(tests[0]!) && tests.every((t) => LANG[pb]!.test(t))) {
+    const extra = (profileRunner?.impacted_args ?? []).filter((a) => a !== sub);
+    if (JS.test(tests[0]!)) return { cmd: pb, args: [...(sub ? [sub] : []), ...extra, "--", ...tests.map((t) => `./${t}`)] };
+    const base = resolveTestRunner(tests);
+    if (base && base.cmd === pb) { const n = pb === "go" || pb === "cargo" ? 1 : 0, ex = extra.filter((a) => !base.args.includes(a)); return { ...base, args: [...base.args.slice(0, n), ...ex, ...base.args.slice(n)] }; }
+  }
   if (tests.every((t) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(t))) return { cmd: "bun", args: ["test", "--", ...tests.map((t) => `./${t}`)] };
   if (tests.every((t) => /\.py$/i.test(t))) return { cmd: "pytest", args: ["-q", "--", ...tests] };
   if (tests.every((t) => /_test\.go$/i.test(t))) return { cmd: "go", env: { GOPROXY: "off", GOFLAGS: "-mod=readonly" }, args: ["test", ...[...new Set(tests.map((t) => `./${t.includes("/") ? t.slice(0, t.lastIndexOf("/")) : "."}`))]] };
