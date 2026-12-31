@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
@@ -11,10 +11,11 @@ import { FACT_URL, OVERLAY_URL, REPO_ROOT, gitCommitRepo, mkTmpTracker } from ".
 
 const { mkTmp, cleanup } = mkTmpTracker("bp-ingest-test-");
 afterAll(cleanup);
+const hermeticTuCache = mkTmp(); chmodSync(hermeticTuCache, 0o700); // test-scoped TU cache: outside REPO_ROOT, never ~/.cache
 
 describe("bp-ingest self-dogfood + idempotency", () => {
   test("two runs on same commit yield identical bundle_sha256; PG introspected, no row queries", async () => {
-    const opts = { repoRoot: REPO_ROOT, postgresUrls: [OVERLAY_URL, FACT_URL], migrationDirs: ["migrations/overlay"] };
+    const opts = { repoRoot: REPO_ROOT, codebaseOpts: { tuCacheDir: hermeticTuCache }, postgresUrls: [OVERLAY_URL, FACT_URL], migrationDirs: ["migrations/overlay"] };
     const b1 = await runBpIngest(opts), b2 = await runBpIngest(opts);
     expect(b1.bundle_sha256).toBe(b2.bundle_sha256); expect(b1.bundle_sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(b1.databases.length).toBe(2);
@@ -36,7 +37,7 @@ describe("bp-ingest self-dogfood + idempotency", () => {
   }, 120_000);
 
   test("bin/bp-ingest --json exits cleanly with valid JSON", () => {
-    const r = spawnSync(join(REPO_ROOT, "bin", "bp-ingest"), ["--repo", REPO_ROOT, "--json"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+    const r = spawnSync(join(REPO_ROOT, "bin", "bp-ingest"), ["--repo", REPO_ROOT, "--json"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, BP_TU_CACHE_DIR: hermeticTuCache } });
     expect(r.status).toBe(0);
     const parsed = JSON.parse(r.stdout);
     expect(parsed.bundle_sha256).toMatch(/^[0-9a-f]{64}$/); expect(Array.isArray(parsed.blocks)).toBe(true);
@@ -65,7 +66,7 @@ describe("SQLite read-only introspection + version floor", () => {
     expect(() => ingestSqliteSchema(p, { sqliteVersion: "3.52.1" })).not.toThrow();
   });
   test("runBpIngest turns a below-floor SQLite into a block with a resolution_hint", async () => {
-    const bundle = await runBpIngest({ repoRoot: REPO_ROOT, sqlitePaths: [mkDb()] });
+    const bundle = await runBpIngest({ repoRoot: REPO_ROOT, codebaseOpts: { tuCacheDir: hermeticTuCache }, sqlitePaths: [mkDb()] });
     for (const b of bundle.blocks.filter((x) => x.code.startsWith("SQLITE_"))) expect(b.resolution_hint).toContain("3.51.3");
     expect(bundle.databases.length).toBe(1);
   }, 60_000);
@@ -77,7 +78,7 @@ describe("migration directory checks", () => {
     writeFileSync(join(dir, "003_x.sql"), "select 1;"); writeFileSync(join(dir, "004_a.sql"), "select 2;"); writeFileSync(join(dir, "004_b.sql"), "select 3;");
     const m = ingestMigrationDir(dir);
     expect(m.duplicate_prefixes).toEqual([{ prefix: 4, files: ["004_a.sql", "004_b.sql"] }]); expect(m.flags).toContain("MIGRATION_DUPLICATE_PREFIX");
-    const blk = (await runBpIngest({ repoRoot: REPO_ROOT, migrationDirs: [dir] })).blocks.find((b) => b.code === "MIGRATION_DUPLICATE_PREFIX");
+    const blk = (await runBpIngest({ repoRoot: REPO_ROOT, codebaseOpts: { tuCacheDir: hermeticTuCache }, migrationDirs: [dir] })).blocks.find((b) => b.code === "MIGRATION_DUPLICATE_PREFIX");
     expect(blk).toBeDefined(); expect(blk!.resolution_hint.length).toBeGreaterThan(10);
   }, 60_000);
 });
