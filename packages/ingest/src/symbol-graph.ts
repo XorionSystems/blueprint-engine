@@ -6,6 +6,8 @@
 import { dirname, normalize, posix } from "node:path";
 import { lexLangFor, stripCommentsAndStrings } from "../../forge/truth1-static/closure-hash.ts";
 import type { ClangExtraction } from "../../forge/truth1-static/scip-clang-adapter.ts";
+import { seamBoundaryLink } from "./seam-boundary.ts";
+import type { RepoBoundaryMap } from "../../shared/src/boundary-id.ts";
 import type { Seam } from "../../forge/truth1-static/seam-extractor.ts";
 import type { PrecisionTier } from "../../overlay/src/types.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
@@ -14,13 +16,13 @@ import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
 export const DEFAULT_MAX_GRAPH_NODES = 10_000;
 export const DEFAULT_MAX_GRAPH_EDGES = 40_000;
 
-export type SymbolNodeKind = "cpp_record" | "cpp_function" | "cpp_header" | "ts_function" | "ts_class" | "ts_module" | "go_function" | "go_type" | "py_class" | "py_function" | "rust_type" | "rust_function" | "jvm_type" | "jvm_function" | "dotnet_type" | "dotnet_function" | "swift_type" | "swift_function" | "ruby_type" | "ruby_function" | "php_type" | "php_function" | "shell_function" | "sql_object" | "hcl_block" | "poly_type" | "poly_function" | "file_module" | "seam" | "scip_symbol" | "db_table" | "db_column" | "db_migration";
-export type GraphEdgeKind = "CONTAINS" | "INCLUDES" | "IMPORTS" | "CALLS" | "EXPOSES_SEAM" | "DEFINES" | "REFERENCES" | "HAS_COLUMN" | "REFERENCES_FK";
+export type SymbolNodeKind = "cpp_record" | "cpp_function" | "cpp_header" | "ts_function" | "ts_class" | "ts_module" | "go_function" | "go_type" | "py_class" | "py_function" | "rust_type" | "rust_function" | "jvm_type" | "jvm_function" | "dotnet_type" | "dotnet_function" | "swift_type" | "swift_function" | "ruby_type" | "ruby_function" | "php_type" | "php_function" | "shell_function" | "sql_object" | "hcl_block" | "poly_type" | "poly_function" | "file_module" | "seam" | "scip_symbol" | "db_table" | "db_column" | "db_migration" | "boundary" | "db_constraint";
+export type GraphEdgeKind = "CONTAINS" | "INCLUDES" | "IMPORTS" | "CALLS" | "EXPOSES_SEAM" | "DEFINES" | "REFERENCES" | "HAS_COLUMN" | "REFERENCES_FK" | "IMPLEMENTS_SEAM" | "CONSUMES_BOUNDARY" | "HAS_CONSTRAINT";
 
 export interface ExtractedSymbolNode { logical_node_id: string; file_path: string; symbol_name: string; kind: SymbolNodeKind; line: number | null; precision_tier: PrecisionTier; summary_text: string; }
 export interface ExtractedGraphEdge { from_node_id: string; to_node_id: string; edge_kind: GraphEdgeKind; precision_tier: PrecisionTier; }
 export interface CodeGraphExtraction { nodes: ExtractedSymbolNode[]; edges: ExtractedGraphEdge[]; truncated: boolean; graph_sha256: string; }
-export interface BuildCodeGraphOptions { maxGraphNodes?: number; maxGraphEdges?: number; }
+export interface BuildCodeGraphOptions { maxGraphNodes?: number; maxGraphEdges?: number; boundaryMap?: RepoBoundaryMap | null; }
 
 const TS_JS_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, GO_RE = /\.go$/i;
 const TS_DECL_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*[<(]|class\s+([A-Za-z_$][\w$]*)\b|(?:const|let)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s*)?(?:\([^)]*\)(?:\s*:\s*[^=>{]+)?|[A-Za-z_$][\w$]*)\s*=>)/;
@@ -301,6 +303,11 @@ export function buildCodeGraph(repoRoot: string, repo: IngestedRepo, clangByFile
   for (const s of seams) {
     const label = s.name ? `${s.kind}:${s.name}` : s.kind;
     addContained({ logical_node_id: `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`, file_path: s.file, symbol_name: label, kind: "seam", line: s.line, precision_tier: s.precision_tier, summary_text: `Seam ${label} (${s.precision_tier}) at ${s.file}:${s.line}` }, "EXPOSES_SEAM");
+    const link = seamBoundaryLink(s, repo.repo_id, opts.boundaryMap), seamId = `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`;
+    if (link) { // boundary node is repo-neutral (same id from every repo); edge from_node_id stays repo-owned
+      if (!nodeMap.has(link.boundary_id)) nodeMap.set(link.boundary_id, { logical_node_id: link.boundary_id, file_path: ".", symbol_name: link.boundary_id, kind: "boundary", line: null, precision_tier: s.precision_tier, summary_text: `Boundary ${link.boundary_id}` });
+      addEdge(seamId, link.boundary_id, link.edge_kind, s.precision_tier);
+    }
   }
   const coveredFiles = new Set([...nodeMap.values()].map((n) => n.file_path));
   let droppedFileModules = false;

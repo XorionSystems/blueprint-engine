@@ -18,6 +18,7 @@ export const FRONTEND_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_CLANG_FILES = 250;
 
 export interface IngestCodebaseOptions {
+  boundaryMap?: import("../../shared/src/boundary-id.ts").RepoBoundaryMap | null;
   maxClangFiles?: number; frontendTimeoutMs?: number; maxGraphNodes?: number; maxGraphEdges?: number; /** Else `BP_TU_CACHE_DIR`, else `~/.cache/blueprint-engine/tu`; `0`/`off` disables. */ tuCacheDir?: string;
   /** Extra SCIP indexes (any language) decoded into COMPILER_EXACT nodes/edges. */ scipPaths?: string[];
 }
@@ -359,7 +360,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     try { mergeScip(readFileSync(resolve(repoRoot, sp)), `scip:${basename(sp)}`, blocks); }
     catch { blocks.push(mkBlock("SCIP_DECODE_FAILED", `scip:${basename(sp)}`, "Could not read SCIP index file.", "Pass an existing readable `index.scip` via --scip.")); }
   }
-  const base = buildCodeGraph(repoRoot, repo, clangByFile, ex.seams, { maxGraphNodes: opts.maxGraphNodes, maxGraphEdges: opts.maxGraphEdges });
+  const base = buildCodeGraph(repoRoot, repo, clangByFile, ex.seams, { maxGraphNodes: opts.maxGraphNodes, maxGraphEdges: opts.maxGraphEdges, boundaryMap: opts.boundaryMap });
   const cap_hit: string[] = [];
   if (base.truncated) cap_hit.push("graph");
   if (scipTruncated) cap_hit.push("scip");

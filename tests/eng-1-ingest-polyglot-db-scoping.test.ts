@@ -55,16 +55,16 @@ describe("ENG-1 #2 DB schema graph", () => {
     const g = buildDbSchemaGraph("r1", { sqlite: ingestSqliteSchema(dbp, { sqliteVersion: "3.51.3" }), migrations: ingestMigrationDir(join(d, "mig")) });
     expect(g.nodes.every((n) => n.precision_tier === "SCHEMA_VERIFIED")).toBe(true);
     const ids = new Set(g.nodes.map((n) => n.logical_node_id));
-    for (const id of ["db:r1:table:users", "db:r1:column:posts.uid", "db:r1:table:teams"]) expect(ids.has(id)).toBe(true);
+    for (const id of ["db:unmapped:r1/main.users", "db:unmapped:r1/main.posts.uid", "db:unmapped:r1/public.teams"]) expect(ids.has(id)).toBe(true);
     expect(g.nodes.some((n) => n.kind === "db_migration")).toBe(true);
     const fks = g.edges.filter((e) => e.edge_kind === "REFERENCES_FK").map((e) => `${e.from_node_id}>${e.to_node_id}`);
-    expect(fks).toEqual(["db:r1:table:posts>db:r1:table:users", "db:r1:table:teams>db:r1:table:orgs"]);
+    expect(fks).toEqual(["db:unmapped:r1/main.posts>db:unmapped:r1/main.users", "db:unmapped:r1/public.teams>db:unmapped:r1/public.orgs"]);
     expect(g.edges.some((e) => e.edge_kind === "HAS_COLUMN")).toBe(true);
   });
   test("synthetic PG constraint 'f' yields an FK edge", () => {
     const pg = { tables: [{ schema: "public", name: "a" }, { schema: "public", name: "b" }], columns: [{ schema: "public", table: "a", name: "bid" }], constraints: [{ schema: "public", table: "a", type: "f", definition: "FOREIGN KEY (bid) REFERENCES public.b(id)" }] };
     const g = buildDbSchemaGraph("r1", { pg: pg as never });
-    expect(g.edges.some((e) => e.edge_kind === "REFERENCES_FK" && e.from_node_id === "db:r1:table:a" && e.to_node_id === "db:r1:table:b")).toBe(true);
+    expect(g.edges.some((e) => e.edge_kind === "REFERENCES_FK" && e.from_node_id === "db:unmapped:r1/public.a" && e.to_node_id === "db:unmapped:r1/public.b")).toBe(true);
   });
 });
 
@@ -203,9 +203,9 @@ describe("ENG-1-b blind-critic P1 regressions", () => {
     writeFileSync(join(d, "m2", "001.sql"), "CREATE TEMP TABLE scratch(n int, label varchar(10) not null);\n");
     const g = buildDbSchemaGraph("r1", { migrations: [ingestMigrationDir(join(d, "m1")), ingestMigrationDir(join(d, "m2"))] });
     const ids = new Set(g.nodes.map((n) => n.logical_node_id));
-    for (const id of ["db:r1:table:orders", "db:r1:table:users", "db:r1:table:scratch", "db:r1:column:orders.id", "db:r1:column:orders.uid", "db:r1:column:scratch.label"]) expect(ids.has(id)).toBe(true);
-    expect(ids.has("db:r1:table:ghost")).toBe(false);
-    expect(ids.has("db:r1:column:orders.PRIMARY")).toBe(false);
+    for (const id of ["db:unmapped:r1/app.orders", "db:unmapped:r1/app.users", "db:unmapped:r1/public.scratch", "db:unmapped:r1/app.orders.id", "db:unmapped:r1/app.orders.uid", "db:unmapped:r1/public.scratch.label"]) expect(ids.has(id)).toBe(true);
+    expect(ids.has("db:unmapped:r1/public.ghost")).toBe(false);
+    expect(ids.has("db:unmapped:r1/public.orders.PRIMARY")).toBe(false);
   });
   test("P1-8 non-git dir with custom repo-id re-reads evicted files from the filesystem; bad ids rejected", async () => {
     const d = mkTmp();

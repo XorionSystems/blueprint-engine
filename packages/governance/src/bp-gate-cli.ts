@@ -3,6 +3,7 @@
  * and Cross-Branch Semantic OCC merge gate (`check-merge`, W3E-12).
  * Uses env `BP_OVERLAY_URL` (or `--overlay-url`) to keep credentials out of process argv where possible.
  */
+import { loadProjectProfile, TEST_RUNNER_ALLOWLIST } from "../../shared/src/profile.ts";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog, type OtelSpanInput } from "../../forge/truth2-traces/adapters.ts";
@@ -27,8 +28,10 @@ function readJsonArg(pathOrDash: string): unknown {
 }
 
 /** Allowlisted polyglot test runners: strict argv arrays, never a shell. */
-export function resolveTestRunner(tests: readonly string[]): { cmd: string; args: string[]; env?: Record<string, string>; needsFile?: string } | null {
+export function resolveTestRunner(tests: readonly string[], profileRunner?: { bin?: string; impacted_args?: readonly string[] }): { cmd: string; args: string[]; env?: Record<string, string>; needsFile?: string } | null {
   if (tests.length === 0 || tests.some((t) => !/^[\w./@+-]+$/.test(t) || t.startsWith("-"))) return null;
+  // profile `test_runner` (allowlisted bin, argv only, never a shell) replaces the built-in bun/js mapping for JS/TS tests
+  if (profileRunner?.bin && TEST_RUNNER_ALLOWLIST.includes(profileRunner.bin) && tests.every((t) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(t))) return { cmd: profileRunner.bin, args: [...(profileRunner.impacted_args ?? ["test"]), "--", ...tests.map((t) => `./${t}`)] };
   if (tests.every((t) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(t))) return { cmd: "bun", args: ["test", "--", ...tests.map((t) => `./${t}`)] };
   if (tests.every((t) => /\.py$/i.test(t))) return { cmd: "pytest", args: ["-q", "--", ...tests] };
   if (tests.every((t) => /_test\.go$/i.test(t))) return { cmd: "go", env: { GOPROXY: "off", GOFLAGS: "-mod=readonly" }, args: ["test", ...[...new Set(tests.map((t) => `./${t.includes("/") ? t.slice(0, t.lastIndexOf("/")) : "."}`))]] };
@@ -81,6 +84,8 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
   try { repoRoot = realpathSync(resolve(repoArg)); } catch { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "INVALID_REPO_DIR", detail: cleanDetail(repoArg) })}` }; }
   const confined = confinePaths(repoRoot, rawChanged);
   if (!confined.ok) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "PATH_CONFINEMENT_VIOLATION", detail: confined.detail })}` };
+  let profileRunner: { bin?: string; impacted_args?: readonly string[] } | undefined;
+  try { profileRunner = loadProjectProfile(repoRoot).profile.test_runner; } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "PROFILE_INVALID", detail: cleanDetail((e as Error).message) })}` }; }
   try {
     const st = await spawnIsolatedGroup("git", ["-c", `safe.directory=${repoRoot}`, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z"], { cwd: repoRoot, timeoutMs: 10_000, maxOutputBytes: 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } });
     const dirty = st.exitCode !== 0 || st.timedOut || Boolean(st.errorCode) || st.stdout.length > 0;
@@ -89,14 +94,14 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
     const base = { selected_tests: plan.selected_tests, uncovered_files: plan.uncovered_files, full_suite_required: plan.full_suite_required, fallback_reasons: plan.fallback_reasons, plan_sha256: plan.plan_sha256 };
     if (!runFlag) { const ok = !plan.full_suite_required; return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${JSON.stringify({ ok, ...base, exit_code: ok ? 0 : 1 })}` }; }
     if (plan.full_suite_required || plan.selected_tests.length === 0) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "FULL_SUITE_REQUIRED", ...base, exit_code: 1 })}` };
-    const runner = resolveTestRunner(plan.selected_tests);
+    const runner = resolveTestRunner(plan.selected_tests, profileRunner);
     if (!runner) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "UNSUPPORTED_TEST_RUNNER", ...base, exit_code: 1 })}` };
     const confinedTests = confinePaths(repoRoot, plan.selected_tests, true);
     if (!confinedTests.ok) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "PATH_CONFINEMENT_VIOLATION", detail: confinedTests.detail, ...base, exit_code: 1 })}` };
     const testEnv: Record<string, string> = {};
     for (const k of ["PATH", "HOME", "TMPDIR", "TERM", "CI", "NO_COLOR", "TZ", "LC_ALL"]) if (process.env[k]) testEnv[k] = process.env[k]!;
     if (runner.needsFile && !existsSync(join(repoRoot, runner.needsFile))) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "TEST_BUILD_DIR_MISSING", detail: `${runner.needsFile} not found in repo root; ctest would run no tests`, ...base, exit_code: 1 })}` };
-    const r = await spawnIsolatedGroup(runner.cmd, resolveTestRunner(confinedTests.paths)!.args, { cwd: repoRoot, timeoutMs: 120_000, maxOutputBytes: 4 * 1024 * 1024, env: { ...testEnv, ...(runner.env ?? {}) } });
+    const r = await spawnIsolatedGroup(runner.cmd, resolveTestRunner(confinedTests.paths, profileRunner)!.args, { cwd: repoRoot, timeoutMs: 120_000, maxOutputBytes: 4 * 1024 * 1024, env: { ...testEnv, ...(runner.env ?? {}) } });
     const exit_code = r.timedOut || r.errorCode ? 1 : (r.exitCode ?? 1), ok = exit_code === 0 && !r.timedOut && !r.errorCode;
     return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${JSON.stringify({ ok, ...base, exit_code, timed_out: r.timedOut })}` };
   } catch (e) {
