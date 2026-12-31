@@ -310,6 +310,7 @@ export class PgOverlayStore {
           if ((await this.getEffectiveStateTx(tx, n.logical_node_id)) !== "FRESH" || !(await this.hasIneligibleAncestorTx(tx, n.deps.map((d) => d.to_node_id)))) continue;
           await tx`UPDATE bp_overlay_nodes SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${ctx.seq},
                    taint_flags = CASE WHEN 'ANCESTOR_INELIGIBLE' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'ANCESTOR_INELIGIBLE') END WHERE logical_node_id = ${n.logical_node_id}`;
+          await this.taintDependentsAndInvalidatePausesTx(tx, [n.logical_node_id], ctx.seq);
           changed = true;
         }
       }
@@ -339,8 +340,10 @@ export class PgOverlayStore {
     const prevDigest = prevRows[0]?.drift_flags?.find((f) => f.startsWith(TC_PREFIX))?.slice(TC_PREFIX.length);
     const toolchainOnly = prevRows.length > 0 && !contentChanged && !!input.toolchain_digest && !!prevDigest && prevDigest !== input.toolchain_digest && initialState === "FRESH";
     if (toolchainOnly && o.allowStaleToolchain !== true) initialState = "STALE";
+    // Fail-closed STALE keeps the previously verified digest (so a retry still differs); otherwise advance; omitted digest preserves the stored one.
+    const storedDigest = toolchainOnly && o.allowStaleToolchain !== true ? prevDigest : (input.toolchain_digest ?? prevDigest);
     const taintFlags = [...taintSet].sort(cmpCodeUnit), risks = [...new Set(input.non_omittable_risks ?? [])].sort(cmpCodeUnit);
-    const driftFlags = [...new Set([...(input.drift_flags ?? []), ...(input.toolchain_digest ? [TC_PREFIX + input.toolchain_digest] : [])])].sort(cmpCodeUnit), negProbesJson = JSON.stringify([...(input.negative_dep_probes ?? [])].sort(cmpCodeUnit));
+    const driftFlags = [...new Set([...(input.drift_flags ?? []).filter((f) => !f.startsWith(TC_PREFIX)), ...(storedDigest ? [TC_PREFIX + storedDigest] : [])])].sort(cmpCodeUnit), negProbesJson = JSON.stringify([...(input.negative_dep_probes ?? [])].sort(cmpCodeUnit));
 
     await tx`
       INSERT INTO bp_overlay_nodes (logical_node_id, repo_id, git_commit_sha, dep_closure_sha, ir_schema_version, canonical_sha256, is_confirmed, source_time, valid_from, valid_to, state, replaced_by_node_id, overlay_seq, non_omittable_risks, drift_flags, taint_flags, negative_dep_probes_json)
@@ -548,7 +551,7 @@ export class PgOverlayStore {
   private async transitionTx(nodeId: string, from: TrustState, to: TrustState, kind: string, actor: string, reason: string, extra: Record<string, unknown>, guard?: (row: { dep_closure_sha: string }) => void, after?: (tx: SQL) => Promise<void>): Promise<OverlayNode> {
     need(nodeId, "NODE_ID"); need(actor, "ACTOR"); need(reason, "REASON");
     return this.sql.begin(async (tx) => {
-      await tx`SELECT pg_advisory_xact_lock(hashtext(${`bp:node:${nodeId}`}))`;
+      await tx`SELECT pg_advisory_xact_lock(732004, hashtext(${`bp:node:${nodeId}`}))`;
       const { epUuid, seq } = await this.bumpEpochTx(tx);
       const rows = (await tx`SELECT state, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${nodeId} FOR UPDATE`) as Array<{ state: TrustState; dep_closure_sha: string }>;
       if (rows.length === 0) throw new Error(`NODE_NOT_FOUND: ${nodeId}`);
@@ -582,13 +585,15 @@ export class PgOverlayStore {
     const pointers = [...(p.deployPointers ?? [])];
     for (const d of pointers) if (!DEPLOY_RE.test(d)) throw new Error(`INVALID_DEPLOY_POINTER: ${String(d).slice(0, 60)}`);
     return this.sql.begin(async (tx) => {
-      await tx`SELECT pg_advisory_xact_lock(hashtext(${`bp:boundary:${boundaryId}`}))`;
+      await tx`SELECT pg_advisory_xact_lock(732004, hashtext(${`bp:boundary:${boundaryId}`}))`;
       const { epUuid, seq } = await this.bumpEpochTx(tx);
       const roots = ((await tx`
         SELECT DISTINCT e.from_node_id AS id FROM bp_overlay_edges e JOIN bp_overlay_nodes n ON n.logical_node_id = e.from_node_id
         WHERE e.to_node_id = ${boundaryId} AND e.kind = 'DEPENDS_ON' AND n.state <> 'RETRACTED_NO_REPLACEMENT'
           AND (n.repo_id <> ${p.sourceRepoId} OR n.logical_node_id = ANY(${pointers}::text[])) ORDER BY 1`) as Array<{ id: string }>).map((r) => r.id);
-      if (roots.length > 0) await tx`UPDATE bp_overlay_nodes SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${seq},
+      if (roots.length > 0) await tx`UPDATE bp_overlay_nodes SET
+        state = CASE WHEN state IN ('FRESH','SUSPECTED','STALE','TAINTED_PENDING_REVERIFY') THEN 'TAINTED_PENDING_REVERIFY'::trust_state ELSE state END, overlay_seq = ${seq},
+        drift_flags = CASE WHEN state IN ('DISPUTED','PROVISIONAL_HOLD','LEASE_EXPIRED_UNVERIFIED') AND NOT ('BOUNDARY_CHANGED' = ANY(drift_flags)) THEN array_append(drift_flags, 'BOUNDARY_CHANGED') ELSE drift_flags END,
         taint_flags = CASE WHEN 'BOUNDARY_CHANGED' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'BOUNDARY_CHANGED') END WHERE logical_node_id = ANY(${roots}::text[])`;
       const transitive = await this.taintDependentsAndInvalidatePausesTx(tx, roots, seq);
       const all = [...new Set([...roots, ...transitive])].sort(cmpCodeUnit);

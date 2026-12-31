@@ -128,6 +128,7 @@ export async function applyTenantMigrations(adminUrl: string, slug: string, migr
   const overlayFiles = readdirSync(overlayDir).filter((f) => f.endsWith(".sql")).sort();
   const factFiles = readdirSync(factDir).filter((f) => f.endsWith(".sql")).sort();
   if (overlayFiles.length === 0 || factFiles.length === 0) throw new Error(`MIGRATIONS_EMPTY: ${migrationsDir}`);
+  for (const f of [...overlayFiles, ...factFiles]) if (!MIG_FILE_RE.test(f)) throw new Error(`INVALID_MIGRATION_FILENAME: ${f.slice(0, 60)}`);
   const au = new URL(adminUrl), adminUser = decodeURIComponent(au.username), adminPass = decodeURIComponent(au.password);
   return withSql(adminUrl, async (admin) => {
     const roleRows = await admin`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
@@ -143,8 +144,9 @@ export async function applyTenantMigrations(adminUrl: string, slug: string, migr
           if (!MIG_FILE_RE.test(f)) throw new Error(`INVALID_MIGRATION_FILENAME: ${f.slice(0, 60)}`);
           if (done.has(f) || (initDone && f === "0001_init.sql")) { done.add(f); continue; }
           await inner.unsafe(readFileSync(join(dir, f), "utf8")); applied.push(f); done.add(f);
+          await inner.unsafe(`COMMENT ON SCHEMA public IS '${(MIG_PREFIX + [...done].sort().join(",")).replace(/'/g, "''")}'`);
         }
-        if (applied.length > 0 || !marked.startsWith(MIG_PREFIX)) await inner.unsafe(`COMMENT ON SCHEMA public IS '${(MIG_PREFIX + [...done].sort().join(",")).replace(/'/g, "''")}'`);
+        if (applied.length === 0 && !marked.startsWith(MIG_PREFIX)) await inner.unsafe(`COMMENT ON SCHEMA public IS '${(MIG_PREFIX + [...done].sort().join(",")).replace(/'/g, "''")}'`);
         for (const stmt of [
           `REVOKE ALL ON SCHEMA public FROM PUBLIC`, `REVOKE CREATE ON SCHEMA public FROM ${role}`, `GRANT USAGE ON SCHEMA public TO ${role}`,
           `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role}`, `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role}`,

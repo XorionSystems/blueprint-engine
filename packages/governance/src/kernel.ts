@@ -316,7 +316,7 @@ export class GovernanceLedger {
   async recordTaint(rec: { session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] }) {
     return this.sql.begin(async (tx) => {
       const subjectId = `session:${rec.session_id}`;
-      await tx`SELECT pg_advisory_xact_lock(hashtext(${`bp:${subjectId}`}))`;
+      await tx`SELECT pg_advisory_xact_lock(732004, hashtext(${`bp:${subjectId}`}))`;
       const prevRows = (await tx`SELECT overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${subjectId} ORDER BY seq DESC LIMIT 1`) as Array<{ overlay_seq: string | number | null; payload_json: unknown }>;
       const prevPayload = prevRows[0] ? (typeof prevRows[0].payload_json === "string" ? JSON.parse(prevRows[0].payload_json) : (prevRows[0].payload_json as Record<string, unknown>)) : null;
       const prevReasons = Array.isArray(prevPayload?.reasons) ? prevPayload.reasons.map(String) : [];

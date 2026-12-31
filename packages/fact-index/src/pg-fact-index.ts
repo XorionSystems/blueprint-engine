@@ -67,6 +67,10 @@ async function upsertSnapshot(tx: SQL, snap: SnapshotRef): Promise<void> {
 }
 
 /** Rebuildable Git-anchored Fact Index (separate Postgres DB: bp_fact_index). */
+const TIER_RANK: Record<string, number> = { LEXICAL_CANDIDATE: 0, RUNTIME_TRACE_VERIFIED: 1, SCHEMA_VERIFIED: 2, COMPILER_EXACT: 3 };
+/** Weakest tier on a path; strongest among parallel alternatives. */
+export const minPrecisionTier = <T extends string>(a: T, b: T): T => ((TIER_RANK[a] ?? 0) <= (TIER_RANK[b] ?? 0) ? a : b);
+export const maxPrecisionTier = <T extends string>(a: T, b: T): T => ((TIER_RANK[a] ?? 0) >= (TIER_RANK[b] ?? 0) ? a : b);
 export class PgFactIndex {
   readonly sql: SQL;
   private trgmConfirmed = false;
@@ -313,14 +317,16 @@ export class PgFactIndex {
     const impacted = [targetNodeId, ...dependents.map((d) => d.node_id)], lexical = opts.includeLexical === true;
     const lexRows = lexical ? (await this.sql`SELECT DISTINCT from_node_id AS node_id FROM fact_edges WHERE to_node_id = ANY(${impacted}::text[]) AND precision_tier = 'LEXICAL_CANDIDATE' AND NOT (from_node_id = ANY(${impacted}::text[])) ORDER BY 1 LIMIT 200`) as Array<{ node_id: string }> : [];
     // Step 4B: producer --IMPLEMENTS_SEAM--> boundary <--CONSUMES_BOUNDARY-- consumer, across repo_id boundaries.
-    const seams = (await this.sql`SELECT DISTINCT to_node_id AS b FROM fact_edges WHERE from_node_id = ANY(${impacted}::text[]) AND edge_kind = 'IMPLEMENTS_SEAM'`) as Array<{ b: string }>;
-    const boundaries = [...new Set([...seams.map((r) => r.b), ...(BOUNDARY_PREFIX_RE.test(targetNodeId) ? [targetNodeId] : [])])];
-    const cross = boundaries.length === 0 ? [] : (await this.sql`
+    const seams = (await this.sql`SELECT to_node_id AS b, precision_tier FROM fact_edges WHERE from_node_id = ANY(${impacted}::text[]) AND edge_kind = 'IMPLEMENTS_SEAM' AND (${lexical} OR precision_tier <> 'LEXICAL_CANDIDATE')`) as Array<{ b: string; precision_tier: PrecisionTier }>;
+    const seamTier = new Map<string, PrecisionTier>();
+    for (const r of seams) seamTier.set(r.b, seamTier.has(r.b) ? maxPrecisionTier(seamTier.get(r.b)!, r.precision_tier) : r.precision_tier);
+    const boundaries = [...new Set([...seamTier.keys(), ...(BOUNDARY_PREFIX_RE.test(targetNodeId) ? [targetNodeId] : [])])];
+    const cross: CrossRepoDependent[] = boundaries.length === 0 ? [] : ((await this.sql`
       SELECT c.repo_id, e.from_node_id AS node_id, e.to_node_id AS boundary_id, e.edge_kind, e.precision_tier
       FROM fact_edges e JOIN fact_nodes c ON c.logical_node_id = e.from_node_id
       WHERE e.edge_kind = 'CONSUMES_BOUNDARY' AND e.to_node_id = ANY(${boundaries}::text[]) AND (${lexical} OR e.precision_tier <> 'LEXICAL_CANDIDATE')
         AND c.repo_id IS DISTINCT FROM (SELECT repo_id FROM fact_nodes WHERE logical_node_id = ${targetNodeId})
-      ORDER BY c.repo_id COLLATE "C", e.from_node_id COLLATE "C", e.to_node_id COLLATE "C" LIMIT 500`) as CrossRepoDependent[];
+      ORDER BY c.repo_id COLLATE "C", e.from_node_id COLLATE "C", e.to_node_id COLLATE "C" LIMIT 500`) as CrossRepoDependent[]).map((c) => ({ ...c, precision_tier: seamTier.has(c.boundary_id) ? minPrecisionTier(c.precision_tier, seamTier.get(c.boundary_id)!) : c.precision_tier }));
     return { dependents, ignored_lexical_edges: Number(lex[0]?.cnt ?? 0), lexical_candidates: lexRows.map((r) => ({ node_id: r.node_id, precision_tier: "LEXICAL_CANDIDATE" as const })), cross_repo_dependents: cross };
   }
 }

@@ -37,10 +37,14 @@ describe("ENG-2 overlay state machine, concurrency, boundary taint", () => {
   test("resolveProvisionalHold: RESOLVED_S1 -> FRESH, DISMISSED -> STALE; wrong state rejected", async () => {
     const sql = new SQL(OVERLAY_URL);
     try {
+      await sql`INSERT INTO s1_claims (claim_id, subject_id, pinned_ref_sha, target_platform_abi, claim_scope, tier, typed_payload_json, verified_at, source_ttl_secs, watcher_heartbeat, state) VALUES ('cl-ph', 'ph-1', ${"c".repeat(40)}, 'arm64', 'pkg', 'S1_AUTHORITATIVE'::source_tier, '{}'::jsonb, clock_timestamp(), 60, clock_timestamp(), 'FRESH'::trust_state)`;
       for (const id of ["ph-1", "ph-2"]) { await store.ingestNode(n(id, "r"), "t"); await sql`UPDATE bp_overlay_nodes SET state = 'PROVISIONAL_HOLD' WHERE logical_node_id = ${id}`; }
+      await sql`INSERT INTO provisional_holds (claim_id, mode, triggered_by, expires_at, status) VALUES ('cl-ph', 'WARN_ONLY', 'ph-1', clock_timestamp() + interval '1 hour', 'ACTIVE')`;
     } finally { await sql.close(); }
     await expect(store.resolveProvisionalHold("ph-1", { actor: "a", resolution: "BOGUS" as never, reason: "r" })).rejects.toThrow(/INVALID_RESOLUTION/);
     expect((await store.resolveProvisionalHold("ph-1", { actor: "a", resolution: "RESOLVED_S1", reason: "s1 confirmed" })).state).toBe("FRESH");
+    const chk = new SQL(OVERLAY_URL);
+    try { expect((await chk`SELECT status, resolved_by, resolved_at IS NOT NULL AS done FROM provisional_holds WHERE triggered_by = 'ph-1'`) as unknown[]).toEqual([{ status: "RESOLVED_S1", resolved_by: "a", done: true }]); } finally { await chk.close(); }
     expect((await store.resolveProvisionalHold("ph-2", { actor: "a", resolution: "DISMISSED", reason: "no evidence" })).state).toBe("STALE");
     await expect(store.resolveProvisionalHold("ph-1", { actor: "a", resolution: "DISMISSED", reason: "r" })).rejects.toThrow(/NOT_PROVISIONAL_HOLD/);
   });
@@ -50,7 +54,6 @@ describe("ENG-2 overlay state machine, concurrency, boundary taint", () => {
     await store.recordRuntimeDrift("cd-1", [{ kind: "RACE", severity: "HIGH" }], "t");
     expect((await store.ingestNode(n("cd-1", "r"), "t", { clearResolvedDisputes: true })).state).toBe("DISPUTED"); // same closure: sticky
     expect((await store.ingestNode(n("cd-1", "r", [], { dep_closure_sha: "closure-new" }), "t")).state).toBe("DISPUTED"); // option off: sticky
-    await store.recordRuntimeDrift("cd-1", [], "t").catch(() => {});
     expect((await store.ingestNode(n("cd-1", "r", [], { dep_closure_sha: "closure-newer" }), "t", { clearResolvedDisputes: true })).state).toBe("FRESH");
   });
 
@@ -90,6 +93,27 @@ describe("ENG-2 overlay state machine, concurrency, boundary taint", () => {
     expect(tainted).toEqual(["b-caller", "b-consumer", "deploy:prod:billing-worker"]);
     for (const id of ["b-consumer", "b-caller", "deploy:prod:billing-worker"]) expect(await store.getEffectiveState(id)).toBe("TAINTED_PENDING_REVERIFY");
     for (const id of [BOUNDARY, "a-handler", "b-unrelated", "c-unrelated"]) expect(await store.getEffectiveState(id)).toBe("FRESH");
+  });
+
+  test("P1-2: boundary taint never wipes sticky DISPUTED; a later plain ingest keeps it DISPUTED", async () => {
+    const B2 = "db:core/public.sticky2";
+    await store.ingestBatchWithDrift([n(B2, "repo-a"), n("sb-cons2", "repo-b", [dep(B2)])], [], "t");
+    await store.recordRuntimeDrift("sb-cons2", [{ kind: "RACE", severity: "HIGH" }], "t");
+    expect(await store.getEffectiveState("sb-cons2")).toBe("DISPUTED");
+    const hit = await store.taintBoundaryDependents(B2, { sourceRepoId: "repo-a", reason: "r", actor: "ci" });
+    expect(hit).toContain("sb-cons2");
+    const chk = new SQL(OVERLAY_URL);
+    try { expect(((await chk`SELECT drift_flags FROM bp_overlay_nodes WHERE logical_node_id = 'sb-cons2'`) as Array<{ drift_flags: string[] }>)[0]!.drift_flags).toContain("BOUNDARY_CHANGED"); } finally { await chk.close(); }
+    expect(await store.getEffectiveState("sb-cons2")).toBe("DISPUTED");
+    expect((await store.ingestNode(n("sb-cons2", "repo-b", [dep(B2)]), "t")).state).toBe("DISPUTED");
+    expect(await store.getEffectiveState("sb-cons2")).toBe("DISPUTED");
+  });
+
+  test("P1-3: default toolchain-only STALE does not self-clear on identical retry; spoofed digest flags ignored", async () => {
+    expect((await store.ingestNode(n("tcr-1", "r", [], { toolchain_digest: "tc-A" }), "t")).state).toBe("FRESH");
+    expect((await store.ingestNode(n("tcr-1", "r", [], { toolchain_digest: "tc-B" }), "t")).state).toBe("STALE");
+    expect((await store.ingestNode(n("tcr-1", "r", [], { toolchain_digest: "tc-B" }), "t")).state).toBe("STALE");
+    expect((await store.ingestNode(n("tcr-1", "r", [], { toolchain_digest: "tc-B", drift_flags: ["TOOLCHAIN_DIGEST=tc-B"] }), "t")).state).toBe("STALE");
   });
 
   test("Wall #6b: toolchain-only change is STALE_TOOLCHAIN_ROLLING (grace) or STALE; code change is not a rolling case", async () => {
@@ -192,6 +216,14 @@ describe("ENG-2 fact index: lexical opt-in, cross-repo blast, embeddings, cache,
     expect((await fact.semanticBlastRadiusDetailed(BOUNDARY)).cross_repo_dependents.map((c) => c.node_id)).toEqual(["b-consumer"]);
   });
 
+  test("P1-1: LEXICAL IMPLEMENTS_SEAM + verified consumer is excluded by default and tagged LEXICAL_CANDIDATE when opted in", async () => {
+    await fact.upsertSnapshotBatch(snap("repo-c"), [mkFactNode("c-prod")], [edge("c-prod", "db:core/public.lexseam", "IMPLEMENTS_SEAM", "LEXICAL_CANDIDATE")]);
+    await fact.upsertSnapshotBatch(snap("repo-d"), [mkFactNode("d-cons")], [edge("d-cons", "db:core/public.lexseam", "CONSUMES_BOUNDARY", "RUNTIME_TRACE_VERIFIED")]);
+    expect((await fact.semanticBlastRadiusDetailed("c-prod")).cross_repo_dependents).toEqual([]);
+    const lex = await fact.semanticBlastRadiusDetailed("c-prod", 5, { includeLexical: true });
+    expect(lex.cross_repo_dependents).toEqual([{ repo_id: "repo-d", node_id: "d-cons", boundary_id: "db:core/public.lexseam", edge_kind: "CONSUMES_BOUNDARY", precision_tier: "LEXICAL_CANDIDATE" }]);
+  });
+
   test("deterministic 64-dim embeddings, auto-populated on upsert; vector search + hybrid RRF", async () => {
     const a = embedTextDeterministic("update invoice status"), b = embedTextDeterministic("update invoice status");
     expect(a).toEqual(b); expect(a.length).toBe(EMBED_DIMS);
@@ -258,6 +290,10 @@ describe("ENG-2 embedded bun:sqlite stores", () => {
       const lex = fx.semanticBlastRadiusDetailed("a-handler", 5, { includeLexical: true });
       expect(lex.lexical_candidates).toEqual([{ node_id: "b-lex", precision_tier: "LEXICAL_CANDIDATE" }]);
       expect(lex.cross_repo_dependents.map((c) => c.precision_tier)).toEqual(["SCHEMA_VERIFIED", "LEXICAL_CANDIDATE"]);
+      fx.upsertSnapshotBatch({ snapshot_id: "sc", repo_id: "repo-c", overlay_cursor: cursor }, [mkFactNode("c-prod")], [{ from_node_id: "c-prod", to_node_id: "db:x/y", edge_kind: "IMPLEMENTS_SEAM", precision_tier: "LEXICAL_CANDIDATE" }]);
+      fx.upsertSnapshotBatch({ snapshot_id: "sd", repo_id: "repo-d", overlay_cursor: cursor }, [mkFactNode("d-cons")], [{ from_node_id: "d-cons", to_node_id: "db:x/y", edge_kind: "CONSUMES_BOUNDARY", precision_tier: "RUNTIME_TRACE_VERIFIED" }]);
+      expect(fx.semanticBlastRadiusDetailed("c-prod").cross_repo_dependents).toEqual([]);
+      expect(fx.semanticBlastRadiusDetailed("c-prod", 5, { includeLexical: true }).cross_repo_dependents.map((c) => c.precision_tier)).toEqual(["LEXICAL_CANDIDATE"]);
     } finally { fx.close(); }
   });
 

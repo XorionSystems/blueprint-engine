@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { cmpCodeUnit } from "../../shared/src/canonical.ts";
 import { cosineSimilarity, embedTextDeterministic } from "./embedding.ts";
+import { minPrecisionTier, maxPrecisionTier } from "./pg-fact-index.ts";
 import type { CrossRepoDependent, FactSnapshotInput } from "./pg-fact-index.ts";
 
 /** Zero-setup embedded stores (bun:sqlite, WAL, FK on). All SQL is parameterised; no PG tables are created. */
@@ -65,10 +66,12 @@ export class SqliteFactIndex {
       SELECT node_id, MIN(depth) AS hop FROM imp GROUP BY node_id ORDER BY hop, node_id`).all(target, depth) as Array<{ node_id: string; hop: number }>;
     const impacted = [target, ...deps.map((d) => d.node_id)], marks = impacted.map(() => "?").join(",");
     const lexical_candidates = lexical ? (this.db.query(`SELECT DISTINCT from_node_id AS node_id FROM sfi_edges WHERE precision_tier = 'LEXICAL_CANDIDATE' AND to_node_id IN (${marks}) AND from_node_id NOT IN (${marks}) ORDER BY 1 LIMIT 200`).all(...impacted, ...impacted) as Array<{ node_id: string }>).map((r) => ({ node_id: r.node_id, precision_tier: "LEXICAL_CANDIDATE" as const })) : [];
-    const bounds = [...new Set([...(this.db.query(`SELECT DISTINCT to_node_id AS b FROM sfi_edges WHERE edge_kind = 'IMPLEMENTS_SEAM' AND from_node_id IN (${marks})`).all(...impacted) as Array<{ b: string }>).map((r) => r.b), ...(BOUNDARY_RE.test(target) ? [target] : [])])];
-    const cross_repo_dependents = bounds.length === 0 ? [] : this.db.query(`SELECT c.repo_id, e.from_node_id AS node_id, e.to_node_id AS boundary_id, e.edge_kind, e.precision_tier FROM sfi_edges e JOIN sfi_nodes c ON c.logical_node_id = e.from_node_id
+    const seamTier = new Map<string, string>();
+    for (const r of this.db.query(`SELECT to_node_id AS b, precision_tier AS t FROM sfi_edges WHERE edge_kind = 'IMPLEMENTS_SEAM' AND (?1 = 1 OR precision_tier <> 'LEXICAL_CANDIDATE') AND from_node_id IN (${impacted.map((_, i) => `?${i + 2}`).join(",")})`).all(lexical, ...impacted) as Array<{ b: string; t: string }>) seamTier.set(r.b, seamTier.has(r.b) ? maxPrecisionTier(seamTier.get(r.b)!, r.t) : r.t);
+    const bounds = [...new Set([...seamTier.keys(), ...(BOUNDARY_RE.test(target) ? [target] : [])])];
+    const cross_repo_dependents: CrossRepoDependent[] = bounds.length === 0 ? [] : (this.db.query(`SELECT c.repo_id, e.from_node_id AS node_id, e.to_node_id AS boundary_id, e.edge_kind, e.precision_tier FROM sfi_edges e JOIN sfi_nodes c ON c.logical_node_id = e.from_node_id
       WHERE e.edge_kind = 'CONSUMES_BOUNDARY' AND e.to_node_id IN (${bounds.map(() => "?").join(",")}) AND (? = 1 OR e.precision_tier <> 'LEXICAL_CANDIDATE') AND c.repo_id IS NOT COALESCE((SELECT repo_id FROM sfi_nodes WHERE logical_node_id = ?), '')
-      ORDER BY c.repo_id, e.from_node_id LIMIT 500`).all(...bounds, lexical, target) as CrossRepoDependent[];
+      ORDER BY c.repo_id, e.from_node_id LIMIT 500`).all(...bounds, lexical, target) as CrossRepoDependent[]).map((c) => ({ ...c, precision_tier: seamTier.has(c.boundary_id) ? minPrecisionTier(c.precision_tier, seamTier.get(c.boundary_id)!) as CrossRepoDependent["precision_tier"] : c.precision_tier }));
     return { dependents: deps.map((d) => ({ node_id: d.node_id, hop: d.hop })), lexical_candidates, cross_repo_dependents };
   }
 }
@@ -78,7 +81,7 @@ export class SqliteOverlayStore {
   readonly db: Database;
   constructor(path = ":memory:") {
     this.db = open(path);
-    this.db.run(`CREATE TABLE IF NOT EXISTS sov_nodes (logical_node_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'FRESH', canonical_sha256 TEXT NOT NULL, seq INTEGER NOT NULL)`);
+    this.db.run(`CREATE TABLE IF NOT EXISTS sov_nodes (logical_node_id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'FRESH', drift_flags TEXT NOT NULL DEFAULT '', canonical_sha256 TEXT NOT NULL, seq INTEGER NOT NULL)`);
     this.db.run(`CREATE TABLE IF NOT EXISTS sov_edges (from_node_id TEXT NOT NULL REFERENCES sov_nodes(logical_node_id), to_node_id TEXT NOT NULL REFERENCES sov_nodes(logical_node_id), PRIMARY KEY (from_node_id, to_node_id))`);
     this.db.run(`CREATE TABLE IF NOT EXISTS sov_events (seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, subject TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL)`);
   }
@@ -88,7 +91,7 @@ export class SqliteOverlayStore {
   ingestNode(n: { logical_node_id: string; repo_id: string; canonical_sha256: string; deps?: ReadonlyArray<string> }, actor: string): void {
     this.db.transaction(() => {
       const seq = this.nextSeq();
-      this.db.query("INSERT INTO sov_nodes VALUES (?, ?, 'FRESH', ?, ?) ON CONFLICT(logical_node_id) DO UPDATE SET repo_id = excluded.repo_id, canonical_sha256 = excluded.canonical_sha256, seq = excluded.seq").run(n.logical_node_id, n.repo_id, n.canonical_sha256, seq);
+      this.db.query("INSERT INTO sov_nodes (logical_node_id, repo_id, canonical_sha256, seq) VALUES (?, ?, ?, ?) ON CONFLICT(logical_node_id) DO UPDATE SET repo_id = excluded.repo_id, canonical_sha256 = excluded.canonical_sha256, seq = excluded.seq").run(n.logical_node_id, n.repo_id, n.canonical_sha256, seq);
       this.db.query("DELETE FROM sov_edges WHERE from_node_id = ?").run(n.logical_node_id);
       for (const d of n.deps ?? []) this.db.query("INSERT OR IGNORE INTO sov_edges SELECT ?1, logical_node_id FROM sov_nodes WHERE logical_node_id = ?2").run(n.logical_node_id, d);
       this.db.query("INSERT INTO sov_events VALUES (?, 'NODE_INGESTED', ?, ?, '{}')").run(seq, n.logical_node_id, actor);
@@ -103,7 +106,7 @@ export class SqliteOverlayStore {
       const roots = (this.db.query("SELECT DISTINCT n.logical_node_id AS id FROM sov_edges e JOIN sov_nodes n ON n.logical_node_id = e.from_node_id WHERE e.to_node_id = ?1 AND (n.repo_id <> ?2 OR n.logical_node_id IN (SELECT value FROM json_each(?3)))").all(boundaryId, p.sourceRepoId, ptrs) as Array<{ id: string }>).map((r) => r.id);
       const all = (this.db.query("WITH RECURSIVE rev(id) AS (SELECT value FROM json_each(?1) UNION SELECT e.from_node_id FROM sov_edges e JOIN rev r ON e.to_node_id = r.id) SELECT id FROM rev ORDER BY id").all(JSON.stringify(roots)) as Array<{ id: string }>).map((r) => r.id);
       const seq = this.nextSeq();
-      this.db.query("UPDATE sov_nodes SET state = 'TAINTED_PENDING_REVERIFY', seq = ?1 WHERE logical_node_id IN (SELECT value FROM json_each(?2))").run(seq, JSON.stringify(all));
+      this.db.query("UPDATE sov_nodes SET state = CASE WHEN state IN ('FRESH','SUSPECTED','STALE','TAINTED_PENDING_REVERIFY') THEN 'TAINTED_PENDING_REVERIFY' ELSE state END, drift_flags = CASE WHEN state IN ('DISPUTED','PROVISIONAL_HOLD','LEASE_EXPIRED_UNVERIFIED') AND instr(drift_flags, 'BOUNDARY_CHANGED') = 0 THEN trim(drift_flags || ',BOUNDARY_CHANGED', ',') ELSE drift_flags END, seq = ?1 WHERE logical_node_id IN (SELECT value FROM json_each(?2))").run(seq, JSON.stringify(all));
       this.db.query("INSERT INTO sov_events VALUES (?, 'BOUNDARY_TAINTED', ?, ?, ?)").run(seq, boundaryId, p.actor, JSON.stringify({ reason: p.reason, tainted: all }));
       return all;
     })();
