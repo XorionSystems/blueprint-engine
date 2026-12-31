@@ -11,6 +11,7 @@ async function withSql<T>(url: string, fn: (sql: SQL) => Promise<T>): Promise<T>
 
 export const TENANT_SLUG_RE = /^[a-z][a-z0-9_]{1,24}$/;
 const MARKER = ".bp-tenant";
+const MIG_PREFIX = "bp_migrations:", MIG_FILE_RE = /^[A-Za-z0-9_.-]+\.sql$/;
 
 export interface TenantHandle { slug: string; role: string; rolePassword: string; overlayDb: string; factDb: string; overlayUrl: string; factUrl: string; cloneDir: string; cacheDir: string; }
 export interface ProvisionTenantOptions { workspaceRoot: string; allowExisting?: boolean; }
@@ -87,7 +88,7 @@ export async function provisionTenant(adminUrl: string, slug: string, opts: Prov
       for (const row of sharedDbs) await admin.unsafe(`REVOKE ALL ON DATABASE ${quoteIdent(row.datname)} FROM PUBLIC`);
 
       const verb = roleRows.length === 0 ? "CREATE" : "ALTER";
-      await admin.unsafe(`${verb} ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 24 PASSWORD '${scramVerifier}'`);
+      await admin.unsafe(`${verb} ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 8 PASSWORD '${scramVerifier}'`);
       if (roleRows.length === 0) createdRole = true;
       await admin.unsafe(`ALTER ROLE ${role} SET statement_timeout = '15s'`);
       await admin.unsafe(`ALTER ROLE ${role} SET temp_file_limit = '512MB'`);
@@ -136,7 +137,14 @@ export async function applyTenantMigrations(adminUrl: string, slug: string, migr
       withSql(urlFor(adminUrl, adminUser, adminPass, db), async (inner) => {
         const applied: string[] = [];
         const initDone = ((await inner`SELECT to_regclass(${`public.${initTable}`}) IS NOT NULL AS init_done`) as Array<{ init_done: boolean }>)[0]?.init_done === true;
-        for (const f of files) { if (initDone && f === "0001_init.sql") continue; await inner.unsafe(readFileSync(join(dir, f), "utf8")); applied.push(f); }
+        const marked = ((await inner`SELECT obj_description('public'::regnamespace, 'pg_namespace') AS c`) as Array<{ c: string | null }>)[0]?.c ?? "";
+        const done = new Set(marked.startsWith(MIG_PREFIX) ? marked.slice(MIG_PREFIX.length).split(",").filter((f) => MIG_FILE_RE.test(f)) : []);
+        for (const f of files) {
+          if (!MIG_FILE_RE.test(f)) throw new Error(`INVALID_MIGRATION_FILENAME: ${f.slice(0, 60)}`);
+          if (done.has(f) || (initDone && f === "0001_init.sql")) { done.add(f); continue; }
+          await inner.unsafe(readFileSync(join(dir, f), "utf8")); applied.push(f); done.add(f);
+        }
+        if (applied.length > 0 || !marked.startsWith(MIG_PREFIX)) await inner.unsafe(`COMMENT ON SCHEMA public IS '${(MIG_PREFIX + [...done].sort().join(",")).replace(/'/g, "''")}'`);
         for (const stmt of [
           `REVOKE ALL ON SCHEMA public FROM PUBLIC`, `REVOKE CREATE ON SCHEMA public FROM ${role}`, `GRANT USAGE ON SCHEMA public TO ${role}`,
           `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role}`, `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role}`,

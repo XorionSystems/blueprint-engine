@@ -5,6 +5,7 @@
  */
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import { withDeterministicEmbeddings } from "../../fact-index/src/embedding.ts";
 import { PgFactIndex } from "../../fact-index/src/pg-fact-index.ts";
 import { PgOverlayStore } from "../../overlay/src/pg-store.ts";
 import type { OverlayCursor } from "../../overlay/src/types.ts";
@@ -162,7 +163,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
           const rootFactNode = { logical_node_id: nodeId, file_path: ".", symbol_name: repo.repo_id, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", canonical_sha256: `sha256:${bundle_sha256}`, summary_text: clipUtf8(`bp-ingest ${repo.commit_sha.slice(0, 12)}: ${repo.files.length} files, ${codebase.graph.nodes.length} symbols, ${codebase.graph.edges.length} edges, ${blocks.length} block(s)`, 900).text, handles: { bundle: `bp://handle/ingest/${bundle_sha256.slice(0, 16)}` } };
           const symbolFactNodes = codebase.graph.nodes.map((n) => ({ logical_node_id: n.logical_node_id, file_path: n.file_path, symbol_name: n.symbol_name, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, summary_text: clipUtf8(`[${n.kind}/${n.precision_tier}] ${n.summary_text}`, 900).text, handles: {} }));
           const dbFactNodes = dbNodes.map((n) => ({ logical_node_id: n.logical_node_id, file_path: n.file_path, symbol_name: n.symbol_name, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, summary_text: clipUtf8(`[${n.kind}/${n.precision_tier}] ${n.summary_text}`, 900).text, handles: {} }));
-          await fact.upsertSnapshotBatch({ snapshot_id: `snap:${repo.repo_id}:${repo.commit_sha}`, repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, tree_sha: repo.tree_sha, overlay_cursor: cursor }, [rootFactNode, ...symbolFactNodes, ...dbFactNodes], [...codebase.graph.edges, ...dbEdges]);
+          await fact.upsertSnapshotBatch({ snapshot_id: `snap:${repo.repo_id}:${repo.commit_sha}`, repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, tree_sha: repo.tree_sha, overlay_cursor: cursor }, withDeterministicEmbeddings([rootFactNode, ...symbolFactNodes, ...dbFactNodes]), [...codebase.graph.edges, ...dbEdges]);
         } finally { await fact.close(); }
       }
     } finally { await overlay.close(); }

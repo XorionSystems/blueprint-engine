@@ -126,32 +126,54 @@ export class GovernanceLedger {
     });
   }
 
-  async verifyChain(expected?: { minCount?: number; expectedHeadHash?: string }): Promise<{ ok: boolean; count: number; head_hash: string; broken_at_seq: number | null; reason: string }> {
-    const rows = (await this.sql`
-      SELECT seq, prev_hash, entry_hash, kind::text AS kind, subject_id, state, proof_class, abstain_reason,
-             host_fp, probe_sha, overlay_epoch_uuid::text AS overlay_epoch_uuid, overlay_seq, actor_id, payload_json
-      FROM bp_ledger ORDER BY seq ASC
-    `) as Array<LedgerHashFields & { seq: string | number; entry_hash: string; overlay_seq: string | number | null }>;
-
-    let expectedPrev = "GENESIS";
-    for (const r of rows) {
-      const seq = Number(r.seq);
-      if (r.prev_hash !== expectedPrev) return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: seq, reason: "PREV_HASH_MISMATCH" };
-      const parsedPayload = typeof r.payload_json === "string" ? JSON.parse(r.payload_json) : r.payload_json;
-      const recomputed = computeLedgerEntryHash({
-        prev_hash: r.prev_hash, kind: r.kind, subject_id: r.subject_id, state: r.state,
-        proof_class: r.proof_class ?? null, abstain_reason: r.abstain_reason ?? null,
-        host_fp: r.host_fp ?? null, probe_sha: r.probe_sha ?? null,
-        overlay_epoch_uuid: r.overlay_epoch_uuid ?? null,
-        overlay_seq: r.overlay_seq === null || r.overlay_seq === undefined ? null : Number(r.overlay_seq),
-        actor_id: r.actor_id, payload_json: parsedPayload,
-      });
-      if (recomputed !== r.entry_hash) return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: seq, reason: "ROW_HASH_TAMPERED" };
-      expectedPrev = r.entry_hash;
+  /** Keyset-paginated chain verification (bounded RAM); resume with `{ fromSeq, expectedPrevHash }` from a prior `lastSeq/lastHash`. */
+  async verifyChain(expected?: { minCount?: number; expectedHeadHash?: string; fromSeq?: number; expectedPrevHash?: string; batchSize?: number }) {
+    const limit = Math.max(1, Math.min(5000, Math.floor(expected?.batchSize ?? 500)));
+    let lastSeq = Math.max(0, Math.floor(expected?.fromSeq ?? 0)), expectedPrev = expected?.expectedPrevHash ?? "GENESIS", verified = 0;
+    const res = (ok: boolean, reason: string, broken: number | null) =>
+      ({ ok, count: verified, verifiedCount: verified, head_hash: expectedPrev, lastHash: expectedPrev, lastSeq, broken_at_seq: broken, reason });
+    for (;;) {
+      const rows = (await this.sql`
+        SELECT seq, prev_hash, entry_hash, kind::text AS kind, subject_id, state, proof_class, abstain_reason,
+               host_fp, probe_sha, overlay_epoch_uuid::text AS overlay_epoch_uuid, overlay_seq, actor_id, payload_json
+        FROM bp_ledger WHERE seq > ${lastSeq} ORDER BY seq ASC LIMIT ${limit}
+      `) as Array<LedgerHashFields & { seq: string | number; entry_hash: string; overlay_seq: string | number | null }>;
+      for (const r of rows) {
+        const seq = Number(r.seq);
+        if (r.prev_hash !== expectedPrev) return res(false, "PREV_HASH_MISMATCH", seq);
+        const recomputed = computeLedgerEntryHash({
+          prev_hash: r.prev_hash, kind: r.kind, subject_id: r.subject_id, state: r.state,
+          proof_class: r.proof_class ?? null, abstain_reason: r.abstain_reason ?? null,
+          host_fp: r.host_fp ?? null, probe_sha: r.probe_sha ?? null, overlay_epoch_uuid: r.overlay_epoch_uuid ?? null,
+          overlay_seq: r.overlay_seq === null || r.overlay_seq === undefined ? null : Number(r.overlay_seq),
+          actor_id: r.actor_id, payload_json: typeof r.payload_json === "string" ? JSON.parse(r.payload_json) : r.payload_json,
+        });
+        if (recomputed !== r.entry_hash) return res(false, "ROW_HASH_TAMPERED", seq);
+        expectedPrev = r.entry_hash; lastSeq = seq; verified++;
+      }
+      if (rows.length < limit) break;
     }
-    if (expected?.minCount !== undefined && rows.length < expected.minCount) return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: null, reason: "TAIL_TRUNCATED" };
-    if (expected?.expectedHeadHash !== undefined && expectedPrev !== expected.expectedHeadHash) return { ok: false, count: rows.length, head_hash: expectedPrev, broken_at_seq: null, reason: "HEAD_HASH_MISMATCH" };
-    return { ok: true, count: rows.length, head_hash: expectedPrev, broken_at_seq: null, reason: "OK" };
+    if (expected?.minCount !== undefined && verified < expected.minCount) return res(false, "TAIL_TRUNCATED", null);
+    if (expected?.expectedHeadHash !== undefined && expectedPrev !== expected.expectedHeadHash) return res(false, "HEAD_HASH_MISMATCH", null);
+    return res(true, "OK", null);
+  }
+
+  /** Wall #1: override-rot detector over the last `window` ledger entries; alerts per rule (reason_code) and per actor above `alertThreshold`. */
+  async computeOverrideRotReport(window = 20, alertThreshold = 0.15) {
+    const w = Math.max(1, Math.min(10_000, Math.floor(window)));
+    const rows = (await this.sql`SELECT subject_id, actor_id, payload_json FROM (SELECT * FROM bp_ledger ORDER BY seq DESC LIMIT ${w}) t`) as Array<{ subject_id: string; actor_id: string; payload_json: unknown }>;
+    const byKey = new Map<string, { scope: "rule" | "actor"; key: string; overrides: number }>();
+    for (const r of rows) {
+      if (!r.subject_id.startsWith("override_nonce:")) continue;
+      const p = (typeof r.payload_json === "string" ? JSON.parse(r.payload_json) : r.payload_json) as { reason_code?: string };
+      for (const [scope, key] of [["rule", p?.reason_code ?? "UNKNOWN"], ["actor", r.actor_id]] as const) {
+        const e = byKey.get(`${scope}:${key}`) ?? { scope, key, overrides: 0 };
+        e.overrides++; byKey.set(`${scope}:${key}`, e);
+      }
+    }
+    const alerts = [...byKey.values()].map((e) => ({ code: "OVERRIDE_ROT_ALERT" as const, ...e, rate: e.overrides / rows.length }))
+      .filter((a) => a.rate > alertThreshold).sort((x, y) => cmpCodeUnit(`${x.scope}:${x.key}`, `${y.scope}:${y.key}`));
+    return { window: rows.length, alertThreshold, alerts };
   }
 
   /** S04-02: Atomically record DISPROVED_ASSUMPTION + reverse-transitively taint overlay dependents + invalidate pending pauses. */
@@ -293,13 +315,14 @@ export class GovernanceLedger {
 
   async recordTaint(rec: { session_id: string; tainted_at_seq: number; overlay_epoch_uuid: string; reasons: string[] }) {
     return this.sql.begin(async (tx) => {
-      await tx`SELECT pg_advisory_xact_lock(732003)`;
       const subjectId = `session:${rec.session_id}`;
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`bp:${subjectId}`}))`;
       const prevRows = (await tx`SELECT overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${subjectId} ORDER BY seq DESC LIMIT 1`) as Array<{ overlay_seq: string | number | null; payload_json: unknown }>;
       const prevPayload = prevRows[0] ? (typeof prevRows[0].payload_json === "string" ? JSON.parse(prevRows[0].payload_json) : (prevRows[0].payload_json as Record<string, unknown>)) : null;
       const prevReasons = Array.isArray(prevPayload?.reasons) ? prevPayload.reasons.map(String) : [];
       const mergedReasons = [...new Set([...prevReasons, ...rec.reasons])].sort(cmpCodeUnit);
       const nextSeq = Math.max(prevRows[0] ? Number(prevRows[0].overlay_seq ?? 0) : 0, rec.tainted_at_seq);
+      await tx`SELECT pg_advisory_xact_lock(732003)`; // global lock only for the sequential ledger-chain append
       await this.appendTx(tx, {
         kind: "SESSION_TAINT", subject_id: subjectId, state: "TAINTED", actor_id: "query-plane",
         overlay_epoch_uuid: rec.overlay_epoch_uuid, overlay_seq: nextSeq, payload: { reasons: mergedReasons },
@@ -364,6 +387,11 @@ export function summarizeTelemetryRuns(ndjsonText: string, nowMs: number, deadli
   }
   for (const key of finishes.keys()) if (!starts.has(key)) unmatched++;
   return { total_started: starts.size, passed, failed, abandoned, open, rejected_lines: rejected, unmatched_finishes: unmatched };
+}
+
+/** Wall #1: unresolved-seam policy stratified by risk tier; R2+ or sensitive paths stay fail-closed. */
+export function classifyUnresolvedSeam(risk: "R0" | "R1" | "R2" | "R3", sensitivePath: boolean): "ADVISORY_WARN" | "FAIL_CLOSED" {
+  return (risk === "R0" || risk === "R1") && !sensitivePath ? "ADVISORY_WARN" : "FAIL_CLOSED";
 }
 
 const DUMMY_EPOCHS = new Set(["", "bp-ingest", "UNBOUND_LOCAL_SNAPSHOT", "00000000-0000-0000-0000-000000000000"]);

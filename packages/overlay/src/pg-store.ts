@@ -5,6 +5,10 @@ import type { CrossPlaneCasRequest, IngestNodeInput, IsolationTier, LeaseLevel, 
 import { FAIL_CLOSED_STATES } from "./types.ts";
 
 export interface RuntimeDriftInput { kind: string; severity: "HIGH" | "MEDIUM"; }
+export interface IngestOpts { clearResolvedDisputes?: boolean; allowStaleToolchain?: boolean }
+type IngestCtx = IngestOpts & { ctx?: { epUuid: string; seq: number }; deferDeps?: boolean };
+const TC_PREFIX = "TOOLCHAIN_DIGEST=", BOUNDARY_RE = /^(db|http|event|rpc|gql|env|ext):\S+$/, DEPLOY_RE = /^deploy:[^:\s]+:\S+$/;
+const need = (v: unknown, name: string) => { if (typeof v !== "string" || !v.trim()) throw new Error(`${name}_REQUIRED`); };
 export interface PgOverlayStoreOptions { connectionUrl: string; poolMax?: number; }
 
 interface EpochFenceRow {
@@ -31,7 +35,7 @@ const mapVerdictRow = (r: VerdictNodeRow): OverlayNode => ({
   ir_schema_version: r.ir_schema_version, canonical_sha256: r.canonical_sha256, is_confirmed: r.is_confirmed,
   source_time: toIso(r.source_time)!, valid_from: toIso(r.valid_from)!, valid_to: toIso(r.valid_to),
   state: r.effective_state, verdict: r.verdict, replaced_by_node_id: r.replaced_by_node_id, overlay_seq: Number(r.overlay_seq),
-  non_omittable_risks: r.non_omittable_risks ?? [], drift_flags: r.drift_flags ?? [], taint_flags: r.taint_flags ?? [],
+  non_omittable_risks: r.non_omittable_risks ?? [], drift_flags: (r.drift_flags ?? []).filter((f) => !f.startsWith(TC_PREFIX)), taint_flags: r.taint_flags ?? [],
   negative_dep_probes: parseArr(r.negative_dep_probes_json),
 });
 
@@ -281,44 +285,62 @@ export class PgOverlayStore {
     });
   }
 
-  async ingestNode(input: IngestNodeInput, actorId: string): Promise<OverlayNode> {
-    return this.sql.begin(async (tx) => this.ingestNodeTx(tx, input, actorId));
+  async ingestNode(input: IngestNodeInput, actorId: string, opts: IngestOpts = {}): Promise<OverlayNode> {
+    return this.sql.begin(async (tx) => this.ingestNodeTx(tx, input, actorId, opts));
   }
 
-  async ingestBatchWithDrift(nodes: ReadonlyArray<IngestNodeInput>, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string): Promise<OverlayCursor> {
+  /** One epoch bump per batch: Pass 1 nodes, Pass 2 edges, Pass 3 fixpoint ancestor-taint (in-batch cycles stay eligible). */
+  async ingestBatchWithDrift(nodes: ReadonlyArray<IngestNodeInput>, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string, opts: IngestOpts = {}): Promise<OverlayCursor> {
     return this.sql.begin(async (tx) => {
-      let lastSeq = 0;
-      for (const n of nodes) lastSeq = (await this.ingestNodeTx(tx, n, actorId)).overlay_seq;
+      const ctx = await this.bumpEpochTx(tx);
+      for (const n of nodes) await this.ingestNodeTx(tx, n, actorId, { ...opts, ctx, deferDeps: true });
+      const ids = nodes.map((n) => n.logical_node_id);
+      if (ids.length > 0) await tx`DELETE FROM bp_overlay_edges WHERE from_node_id = ANY(${ids}::text[]) AND kind = 'DEPENDS_ON'`;
       for (const n of nodes) {
         for (const dep of n.deps) {
           await tx`INSERT INTO bp_overlay_edges (from_node_id, to_node_id, kind, precision_tier, created_seq)
-                   SELECT ${n.logical_node_id}, ${dep.to_node_id}, 'DEPENDS_ON'::edge_kind, ${dep.precision}, ${lastSeq}
+                   SELECT ${n.logical_node_id}, ${dep.to_node_id}, 'DEPENDS_ON'::edge_kind, ${dep.precision}, ${ctx.seq}
                    WHERE EXISTS (SELECT 1 FROM bp_overlay_nodes WHERE logical_node_id = ${dep.to_node_id}) ON CONFLICT DO NOTHING`;
         }
       }
-      if (driftEvents.length > 0) for (const n of nodes) lastSeq = (await this.recordRuntimeDriftTx(tx, n.logical_node_id, driftEvents, actorId)).overlay_seq;
-      const ep = await this.readEpochFenceTx(tx);
-      return { overlay_epoch_uuid: ep.overlay_epoch_uuid, logical_seq: Math.max(lastSeq, Number(ep.logical_seq)) };
+      const withDeps = nodes.filter((n) => n.closure_complete && n.deps.length > 0);
+      for (let changed = true, guard = 0; changed && guard <= nodes.length; guard++) {
+        changed = false;
+        for (const n of withDeps) {
+          if ((await this.getEffectiveStateTx(tx, n.logical_node_id)) !== "FRESH" || !(await this.hasIneligibleAncestorTx(tx, n.deps.map((d) => d.to_node_id)))) continue;
+          await tx`UPDATE bp_overlay_nodes SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${ctx.seq},
+                   taint_flags = CASE WHEN 'ANCESTOR_INELIGIBLE' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'ANCESTOR_INELIGIBLE') END WHERE logical_node_id = ${n.logical_node_id}`;
+          changed = true;
+        }
+      }
+      if (driftEvents.length > 0) for (const n of nodes) await this.recordRuntimeDriftTx(tx, n.logical_node_id, driftEvents, actorId, ctx);
+      await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json)
+               VALUES (${ctx.seq}, ${ctx.epUuid}::uuid, 'BATCH_INGESTED', '__batch__', ${actorId}, ${JSON.stringify({ node_ids: ids.slice(0, 1000), node_count: ids.length, drift_events: driftEvents.length })}::jsonb)`;
+      return { overlay_epoch_uuid: ctx.epUuid, logical_seq: ctx.seq };
     });
   }
 
-  private async ingestNodeTx(tx: SQL, input: IngestNodeInput, actorId: string): Promise<OverlayNode> {
-    const { epUuid, seq } = await this.bumpEpochTx(tx);
-    const prevRows = (await tx`SELECT state, canonical_sha256, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${input.logical_node_id} FOR UPDATE`) as Array<{ state: TrustState; canonical_sha256: string; dep_closure_sha: string }>;
+  private async ingestNodeTx(tx: SQL, input: IngestNodeInput, actorId: string, o: IngestCtx = {}): Promise<OverlayNode> {
+    const { epUuid, seq } = o.ctx ?? (await this.bumpEpochTx(tx));
+    const prevRows = (await tx`SELECT state, canonical_sha256, dep_closure_sha, drift_flags FROM bp_overlay_nodes WHERE logical_node_id = ${input.logical_node_id} FOR UPDATE`) as Array<{ state: TrustState; canonical_sha256: string; dep_closure_sha: string; drift_flags: string[] | null }>;
     if (prevRows.length > 0 && prevRows[0]!.state === "RETRACTED_NO_REPLACEMENT") throw new Error(`CANNOT_RESURRECT_RETRACTED_NODE: ${input.logical_node_id}`);
 
     const taintSet = new Set<string>(input.taint_flags ?? []);
     let initialState: TrustState = input.closure_complete ? "FRESH" : "CLOSURE_INCOMPLETE_UNVERIFIED";
     if (await this.isOutputHashRetractedTx(tx, input.canonical_sha256)) { initialState = "RETRACTED_NO_REPLACEMENT"; taintSet.add("OUTPUT_HASH_RETRACTED"); }
-    else if (input.closure_complete && (await this.hasIneligibleAncestorTx(tx, input.deps.map((d) => d.to_node_id)))) { initialState = "TAINTED_PENDING_REVERIFY"; taintSet.add("ANCESTOR_INELIGIBLE"); }
+    else if (!o.deferDeps && input.closure_complete && (await this.hasIneligibleAncestorTx(tx, input.deps.map((d) => d.to_node_id)))) { initialState = "TAINTED_PENDING_REVERIFY"; taintSet.add("ANCESTOR_INELIGIBLE"); }
 
     if (prevRows.length > 0 && initialState === "FRESH") {
       const prevEff = await this.getEffectiveStateTx(tx, input.logical_node_id);
-      if (prevEff === "LEASE_EXPIRED_UNVERIFIED" || prevEff === "DISPUTED" || prevEff === "PROVISIONAL_HOLD") initialState = prevEff;
+      const cleared = o.clearResolvedDisputes === true && prevEff === "DISPUTED" && input.is_confirmed && prevRows[0]!.dep_closure_sha !== input.dep_closure_sha;
+      if (!cleared && (prevEff === "LEASE_EXPIRED_UNVERIFIED" || prevEff === "DISPUTED" || prevEff === "PROVISIONAL_HOLD")) initialState = prevEff;
     }
     const contentChanged = prevRows.length > 0 && (prevRows[0]!.canonical_sha256 !== input.canonical_sha256 || prevRows[0]!.dep_closure_sha !== input.dep_closure_sha);
+    const prevDigest = prevRows[0]?.drift_flags?.find((f) => f.startsWith(TC_PREFIX))?.slice(TC_PREFIX.length);
+    const toolchainOnly = prevRows.length > 0 && !contentChanged && !!input.toolchain_digest && !!prevDigest && prevDigest !== input.toolchain_digest && initialState === "FRESH";
+    if (toolchainOnly && o.allowStaleToolchain !== true) initialState = "STALE";
     const taintFlags = [...taintSet].sort(cmpCodeUnit), risks = [...new Set(input.non_omittable_risks ?? [])].sort(cmpCodeUnit);
-    const driftFlags = [...new Set(input.drift_flags ?? [])].sort(cmpCodeUnit), negProbesJson = JSON.stringify([...(input.negative_dep_probes ?? [])].sort(cmpCodeUnit));
+    const driftFlags = [...new Set([...(input.drift_flags ?? []), ...(input.toolchain_digest ? [TC_PREFIX + input.toolchain_digest] : [])])].sort(cmpCodeUnit), negProbesJson = JSON.stringify([...(input.negative_dep_probes ?? [])].sort(cmpCodeUnit));
 
     await tx`
       INSERT INTO bp_overlay_nodes (logical_node_id, repo_id, git_commit_sha, dep_closure_sha, ir_schema_version, canonical_sha256, is_confirmed, source_time, valid_from, valid_to, state, replaced_by_node_id, overlay_seq, non_omittable_risks, drift_flags, taint_flags, negative_dep_probes_json)
@@ -331,10 +353,10 @@ export class PgOverlayStore {
         retracted_output_sha256 = CASE WHEN EXCLUDED.state = 'RETRACTED_NO_REPLACEMENT'::trust_state THEN EXCLUDED.canonical_sha256 ELSE NULL END,
         non_omittable_risks = EXCLUDED.non_omittable_risks, drift_flags = EXCLUDED.drift_flags, taint_flags = EXCLUDED.taint_flags, negative_dep_probes_json = EXCLUDED.negative_dep_probes_json
     `;
-    await tx`DELETE FROM bp_overlay_edges WHERE from_node_id = ${input.logical_node_id} AND kind = 'DEPENDS_ON'`;
+    if (!o.deferDeps) await tx`DELETE FROM bp_overlay_edges WHERE from_node_id = ${input.logical_node_id} AND kind = 'DEPENDS_ON'`;
     await tx`DELETE FROM verification_leases WHERE logical_node_id = ${input.logical_node_id} AND dep_closure_sha <> ${input.dep_closure_sha}`;
 
-    if (input.deps.length > 0) {
+    if (!o.deferDeps && input.deps.length > 0) {
       const present = new Set(((await tx`SELECT logical_node_id FROM bp_overlay_nodes WHERE logical_node_id = ANY(${input.deps.map((d) => d.to_node_id)}::text[])`) as Array<{ logical_node_id: string }>).map((r) => r.logical_node_id));
       for (const dep of input.deps) {
         if (present.has(dep.to_node_id)) {
@@ -355,8 +377,9 @@ export class PgOverlayStore {
       const affectedIds = [input.logical_node_id, ...taintedMod.map((r) => r.logical_node_id)];
       await tx`UPDATE approval_pauses SET status = 'INVALIDATED_BY_TAINT', resolved_at = clock_timestamp() WHERE status = 'PENDING' AND (approved_contract_sha256 = ${prevRows[0]!.canonical_sha256} OR approved_contract_sha256 IN (SELECT canonical_sha256 FROM bp_overlay_nodes WHERE logical_node_id = ANY(${affectedIds})))`;
     }
-    await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, 'NODE_INGESTED', ${input.logical_node_id}, ${actorId}, ${JSON.stringify({ state: initialState, dep_count: input.deps.length })}::jsonb)`;
-    return mapVerdictRow(((await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${input.logical_node_id}`) as VerdictNodeRow[])[0]!);
+    if (!o.ctx) await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, 'NODE_INGESTED', ${input.logical_node_id}, ${actorId}, ${JSON.stringify({ state: initialState, dep_count: input.deps.length })}::jsonb)`;
+    const out = mapVerdictRow(((await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${input.logical_node_id}`) as VerdictNodeRow[])[0]!);
+    return toolchainOnly && o.allowStaleToolchain === true ? { ...out, toolchain_status: "STALE_TOOLCHAIN_ROLLING" } : out;
   }
 
   async recordRuntimeDrift(logicalNodeId: string, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string): Promise<OverlayNode> {
@@ -368,8 +391,8 @@ export class PgOverlayStore {
     return this.sql.begin(async (tx) => this.recordRuntimeDriftTx(tx, logicalNodeId, driftEvents, actorId));
   }
 
-  private async recordRuntimeDriftTx(tx: SQL, logicalNodeId: string, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string): Promise<OverlayNode> {
-    const { epUuid, seq } = await this.bumpEpochTx(tx);
+  private async recordRuntimeDriftTx(tx: SQL, logicalNodeId: string, driftEvents: ReadonlyArray<RuntimeDriftInput>, actorId: string, ctx?: { epUuid: string; seq: number }): Promise<OverlayNode> {
+    const { epUuid, seq } = ctx ?? (await this.bumpEpochTx(tx));
     const curRows = (await tx`SELECT state, drift_flags FROM bp_overlay_nodes WHERE logical_node_id = ${logicalNodeId} FOR UPDATE`) as Array<{ state: TrustState; drift_flags: string[] | null }>;
     if (curRows.length === 0) throw new Error(`NODE_NOT_FOUND: ${logicalNodeId}`);
     const cur = curRows[0]!, mergedFlags = [...new Set([...(cur.drift_flags ?? []), ...driftEvents.map((e) => e.kind)])].sort(cmpCodeUnit);
@@ -378,7 +401,7 @@ export class PgOverlayStore {
     if (hasHigh && (cur.state === "FRESH" || cur.state === "SUSPECTED" || cur.state === "PENDING_SUPERSESSION")) nextState = "DISPUTED";
     else if (!hasHigh && cur.state === "FRESH") nextState = "SUSPECTED";
     await tx`UPDATE bp_overlay_nodes SET state = ${nextState}::trust_state, drift_flags = ${mergedFlags}, overlay_seq = ${seq} WHERE logical_node_id = ${logicalNodeId}`;
-    await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, 'RUNTIME_DRIFT', ${logicalNodeId}, ${actorId}, ${JSON.stringify({ next_state: nextState, events: driftEvents })}::jsonb)`;
+    if (!ctx) await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, 'RUNTIME_DRIFT', ${logicalNodeId}, ${actorId}, ${JSON.stringify({ next_state: nextState, events: driftEvents })}::jsonb)`;
     return mapVerdictRow(((await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${logicalNodeId}`) as VerdictNodeRow[])[0]!);
   }
 
@@ -521,10 +544,64 @@ export class PgOverlayStore {
     });
   }
 
+  /** Audited transition of a node out of a state in `from`; one scoped-lock tx, one epoch bump, one immutable event. */
+  private async transitionTx(nodeId: string, from: TrustState, to: TrustState, kind: string, actor: string, reason: string, extra: Record<string, unknown>, guard?: (row: { dep_closure_sha: string }) => void, after?: (tx: SQL) => Promise<void>): Promise<OverlayNode> {
+    need(nodeId, "NODE_ID"); need(actor, "ACTOR"); need(reason, "REASON");
+    return this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`bp:node:${nodeId}`}))`;
+      const { epUuid, seq } = await this.bumpEpochTx(tx);
+      const rows = (await tx`SELECT state, dep_closure_sha FROM bp_overlay_nodes WHERE logical_node_id = ${nodeId} FOR UPDATE`) as Array<{ state: TrustState; dep_closure_sha: string }>;
+      if (rows.length === 0) throw new Error(`NODE_NOT_FOUND: ${nodeId}`);
+      if (rows[0]!.state !== from) throw new Error(`NOT_${from}: ${nodeId} is ${rows[0]!.state}`);
+      guard?.(rows[0]!);
+      await tx`UPDATE bp_overlay_nodes SET state = ${to}::trust_state, overlay_seq = ${seq} WHERE logical_node_id = ${nodeId}`;
+      await after?.(tx);
+      await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, ${kind}, ${nodeId}, ${actor}, ${JSON.stringify({ from, to, reason, ...extra })}::jsonb)`;
+      return mapVerdictRow(((await tx`SELECT * FROM v_node_verdict WHERE logical_node_id = ${nodeId}`) as VerdictNodeRow[])[0]!);
+    });
+  }
+
+  /** Clears a sticky DISPUTED node back to FRESH; requires proof the supplied closure equals the node's current closure. */
+  async resolveDisputed(nodeId: string, p: { actor: string; reason: string; depClosureSha: string }): Promise<OverlayNode> {
+    need(p.depClosureSha, "DEP_CLOSURE_SHA");
+    return this.transitionTx(nodeId, "DISPUTED", "FRESH", "DISPUTE_RESOLVED", p.actor, p.reason, { dep_closure_sha: p.depClosureSha },
+      (r) => { if (r.dep_closure_sha !== p.depClosureSha) throw new Error(`CLOSURE_MISMATCH: node=${r.dep_closure_sha} supplied=${p.depClosureSha}`); });
+  }
+
+  /** RESOLVED_S1 -> FRESH; DISMISSED -> STALE (needs re-verification). Also closes matching `provisional_holds` rows. */
+  async resolveProvisionalHold(nodeId: string, p: { actor: string; resolution: "RESOLVED_S1" | "DISMISSED"; reason: string }): Promise<OverlayNode> {
+    if (p.resolution !== "RESOLVED_S1" && p.resolution !== "DISMISSED") throw new Error("INVALID_RESOLUTION");
+    return this.transitionTx(nodeId, "PROVISIONAL_HOLD", p.resolution === "RESOLVED_S1" ? "FRESH" : "STALE", "PROVISIONAL_HOLD_RESOLVED", p.actor, p.reason, { resolution: p.resolution }, undefined,
+      async (tx) => { await tx`UPDATE provisional_holds SET status = ${p.resolution}, resolved_by = ${p.actor}, resolved_at = clock_timestamp() WHERE triggered_by = ${nodeId} AND status IN ('ACTIVE','ESCALATED_EXPIRED','RENEWED')`; });
+  }
+
+  /** Step 4A: taint ONLY consumers (other repos / named deploy pointers) that DEPENDS_ON this exact boundary id, plus their reverse-transitive dependents. */
+  async taintBoundaryDependents(boundaryId: string, p: { sourceRepoId: string; reason: string; actor: string; deployPointers?: ReadonlyArray<string> }): Promise<string[]> {
+    if (!BOUNDARY_RE.test(boundaryId ?? "")) throw new Error(`INVALID_BOUNDARY_ID: ${String(boundaryId).slice(0, 60)}`);
+    need(p.sourceRepoId, "SOURCE_REPO_ID"); need(p.actor, "ACTOR"); need(p.reason, "REASON");
+    const pointers = [...(p.deployPointers ?? [])];
+    for (const d of pointers) if (!DEPLOY_RE.test(d)) throw new Error(`INVALID_DEPLOY_POINTER: ${String(d).slice(0, 60)}`);
+    return this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${`bp:boundary:${boundaryId}`}))`;
+      const { epUuid, seq } = await this.bumpEpochTx(tx);
+      const roots = ((await tx`
+        SELECT DISTINCT e.from_node_id AS id FROM bp_overlay_edges e JOIN bp_overlay_nodes n ON n.logical_node_id = e.from_node_id
+        WHERE e.to_node_id = ${boundaryId} AND e.kind = 'DEPENDS_ON' AND n.state <> 'RETRACTED_NO_REPLACEMENT'
+          AND (n.repo_id <> ${p.sourceRepoId} OR n.logical_node_id = ANY(${pointers}::text[])) ORDER BY 1`) as Array<{ id: string }>).map((r) => r.id);
+      if (roots.length > 0) await tx`UPDATE bp_overlay_nodes SET state = 'TAINTED_PENDING_REVERIFY'::trust_state, overlay_seq = ${seq},
+        taint_flags = CASE WHEN 'BOUNDARY_CHANGED' = ANY(taint_flags) THEN taint_flags ELSE array_append(taint_flags, 'BOUNDARY_CHANGED') END WHERE logical_node_id = ANY(${roots}::text[])`;
+      const transitive = await this.taintDependentsAndInvalidatePausesTx(tx, roots, seq);
+      const all = [...new Set([...roots, ...transitive])].sort(cmpCodeUnit);
+      await tx`INSERT INTO bp_overlay_events (event_seq, overlay_epoch_uuid, event_kind, logical_node_id, actor_id, payload_json) VALUES (${seq}, ${epUuid}::uuid, 'BOUNDARY_TAINTED', ${boundaryId}, ${p.actor}, ${JSON.stringify({ source_repo_id: p.sourceRepoId, reason: p.reason, tainted: all })}::jsonb)`;
+      return all;
+    });
+  }
+
   async checkBranchMergeOcc(params: {
     base_cursor: OverlayCursor;
     branch_a: { name: string; read_set: ReadonlyArray<string>; write_set: ReadonlyArray<string> };
     branch_b: { name: string; read_set: ReadonlyArray<string>; write_set: ReadonlyArray<string> };
+    includeLexical?: boolean;
   }): Promise<{ ok: true; conflicts: [] } | { ok: false; code: string; conflicts: Array<{ kind: string; node_id: string; via: string }> }> {
     return this.sql.begin(async (tx) => {
       await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -539,16 +616,30 @@ export class PgOverlayStore {
       const conflicts: Array<{ kind: string; node_id: string; via: string }> = [];
       const aWrites = new Set(params.branch_a.write_set), bWrites = new Set(params.branch_b.write_set);
       for (const w of params.branch_a.write_set) if (bWrites.has(w)) conflicts.push({ kind: "WRITE_WRITE", node_id: w, via: `${params.branch_a.name}<->${params.branch_b.name}` });
-      const impactedOf = async (writes: ReadonlyArray<string>): Promise<Set<string>> => {
+      const impactedOf = async (writes: ReadonlyArray<string>, lexical: boolean): Promise<Set<string>> => {
         if (writes.length === 0) return new Set();
-        const rows = (await tx`WITH RECURSIVE impacted(node_id) AS (SELECT unnest(${[...writes]}::text[]) UNION SELECT e.from_node_id FROM bp_overlay_edges e JOIN impacted i ON e.to_node_id = i.node_id WHERE e.kind = 'DEPENDS_ON') SELECT node_id FROM impacted`) as Array<{ node_id: string }>;
+        const rows = (await tx`WITH RECURSIVE impacted(node_id) AS (SELECT unnest(${[...writes]}::text[]) UNION SELECT e.from_node_id FROM bp_overlay_edges e JOIN impacted i ON e.to_node_id = i.node_id WHERE e.kind = 'DEPENDS_ON' AND (${lexical} OR e.precision_tier <> 'LEXICAL_CANDIDATE')) SELECT node_id FROM impacted`) as Array<{ node_id: string }>;
         return new Set(rows.map((r) => r.node_id));
       };
-      const [impactA, impactB] = await Promise.all([impactedOf(params.branch_a.write_set), impactedOf(params.branch_b.write_set)]);
-      for (const r of params.branch_b.read_set) if (impactA.has(r)) conflicts.push({ kind: "SEMANTIC_RW_CONFLICT", node_id: r, via: `${params.branch_a.name}->${params.branch_b.name}` });
-      for (const r of params.branch_a.read_set) if (impactB.has(r)) conflicts.push({ kind: "SEMANTIC_RW_CONFLICT", node_id: r, via: `${params.branch_b.name}->${params.branch_a.name}` });
-      for (const w of params.branch_b.write_set) if (!aWrites.has(w) && impactA.has(w)) conflicts.push({ kind: "SEMANTIC_WW_CONFLICT", node_id: w, via: `${params.branch_a.name}->${params.branch_b.name}` });
-      for (const w of params.branch_a.write_set) if (!bWrites.has(w) && impactB.has(w)) conflicts.push({ kind: "SEMANTIC_WW_CONFLICT", node_id: w, via: `${params.branch_b.name}->${params.branch_a.name}` });
+      const { branch_a: A, branch_b: B } = params;
+      const relate = (iA: Set<string>, iB: Set<string>, rw: string, ww: string) => {
+        const out: typeof conflicts = [];
+        for (const r of B.read_set) if (iA.has(r)) out.push({ kind: rw, node_id: r, via: `${A.name}->${B.name}` });
+        for (const r of A.read_set) if (iB.has(r)) out.push({ kind: rw, node_id: r, via: `${B.name}->${A.name}` });
+        for (const w of B.write_set) if (!aWrites.has(w) && iA.has(w)) out.push({ kind: ww, node_id: w, via: `${A.name}->${B.name}` });
+        for (const w of A.write_set) if (!bWrites.has(w) && iB.has(w)) out.push({ kind: ww, node_id: w, via: `${B.name}->${A.name}` });
+        return out;
+      };
+      const verified = relate(await impactedOf(A.write_set, false), await impactedOf(B.write_set, false), "SEMANTIC_RW_CONFLICT", "SEMANTIC_WW_CONFLICT");
+      conflicts.push(...verified);
+      if (params.includeLexical === true) {
+        const seen = new Set(verified.map((c) => `${c.node_id}|${c.via}`));
+        for (const c of relate(await impactedOf(A.write_set, true), await impactedOf(B.write_set, true), "LEXICAL_CONFLICT_CANDIDATE", "LEXICAL_CONFLICT_CANDIDATE")) if (!seen.has(`${c.node_id}|${c.via}`)) conflicts.push(c);
+      }
+      if (conflicts.length > 0 && conflicts.every((c) => c.kind === "LEXICAL_CONFLICT_CANDIDATE")) {
+        conflicts.sort((x, y) => cmpCodeUnit(`${x.node_id}|${x.via}`, `${y.node_id}|${y.via}`));
+        return { ok: false as const, code: "LEXICAL_CONFLICT_CANDIDATES", conflicts };
+      }
       if (conflicts.length > 0) {
         conflicts.sort((x, y) => cmpCodeUnit(`${x.kind}|${x.node_id}|${x.via}`, `${y.kind}|${y.node_id}|${y.via}`));
         return { ok: false as const, code: "SEMANTIC_MERGE_CONFLICT", conflicts };

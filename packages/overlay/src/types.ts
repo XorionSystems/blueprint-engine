@@ -74,6 +74,7 @@ export interface OverlayNode {
   drift_flags?: string[];
   taint_flags?: string[];
   negative_dep_probes?: string[];
+  toolchain_status?: "STALE_TOOLCHAIN_ROLLING";
 }
 
 export interface VerificationLease {
@@ -103,6 +104,8 @@ export interface IngestNodeInput {
   drift_flags?: ReadonlyArray<string>;
   taint_flags?: ReadonlyArray<string>;
   negative_dep_probes?: ReadonlyArray<string>;
+  /** Wall #6b: tracked separately from dep_closure_sha so a toolchain-only change cannot cause a re-verification storm. */
+  toolchain_digest?: string;
 }
 
 export interface CrossPlaneCasRequest {

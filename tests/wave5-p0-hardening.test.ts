@@ -188,13 +188,13 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
     } finally { await factIdx.close(); }
   });
 
-  test("PG16: tenant provisioning enforces CONNECTION LIMIT 24, statement_timeout, temp_file_limit, template1 revoke, and zero PUBLIC DB grants", async () => {
+  test("PG16: tenant provisioning enforces CONNECTION LIMIT 8, statement_timeout, temp_file_limit, template1 revoke, and zero PUBLIC DB grants", async () => {
     const root = mkTmp();
     try {
       const t = await provisionTenant(ADMIN_URL, "w5_quota", { workspaceRoot: root }), adm = new SQL(ADMIN_URL);
       try {
         const [r] = (await adm`SELECT rolconnlimit, rolconfig FROM pg_roles WHERE rolname = ${t.role}`) as Array<{ rolconnlimit: number; rolconfig: string[] | null }>;
-        expect(r!.rolconnlimit).toBe(24);
+        expect(r!.rolconnlimit).toBe(8);
         expect(r!.rolconfig ?? []).toContain("statement_timeout=15s");
         expect(r!.rolconfig ?? []).toContain("temp_file_limit=512MB");
         const t1 = (await adm`SELECT has_database_privilege('public', 'template1', 'CONNECT') AS pub_conn`) as Array<{ pub_conn: boolean }>;

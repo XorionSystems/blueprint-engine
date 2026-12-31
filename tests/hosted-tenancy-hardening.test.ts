@@ -27,7 +27,7 @@ describe("Wave 0B — Hosted Multi-Tenant Hardening (0005, NOSUPERUSER DML, symm
       const migAlpha = await applyTenantMigrations(ADMIN_URL, alphaSlug, MIGRATIONS_DIR);
       expect(migAlpha.overlayApplied).toContain("0005_hosted_hardening.sql"); expect(migAlpha.factApplied).toContain("0002_watermark_and_swap.sql");
       const migAlpha2 = await applyTenantMigrations(ADMIN_URL, alphaSlug, MIGRATIONS_DIR);
-      expect(migAlpha2.overlayApplied).not.toContain("0001_init.sql"); expect(migAlpha2.overlayApplied).toContain("0005_hosted_hardening.sql");
+      expect(migAlpha2.overlayApplied).toEqual([]); // ENG-2: idempotent via schema marker
       await applyTenantMigrations(ADMIN_URL, betaSlug, MIGRATIONS_DIR);
       expect(await auditNoPublicDatabaseGrants(ADMIN_URL)).toEqual([]);
 

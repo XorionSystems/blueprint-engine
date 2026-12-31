@@ -12,8 +12,8 @@ const envErr = (v: unknown) => expectRangeErr(() => resolvePgPoolMax(undefined, 
 
 describe("RT-W1-BP-01 BP_PG_POOL_MAX", () => {
   test("defaults to 4 when unset or blank", () => {
-    expect(DEFAULT_PG_POOL_MAX).toBe(4);
-    for (const v of [undefined, "  "]) expect(pool(undefined, v)).toBe(4);
+    expect(DEFAULT_PG_POOL_MAX).toBe(2);
+    for (const v of [undefined, "  "]) expect(pool(undefined, v)).toBe(2);
   });
   test("accepts integers in 1..32 from env", () => { for (const [raw, n] of [["1", 1], [" 8 ", 8], ["32", 32]] as const) expect(pool(undefined, raw)).toBe(n); });
   test("fails closed on invalid env values", () => { for (const v of ["0", "33", "-1", "4.5", "abc", "1e1", "0x4", "4abc", "999999999999"]) expect(() => pool(undefined, v)).toThrow(RangeError); });

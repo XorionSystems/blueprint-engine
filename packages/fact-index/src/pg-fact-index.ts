@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { SQL } from "bun";
 import type { OverlayCursor, PrecisionTier } from "../../overlay/src/types.ts";
-import { sanitizeUntrustedText, splitIdentifierTokens } from "../../shared/src/canonical.ts";
+import { canonicalJson, cmpCodeUnit, sanitizeUntrustedText, splitIdentifierTokens } from "../../shared/src/canonical.ts";
 import { createPgPool } from "../../shared/src/pg-pool.ts";
+import { cosineSimilarity, embedTextDeterministic } from "./embedding.ts";
 
 export interface FactSnapshotInput {
   snapshot_id: string; repo_id: string; git_commit_sha: string; tree_sha: string; overlay_cursor?: OverlayCursor;
@@ -12,6 +13,9 @@ export interface FactSnapshotInput {
 export type FactNodeRecord = Omit<FactSnapshotInput["nodes"][number], "embedding"> & { snapshot_id: string; repo_id: string; git_commit_sha: string; embedding: number[] | null };
 export type FactSearchHit = Pick<FactNodeRecord, "logical_node_id" | "symbol_name" | "file_path" | "canonical_sha256" | "summary_text" | "handles"> & { rank_score: number };
 export interface FactBlastDependent { node_id: string; hop: number; via_precision: PrecisionTier; }
+export interface FactLexicalCandidate { node_id: string; precision_tier: "LEXICAL_CANDIDATE"; }
+export interface CrossRepoDependent { repo_id: string; node_id: string; boundary_id: string; edge_kind: string; precision_tier: PrecisionTier; }
+const BOUNDARY_PREFIX_RE = /^(db|http|event|rpc|gql|env|ext):/;
 
 const parseHandles = (v: unknown): Record<string, string> => (!v ? {} : typeof v === "string" ? JSON.parse(v) : (v as Record<string, string>));
 const mapFactRow = (r: Omit<FactNodeRecord, "handles"> & { handles_json: unknown }): FactNodeRecord => ({ ...r, handles: parseHandles(r.handles_json), embedding: r.embedding ?? null });
@@ -66,7 +70,23 @@ async function upsertSnapshot(tx: SQL, snap: SnapshotRef): Promise<void> {
 export class PgFactIndex {
   readonly sql: SQL;
   private trgmConfirmed = false;
-  constructor(connectionUrl: string, poolMax?: number) { this.sql = createPgPool(connectionUrl, poolMax); }
+  private readonly cacheTtlMs: number;
+  private readonly wmCache = new Map<string, { at: number; v: unknown }>();
+  constructor(connectionUrl: string, poolMax?: number, opts: { cacheTtlMs?: number } = {}) {
+    this.sql = createPgPool(connectionUrl, poolMax);
+    this.cacheTtlMs = Math.max(0, Math.min(5000, opts.cacheTtlMs ?? 250));
+  }
+  invalidateWatermarkCache(): void { this.wmCache.clear(); }
+  /** Bounded (64) short-TTL read cache; writers in this process invalidate it immediately. */
+  private async cached<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    if (this.cacheTtlMs === 0) return fn();
+    const hit = this.wmCache.get(key);
+    if (hit && Date.now() - hit.at < this.cacheTtlMs) return hit.v as T;
+    const v = await fn();
+    this.wmCache.set(key, { at: Date.now(), v });
+    while (this.wmCache.size > 64) this.wmCache.delete(this.wmCache.keys().next().value as string);
+    return v;
+  }
   async close(): Promise<void> { await this.sql.close(); }
 
   private async hasPgTrgm(): Promise<boolean> {
@@ -110,6 +130,7 @@ export class PgFactIndex {
         await tx.unsafe(`DROP TABLE IF EXISTS fact_edges, fact_nodes, fact_snapshots CASCADE`);
         await tx.unsafe(`ALTER TABLE ${sSnap} RENAME TO fact_snapshots; ALTER TABLE ${sNode} RENAME TO fact_nodes; ALTER TABLE ${sEdge} RENAME TO fact_edges;\n${indexes.map(([name]) => `ALTER INDEX ${name}_${tag} RENAME TO ${name};`).join("\n")}`);
       });
+      this.invalidateWatermarkCache();
       return { snapshots: snapshots.length, nodes: totalNodes, edges: totalEdges };
     } catch (err) {
       await this.sql.unsafe(`DROP TABLE IF EXISTS ${sEdge}, ${sNode}, ${sSnap} CASCADE`).catch(() => {});
@@ -119,6 +140,7 @@ export class PgFactIndex {
 
   async upsertNode(snap: SnapshotRef, node: FactSnapshotInput["nodes"][number], edges: FactSnapshotInput["edges"] = []): Promise<void> {
     await this.sql.begin(async (tx) => { await upsertSnapshot(tx, snap); await writeNodes(tx, "fact_nodes", snap, [node], NODE_UPSERT); await writeEdges(tx, "fact_edges", edges); });
+    this.invalidateWatermarkCache();
   }
 
   async upsertSnapshotBatch(snap: SnapshotRef, nodes: FactSnapshotInput["nodes"], edges: FactSnapshotInput["edges"] = []) {
@@ -132,15 +154,21 @@ export class PgFactIndex {
       await tx`DELETE FROM fact_snapshots WHERE repo_id = ${snap.repo_id} AND snapshot_id <> ${snap.snapshot_id}`;
       insertedEdges = await writeEdges(tx, "fact_edges", edges);
     });
+    this.invalidateWatermarkCache();
     return { nodes: nodes.length, edges: insertedEdges };
   }
 
-  async getWatermark(): Promise<OverlayCursor | null> {
+  getWatermark(): Promise<OverlayCursor | null> { return this.cached("wm", () => this.getWatermarkUncached()); }
+  private async getWatermarkUncached(): Promise<OverlayCursor | null> {
     const rows = (await this.sql`SELECT overlay_epoch_uuid::text AS ep, synced_logical_seq FROM fact_snapshots WHERE overlay_epoch_uuid IS NOT NULL ORDER BY synced_logical_seq DESC, snapshot_id ASC LIMIT 1`) as Array<{ ep: string; synced_logical_seq: string | number }>;
     return rows.length === 0 ? null : { overlay_epoch_uuid: rows[0]!.ep, logical_seq: Number(rows[0]!.synced_logical_seq) };
   }
 
-  async verifyWatermark(
+  verifyWatermark(expectedCursor: OverlayCursor, expectedClosures?: Readonly<Record<string, string>>, opts: { maxOverlaySeq?: number; repoSeqs?: ReadonlyMap<string, number> } = {}) {
+    const key = `v:${canonicalJson({ c: expectedCursor, e: expectedClosures ?? null, m: opts.maxOverlaySeq ?? null, r: opts.repoSeqs ? [...opts.repoSeqs.entries()].sort(([a], [b]) => cmpCodeUnit(a, b)) : null })}`;
+    return this.cached(key, () => this.verifyWatermarkUncached(expectedCursor, expectedClosures, opts));
+  }
+  private async verifyWatermarkUncached(
     expectedCursor: OverlayCursor,
     expectedClosures?: Readonly<Record<string, string>>,
     opts: { maxOverlaySeq?: number; repoSeqs?: ReadonlyMap<string, number> } = {},
@@ -188,14 +216,33 @@ export class PgFactIndex {
     const safe = [...new Set(tokens)].filter((t) => /^[a-z0-9]+$/.test(t)).slice(0, 32);
     if (safe.length === 0) return [];
     const safeCap = Number.isFinite(cap) ? Math.max(1, Math.floor(cap)) : 200;
+    const candCap = 5000; // bounded GIN candidate fetch; whole-token verification happens in linear JS so camelCase prefilter hits cannot crowd out true matches
     const rows = (await this.sql`
-      SELECT * FROM (
-        SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding,
-          (SELECT count(*) FROM unnest(${safe}::text[]) t WHERE lower(logical_node_id || ' ' || symbol_name || ' ' || summary_text) ~ ('(^|[^a-z0-9])' || t || '([^a-z0-9]|$)')) AS hits
-        FROM fact_nodes WHERE tsv @@ to_tsquery('simple', ${safe.join(" | ")})
-      ) c WHERE hits > 0 ORDER BY hits DESC, logical_node_id COLLATE "C" ASC LIMIT ${safeCap}
-    `) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown; hits?: unknown }>;
-    return rows.map(({ hits: _hits, ...r }) => mapFactRow(r));
+      SELECT logical_node_id, snapshot_id, repo_id, git_commit_sha, file_path, symbol_name, dep_closure_sha, ir_schema_version, canonical_sha256, summary_text, handles_json, embedding
+      FROM fact_nodes WHERE lower(symbol_name) = ANY(${safe}::text[]) OR tsv @@ to_tsquery('simple', ${safe.join(" | ")})
+      ORDER BY logical_node_id COLLATE "C" ASC LIMIT ${candCap}
+    `) as Array<Omit<FactNodeRecord, "handles"> & { handles_json: unknown }>;
+    const scored = rows.map((r) => {
+      const words = new Set(`${r.logical_node_id} ${r.symbol_name} ${r.summary_text}`.toLowerCase().split(/[^a-z0-9]+/));
+      return { r, hits: safe.filter((t) => words.has(t)).length };
+    }).filter((x) => x.hits > 0);
+    scored.sort((x, y) => y.hits - x.hits || cmpCodeUnit(x.r.logical_node_id, y.r.logical_node_id));
+    return scored.slice(0, safeCap).map((x) => mapFactRow(x.r));
+  }
+
+  /** Cosine scan over stored deterministic embeddings (bounded to 5000 candidate rows). */
+  async searchSemanticVector(queryVec: ReadonlyArray<number>, cap = 20): Promise<Array<{ logical_node_id: string; score: number }>> {
+    const rows = (await this.sql`SELECT logical_node_id, embedding FROM fact_nodes WHERE embedding IS NOT NULL ORDER BY logical_node_id COLLATE "C" ASC LIMIT 5000`) as Array<{ logical_node_id: string; embedding: number[] }>;
+    return rows.map((r) => ({ logical_node_id: r.logical_node_id, score: cosineSimilarity(queryVec, r.embedding.map(Number)) }))
+      .filter((r) => r.score > 0).sort((a, b) => b.score - a.score || cmpCodeUnit(a.logical_node_id, b.logical_node_id)).slice(0, Math.max(1, Math.floor(cap)));
+  }
+
+  /** Reciprocal-rank fusion (k=60) of lexical and deterministic-vector rankings. */
+  async searchHybrid(query: string, cap = 20, k = 60): Promise<Array<{ logical_node_id: string; rrf: number }>> {
+    const [lex, vec] = await Promise.all([this.searchLexical(query, cap * 2), this.searchSemanticVector(embedTextDeterministic(query), cap * 2)]);
+    const score = new Map<string, number>();
+    for (const list of [lex.map((h) => h.logical_node_id), vec.map((h) => h.logical_node_id)]) list.forEach((id, i) => score.set(id, (score.get(id) ?? 0) + 1 / (k + i + 1)));
+    return [...score].map(([logical_node_id, rrf]) => ({ logical_node_id, rrf })).sort((a, b) => b.rrf - a.rrf || cmpCodeUnit(a.logical_node_id, b.logical_node_id)).slice(0, cap);
   }
 
   async searchLexical(query: string, limit = 20): Promise<FactSearchHit[]> {
@@ -220,7 +267,11 @@ export class PgFactIndex {
   }
 
   async semanticNeighbors(seedIds: ReadonlyArray<string>, maxDepth = 2, cap = 1000): Promise<Array<{ node_id: string; hop: number }>> {
-    if (seedIds.length === 0) return [];
+    return (await this.semanticNeighborsDetailed(seedIds, maxDepth, cap)).neighbors;
+  }
+
+  async semanticNeighborsDetailed(seedIds: ReadonlyArray<string>, maxDepth = 2, cap = 1000, opts: { includeLexical?: boolean } = {}): Promise<{ neighbors: Array<{ node_id: string; hop: number }>; lexical_candidates: FactLexicalCandidate[] }> {
+    if (seedIds.length === 0) return { neighbors: [], lexical_candidates: [] };
     const safeDepth = Number.isFinite(maxDepth) ? Math.max(1, Math.min(8, Math.floor(maxDepth))) : 2;
     const safeCap = Number.isFinite(cap) ? Math.max(1, Math.floor(cap)) : 1000;
     const rows = (await this.sql`
@@ -233,14 +284,21 @@ export class PgFactIndex {
       SELECT node_id, MIN(hop)::int AS hop FROM reach WHERE hop > 0 AND node_id <> ALL(${[...seedIds]}::text[])
       GROUP BY node_id ORDER BY hop ASC, node_id COLLATE "C" ASC LIMIT ${safeCap}
     `) as Array<{ node_id: string; hop: number }>;
-    return rows.map((r) => ({ node_id: r.node_id, hop: Number(r.hop) }));
+    const neighbors = rows.map((r) => ({ node_id: r.node_id, hop: Number(r.hop) }));
+    if (opts.includeLexical !== true) return { neighbors, lexical_candidates: [] };
+    const known = [...seedIds, ...neighbors.map((n) => n.node_id)];
+    const lex = (await this.sql`
+      SELECT DISTINCT CASE WHEN e.from_node_id = ANY(${known}::text[]) THEN e.to_node_id ELSE e.from_node_id END AS node_id FROM fact_edges e
+      WHERE e.precision_tier = 'LEXICAL_CANDIDATE' AND (e.from_node_id = ANY(${[...seedIds]}::text[]) OR e.to_node_id = ANY(${[...seedIds]}::text[])) ORDER BY 1 LIMIT ${Math.min(safeCap, 200)}
+    `) as Array<{ node_id: string }>;
+    return { neighbors, lexical_candidates: lex.filter((l) => !known.includes(l.node_id)).map((l) => ({ node_id: l.node_id, precision_tier: "LEXICAL_CANDIDATE" as const })) };
   }
 
   async semanticBlastRadius(targetNodeId: string, maxDepth = 5): Promise<string[]> {
     return (await this.semanticBlastRadiusDetailed(targetNodeId, maxDepth)).dependents.map((d) => d.node_id).sort();
   }
 
-  async semanticBlastRadiusDetailed(targetNodeId: string, maxDepth = 5): Promise<{ dependents: FactBlastDependent[]; ignored_lexical_edges: number }> {
+  async semanticBlastRadiusDetailed(targetNodeId: string, maxDepth = 5, opts: { includeLexical?: boolean } = {}): Promise<{ dependents: FactBlastDependent[]; ignored_lexical_edges: number; lexical_candidates: FactLexicalCandidate[]; cross_repo_dependents: CrossRepoDependent[] }> {
     const safeMaxDepth = Math.max(1, Math.min(64, Math.floor(maxDepth)));
     const rows = (await this.sql`
       WITH RECURSIVE impacted(node_id, depth, via_precision) AS (
@@ -252,6 +310,17 @@ export class PgFactIndex {
     `) as Array<{ node_id: string; depth: number; via_precision: PrecisionTier }>;
     const lex = (await this.sql`SELECT count(*)::int AS cnt FROM fact_edges WHERE to_node_id = ANY(${[targetNodeId, ...rows.map((r) => r.node_id)]}::text[]) AND precision_tier = 'LEXICAL_CANDIDATE'`) as Array<{ cnt: number }>;
     const dependents = rows.map((r) => ({ node_id: r.node_id, hop: Number(r.depth), via_precision: r.via_precision })).sort((a, b) => a.hop - b.hop || (a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0));
-    return { dependents, ignored_lexical_edges: Number(lex[0]?.cnt ?? 0) };
+    const impacted = [targetNodeId, ...dependents.map((d) => d.node_id)], lexical = opts.includeLexical === true;
+    const lexRows = lexical ? (await this.sql`SELECT DISTINCT from_node_id AS node_id FROM fact_edges WHERE to_node_id = ANY(${impacted}::text[]) AND precision_tier = 'LEXICAL_CANDIDATE' AND NOT (from_node_id = ANY(${impacted}::text[])) ORDER BY 1 LIMIT 200`) as Array<{ node_id: string }> : [];
+    // Step 4B: producer --IMPLEMENTS_SEAM--> boundary <--CONSUMES_BOUNDARY-- consumer, across repo_id boundaries.
+    const seams = (await this.sql`SELECT DISTINCT to_node_id AS b FROM fact_edges WHERE from_node_id = ANY(${impacted}::text[]) AND edge_kind = 'IMPLEMENTS_SEAM'`) as Array<{ b: string }>;
+    const boundaries = [...new Set([...seams.map((r) => r.b), ...(BOUNDARY_PREFIX_RE.test(targetNodeId) ? [targetNodeId] : [])])];
+    const cross = boundaries.length === 0 ? [] : (await this.sql`
+      SELECT c.repo_id, e.from_node_id AS node_id, e.to_node_id AS boundary_id, e.edge_kind, e.precision_tier
+      FROM fact_edges e JOIN fact_nodes c ON c.logical_node_id = e.from_node_id
+      WHERE e.edge_kind = 'CONSUMES_BOUNDARY' AND e.to_node_id = ANY(${boundaries}::text[]) AND (${lexical} OR e.precision_tier <> 'LEXICAL_CANDIDATE')
+        AND c.repo_id IS DISTINCT FROM (SELECT repo_id FROM fact_nodes WHERE logical_node_id = ${targetNodeId})
+      ORDER BY c.repo_id COLLATE "C", e.from_node_id COLLATE "C", e.to_node_id COLLATE "C" LIMIT 500`) as CrossRepoDependent[];
+    return { dependents, ignored_lexical_edges: Number(lex[0]?.cnt ?? 0), lexical_candidates: lexRows.map((r) => ({ node_id: r.node_id, precision_tier: "LEXICAL_CANDIDATE" as const })), cross_repo_dependents: cross };
   }
 }
