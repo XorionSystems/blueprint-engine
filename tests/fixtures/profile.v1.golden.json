@@ -1,0 +1,47 @@
+{
+  "boundaries": {
+    "enabled_kinds": [
+      "db",
+      "env",
+      "http"
+    ],
+    "entrypoints": [
+      "src/index.ts",
+      "src/server.ts"
+    ]
+  },
+  "gates": {
+    "bypass_alarm_pct": 15,
+    "fp_ceiling_pct": 5,
+    "require_mutant_kill_tiers": [
+      "R2",
+      "R3"
+    ]
+  },
+  "goals": [
+    "backend-api"
+  ],
+  "mode": "enforce",
+  "planner": {
+    "max_retries": 1,
+    "require_independent_critic_tiers": [
+      "R2",
+      "R3"
+    ],
+    "sensitive_paths": [
+      ".env",
+      "migrations/",
+      "secrets/"
+    ]
+  },
+  "research": {
+    "default_mode": "lookup"
+  },
+  "schema": "bp-profile/1.0",
+  "stack": [
+    "ts-bun"
+  ],
+  "test_runner": {
+    "bin": "bun"
+  }
+}

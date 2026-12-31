@@ -29,7 +29,7 @@ describe("Track 0 — LIVE-G2 MCP Protocol Allowlist, A6 Sanitization & B1 Ident
     }
     for (const hostile of ["9999-evil", "2020-01-01", "<script>alert(1)</script>", "", null, 42, { toString: "x" }]) {
       const v = JSON.parse((await handleMcpRequest({ retriever }, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: hostile } }))).body).result.protocolVersion;
-      expect(v).toBe("2026-07-28"); expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain(v);
+      expect(v).toBe("2025-11-25"); expect(SUPPORTED_MCP_PROTOCOL_VERSIONS).toContain(v);
     }
   });
 

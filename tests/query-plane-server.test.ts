@@ -250,13 +250,13 @@ describe("Live PG16 Query Plane Server + MCP Parity (S09-01, S17-02/04, W3E-11)"
     expect(staleEp.status).toBe(412); expect(await staleEp.text()).toContain("STALE_EPOCH");
   });
 
-  test("S3: removed query_vector (and any unknown argument) fails closed with 400 INVALID_ARGUMENT on HTTP and MCP", async () => {
-    expect(Object.keys(MCP_TOOLS.find((t) => t.name === "bp_search_contracts")!.inputSchema.properties)).not.toContain("query_vector");
-    const http = await fetch(`${base}/v1/search`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: "quantum", query_vector: [1, 0] }) });
+  test("S3: unknown arguments (query_vector is now a wired argument) fails closed with 400 INVALID_ARGUMENT on HTTP and MCP", async () => {
+    expect(Object.keys(MCP_TOOLS.find((t) => t.name === "bp_search_contracts")!.inputSchema.properties)).toContain("query_vector");
+    const http = await fetch(`${base}/v1/search`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: "quantum", bogus_arg: [1, 0] }) });
     expect(http.status).toBe(400);
     const httpText = await http.text();
-    expect(httpText).toContain("INVALID_ARGUMENT"); expect(httpText).toContain("unknown argument query_vector");
-    const mcp = await callMcp("bp_search_contracts", { query: "quantum", query_vector: [1, 0] });
+    expect(httpText).toContain("INVALID_ARGUMENT"); expect(httpText).toContain("unknown argument bogus_arg");
+    const mcp = await callMcp("bp_search_contracts", { query: "quantum", bogus_arg: [1, 0] });
     expect(mcp._meta.http_status).toBe(400); expect(mcp.content[0]!.text).toBe(httpText);
     expect((await callMcp("bp_get_contract", { node_id: "n-fresh", bogus: 1 }))._meta.http_status).toBe(400);
   });

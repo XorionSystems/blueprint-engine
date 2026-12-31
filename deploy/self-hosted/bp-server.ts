@@ -11,6 +11,7 @@ import { PgOverlayStore } from "../../packages/overlay/src/pg-store.ts";
 import { type QueryPlaneDeps } from "../../packages/query-plane/src/mcp.ts";
 import { PgQueryRetriever } from "../../packages/query-plane/src/retriever.ts";
 import { createQueryPlaneServer } from "../../packages/query-plane/src/server.ts";
+import { runStdio } from "../../packages/query-plane/src/stdio.ts";
 
 const MIGRATIONS_DIR = resolve(import.meta.dir, "../../migrations");
 const requiredEnv = (name: string) => { const v = process.env[name]?.trim(); if (!v) throw new Error(`MISSING_REQUIRED_ENV: ${name}`); return v; };
@@ -30,6 +31,17 @@ function validateOptionalSecret(name: string, raw: string | undefined): string |
   if (!val) return undefined;
   if (/^CHANGE_ME/i.test(val) || val.length < 32) throw new Error(`INVALID_SECRET_PLACEHOLDER: ${name} must be empty (disabled) or >= 32 random characters without CHANGE_ME placeholder`);
   return val;
+}
+
+const LOOPBACK_BINDS = new Set(["127.0.0.1", "::1", "localhost"]);
+const csv = (raw: string | undefined) => (raw ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+/** Fail closed: any non-loopback bind needs BOTH an explicit (non-wildcard) host allowlist AND Bearer tokens. */
+export function resolveRemoteAccess(bindHost: string, allowedRaw: string | undefined, tokensRaw: string | undefined): { allowedHosts: string[]; bearerTokens: string[] } {
+  const allowedHosts = csv(allowedRaw), bearerTokens = csv(tokensRaw);
+  if (allowedHosts.some((h) => h.includes("*"))) throw new Error("INVALID_BP_ALLOWED_HOSTS: wildcards are not allowed");
+  if (bearerTokens.some((t) => t.length < 16)) throw new Error("INVALID_BP_AUTH_BEARER_TOKENS: tokens must be >= 16 characters");
+  if (!LOOPBACK_BINDS.has(bindHost) && (allowedHosts.length === 0 || bearerTokens.length === 0)) throw new Error(`REFUSING_NON_LOOPBACK_BIND: ${bindHost} requires BOTH BP_ALLOWED_HOSTS and BP_AUTH_BEARER_TOKENS`);
+  return { allowedHosts, bearerTokens };
 }
 
 async function applyDirMigrations(dbUrl: string, subdir: "overlay" | "fact-index", initTable: string): Promise<string[]> {
@@ -63,7 +75,9 @@ export async function startSelfHostedServer(): Promise<void> {
   const autoMigrate = (process.env.BP_AUTO_MIGRATE ?? "true").toLowerCase() !== "false";
   const requireChecksums = (process.env.BP_REQUIRE_CHECKSUMS ?? "true").toLowerCase() !== "false";
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`INVALID_BP_PORT: ${process.env.BP_PORT}`);
-  if (bindHost !== "127.0.0.1" && bindHost !== "0.0.0.0") throw new Error(`INVALID_BP_BIND_HOST: expected 127.0.0.1 or 0.0.0.0, got ${bindHost}`);
+  const remote = resolveRemoteAccess(bindHost, process.env.BP_ALLOWED_HOSTS, process.env.BP_AUTH_BEARER_TOKENS);
+  const argv = process.argv.slice(2), sqliteIdx = argv.indexOf("--sqlite");
+  if (sqliteIdx >= 0) throw new Error("SQLITE_QUERY_PLANE_NOT_IMPLEMENTED: SqliteFactIndex/SqliteOverlayStore have no QueryRetrieverPort adapter yet; refusing to serve a different backend than requested");
   const keyId = process.env.BP_OVERRIDE_KEY_ID?.trim() || undefined;
   const keySecret = validateOptionalSecret("BP_OVERRIDE_KEY_SECRET", process.env.BP_OVERRIDE_KEY_SECRET);
   if (Boolean(keyId) !== Boolean(keySecret)) throw new Error("MISCONFIGURED_OVERRIDE_KEY_PAIR: set both BP_OVERRIDE_KEY_ID and BP_OVERRIDE_KEY_SECRET or leave both empty");
@@ -95,7 +109,8 @@ export async function startSelfHostedServer(): Promise<void> {
     },
   };
 
-  const server = createQueryPlaneServer(deps, { hostname: bindHost, port });
+  if (argv.includes("--stdio")) { await runStdio(deps); await closeAll(); return; }
+  const server = createQueryPlaneServer(deps, { hostname: bindHost, port, ...(remote.allowedHosts.length ? { allowedHosts: remote.allowedHosts } : {}), ...(remote.bearerTokens.length ? { bearerTokens: remote.bearerTokens } : {}) });
   console.log(JSON.stringify({ event: "bp_server_listening", host: server.hostname, port: server.port, data_checksums: checksums.data_checksums }));
 
   let closing = false;

@@ -19,7 +19,7 @@
       "bin": { "enum": ["bun", "pytest", "go", "cargo", "ctest", "vitest", "jest"] },
       "impacted_args": { "type": "array", "items": { "type": "string", "maxLength": 128 } }, "full_args": { "type": "array", "items": { "type": "string", "maxLength": 128 } } } },
     "research": { "type": "object", "additionalProperties": false, "properties": {
-      "default_mode": { "type": "string", "maxLength": 32 }, "budget_override": { "type": "integer", "minimum": 0 }, "decay_days": { "type": "integer", "minimum": 1 } } },
+      "default_mode": { "type": "string", "maxLength": 32 }, "budget_override": { "type": "object", "additionalProperties": false, "properties": { "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10 }, "max_searches": { "type": "integer", "minimum": 1, "maximum": 50 }, "max_fetches": { "type": "integer", "minimum": 1, "maximum": 100 } } }, "decay_days": { "type": "object", "additionalProperties": false, "properties": { "cve": { "type": "integer", "minimum": 1 }, "api_limits": { "type": "integer", "minimum": 1 }, "benchmark": { "type": "integer", "minimum": 1 } } } } },
     "planner": { "type": "object", "additionalProperties": false, "properties": {
       "max_retries": { "type": "integer", "minimum": 0, "maximum": 2 }, "max_tokens": { "type": "integer", "minimum": 1 }, "max_duration_ms": { "type": "integer", "minimum": 1 },
       "sensitive_paths": { "type": "array", "items": { "type": "string", "maxLength": 256 } }, "require_independent_critic_tiers": { "type": "array", "items": { "type": "string", "maxLength": 32 } } } },

@@ -1,6 +1,8 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { errorResult, handleMcpRequest, MCP_MAX_BODY_BYTES, parseOverride, parseSnapshotPin, runTool, type OperationResult, type QueryPlaneDeps, type RequestContext } from "./mcp.ts";
 
-export interface QueryPlaneServerOptions { hostname?: "127.0.0.1" | "0.0.0.0"; port?: number; }
+export interface ServerAuth { allowedHosts?: ReadonlyArray<string>; bearerTokens?: ReadonlyArray<string>; }
+export interface QueryPlaneServerOptions extends ServerAuth { hostname?: string; port?: number; }
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } as const;
 const respond = (result: OperationResult, extra?: Record<string, string>) => new Response(result.body, { status: result.status, headers: { ...JSON_HEADERS, ...result.headers, ...extra } });
@@ -40,47 +42,62 @@ async function readBody(req: Request): Promise<string | "too_large" | "invalid_u
   try { return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)); } catch { return "invalid_utf8"; }
 }
 
-const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
-const LOOPBACK_ORIGIN = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
-interface LoopbackHost { hostname: string; port: number | null; }
+const HOST_RE = /^([a-z0-9.-]+|\[[0-9a-f:]+\])(?::([1-9]\d{0,4}))?$/i, ORIGIN_RE = /^(https?):\/\/([a-z0-9.-]+|\[[0-9a-f:]+\])(?::([1-9]\d{0,4}))?$/i;
+const LOOPBACK_NAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+interface HostInfo { hostname: string; port: number | null; }
 const defaultPort = (scheme: "http" | "https") => (scheme === "https" ? 443 : 80);
 
-function parseLoopbackHost(raw: string): LoopbackHost | null {
-  const m = LOOPBACK_HOST.exec(raw);
+/** Strict loopback by default; `allowedHosts` (exact names or name:port, never `*`) replaces it for remote deployments. */
+function parseHost(raw: string, allowed?: ReadonlySet<string>): HostInfo | null {
+  const m = HOST_RE.exec(raw);
   const port = m?.[2] === undefined ? null : Number(m[2]);
-  return !m || (port !== null && port > 65535) ? null : { hostname: m[1]!.toLowerCase(), port };
+  if (!m || (port !== null && port > 65535)) return null;
+  const hostname = m[1]!.toLowerCase();
+  return (allowed ? allowed.has(hostname) || (port !== null && allowed.has(`${hostname}:${port}`)) : LOOPBACK_NAMES.has(hostname)) ? { hostname, port } : null;
 }
 
-function parseLoopbackOrigin(raw: string): { scheme: "http" | "https"; hostname: string; port: number | null } | null {
-  const m = LOOPBACK_ORIGIN.exec(raw);
-  const port = m?.[3] === undefined ? null : Number(m[3]);
-  return !m || (port !== null && port > 65535) ? null : { scheme: m[1]!.toLowerCase() as "http" | "https", hostname: m[2]!.toLowerCase(), port };
-}
-
-function isAllowedOrigin(req: Request, reqUrl: URL, host: LoopbackHost): boolean {
+function isAllowedOrigin(req: Request, reqUrl: URL, host: HostInfo): boolean {
   const site = req.headers.get("sec-fetch-site");
   if (site !== null && site !== "same-origin" && site !== "none") return false;
   const raw = req.headers.get("origin");
   if (raw === null) return true;
-  const reqProto = reqUrl.protocol === "https:" ? "https" : reqUrl.protocol === "http:" ? "http" : null;
-  const origin = reqProto ? parseLoopbackOrigin(raw) : null;
-  if (!reqProto || !origin) return false;
-  return origin.scheme === reqProto && origin.hostname === host.hostname && (origin.port ?? defaultPort(origin.scheme)) === (host.port ?? defaultPort(reqProto));
+  const reqProto = reqUrl.protocol === "https:" ? "https" : reqUrl.protocol === "http:" ? "http" : null, m = ORIGIN_RE.exec(raw);
+  if (!reqProto || !m) return false;
+  const scheme = m[1]!.toLowerCase() as "http" | "https", port = m[3] === undefined ? null : Number(m[3]);
+  return scheme === reqProto && m[2]!.toLowerCase() === host.hostname && (port ?? defaultPort(scheme)) === (host.port ?? defaultPort(reqProto));
+}
+
+const sha = (v: string) => createHash("sha256").update(v, "utf8").digest();
+/** Constant-time: compares fixed-length SHA-256 digests of the presented token against EVERY configured token (no early exit). Returns a caller principal. */
+function authenticate(req: Request, tokens: ReadonlyArray<string>): string | null {
+  const m = /^Bearer ([\x21-\x7e]{1,2048})$/.exec(req.headers.get("authorization") ?? "");
+  if (!m) return null;
+  const presented = sha(m[1]!);
+  let ok = false;
+  for (const t of tokens) ok = timingSafeEqual(presented, sha(t)) || ok;
+  return ok ? presented.toString("hex").slice(0, 16) : null;
 }
 
 const isJsonContentType = (req: Request) => (req.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "") === "application/json";
 const decodeSegment = (raw: string): string | null => { try { return decodeURIComponent(raw); } catch { return null; } };
 
-export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request): Promise<Response> {
+export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request, auth: ServerAuth = {}): Promise<Response> {
   try {
     const url = new URL(req.url), path = url.pathname, method = req.method;
-    const host = parseLoopbackHost(req.headers.get("host") ?? "");
-    if (!host) return respond(await errorResult(deps, 403, "FORBIDDEN_HOST", "Host header must be a loopback address"));
+    const allowed = auth.allowedHosts && auth.allowedHosts.length > 0 ? new Set(auth.allowedHosts.map((h) => h.toLowerCase())) : undefined;
+    const host = parseHost(req.headers.get("host") ?? "", allowed);
+    if (!host) return respond(await errorResult(deps, 403, "FORBIDDEN_HOST", allowed ? "Host header is not in the allowed host list" : "Host header must be a loopback address"));
     if (!isAllowedOrigin(req, url, host)) return respond(await errorResult(deps, 403, "FORBIDDEN_ORIGIN", "Origin must be absent or exactly this loopback origin; Sec-Fetch-Site must be same-origin or none"));
     const notAllowed = async (allow: string) => respond(await errorResult(deps, 405, "METHOD_NOT_ALLOWED", `${method} not allowed on ${clipPath(path)}`), { Allow: allow });
 
     if (path === "/healthz") return method === "GET" ? new Response(JSON.stringify({ status: "ok" }), { status: 200, headers: JSON_HEADERS }) : notAllowed("GET");
-    const ctx = sessionFromHeaders(req, method, path);
+    let caller: string | undefined;
+    if (auth.bearerTokens && auth.bearerTokens.length > 0) {
+      const principal = authenticate(req, auth.bearerTokens);
+      if (!principal) return respond(await errorResult(deps, 401, "UNAUTHORIZED", "valid Authorization: Bearer token required"), { "WWW-Authenticate": "Bearer" });
+      caller = principal;
+    }
+    const ctx = { ...sessionFromHeaders(req, method, path), ...(caller ? { caller } : {}) };
 
     const contractMatch = /^\/v1\/contracts\/([^/]+)$/.exec(path);
     if (contractMatch) {
@@ -121,7 +138,8 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
     }
 
     if (path === "/mcp") {
-      if (method !== "POST") return notAllowed("POST");
+      if (method === "DELETE") return new Response(null, { status: 204, headers: { "cache-control": "no-store" } }); // stateless server: nothing to terminate
+      if (method !== "POST") return notAllowed("POST, DELETE");
       const rpcErr = (status: number, code: number, message: string) => new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code, message } }), { status, headers: JSON_HEADERS });
       if (!isJsonContentType(req)) return rpcErr(415, -32600, "Content-Type must be application/json");
       const text = await readBody(req);
@@ -138,5 +156,6 @@ export async function handleQueryPlaneRequest(deps: QueryPlaneDeps, req: Request
 }
 
 export function createQueryPlaneServer(deps: QueryPlaneDeps, opts: QueryPlaneServerOptions = {}): ReturnType<typeof Bun.serve> {
-  return Bun.serve({ hostname: opts.hostname ?? "127.0.0.1", port: opts.port ?? 0, maxRequestBodySize: MCP_MAX_BODY_BYTES + 1024, fetch: (req) => handleQueryPlaneRequest(deps, req) });
+  const auth: ServerAuth = { ...(opts.allowedHosts ? { allowedHosts: opts.allowedHosts } : {}), ...(opts.bearerTokens ? { bearerTokens: opts.bearerTokens } : {}) };
+  return Bun.serve({ hostname: opts.hostname ?? "127.0.0.1", port: opts.port ?? 0, maxRequestBodySize: MCP_MAX_BODY_BYTES + 1024, fetch: (req) => handleQueryPlaneRequest(deps, req, auth) });
 }

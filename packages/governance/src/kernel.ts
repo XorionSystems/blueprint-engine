@@ -317,10 +317,11 @@ export class GovernanceLedger {
     return this.sql.begin(async (tx) => {
       const subjectId = `session:${rec.session_id}`;
       await tx`SELECT pg_advisory_xact_lock(732004, hashtext(${`bp:${subjectId}`}))`;
-      const prevRows = (await tx`SELECT overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${subjectId} ORDER BY seq DESC LIMIT 1`) as Array<{ overlay_seq: string | number | null; payload_json: unknown }>;
+      const prevRows = (await tx`SELECT overlay_epoch_uuid::text AS ep, overlay_seq, payload_json FROM bp_ledger WHERE kind = 'SESSION_TAINT' AND subject_id = ${subjectId} ORDER BY seq DESC LIMIT 1`) as Array<{ ep: string | null; overlay_seq: string | number | null; payload_json: unknown }>;
       const prevPayload = prevRows[0] ? (typeof prevRows[0].payload_json === "string" ? JSON.parse(prevRows[0].payload_json) : (prevRows[0].payload_json as Record<string, unknown>)) : null;
       const prevReasons = Array.isArray(prevPayload?.reasons) ? prevPayload.reasons.map(String) : [];
       const mergedReasons = [...new Set([...prevReasons, ...rec.reasons])].sort(cmpCodeUnit);
+      if (prevRows[0] && mergedReasons.length === new Set(prevReasons).size && mergedReasons.every((r) => prevReasons.includes(r))) return { session_id: rec.session_id, tainted_at_seq: Number(prevRows[0].overlay_seq ?? 0), overlay_epoch_uuid: prevRows[0].ep ?? rec.overlay_epoch_uuid, reasons: mergedReasons }; // dedupe: identical reasons add no ledger row
       const nextSeq = Math.max(prevRows[0] ? Number(prevRows[0].overlay_seq ?? 0) : 0, rec.tainted_at_seq);
       await tx`SELECT pg_advisory_xact_lock(732003)`; // global lock only for the sequential ledger-chain append
       await this.appendTx(tx, {

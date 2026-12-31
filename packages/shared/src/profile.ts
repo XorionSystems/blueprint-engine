@@ -73,5 +73,7 @@ export function loadProjectProfile(repoRoot: string, cliOverrides: J = {}, envOv
   const tu = (resolved.ingest as J | undefined)?.tu_cache;
   if (tu !== undefined && tu !== "off") throw new Error('PROFILE_INVALID_TU_CACHE: ingest.tu_cache may only be "off"; a repo profile can never choose a cache dir (use --tu-cache-dir / BP_TU_CACHE_DIR)');
   const profile = freeze(JSON.parse(canonicalJson(resolved)) as ProjectProfile);
-  return Object.freeze({ profile, profile_sha256: sha256Hex(canonicalJson(profile)) });
+  // Canonical bp-profile/1.0 digest ignores empty-object defaults so an omitted section and an explicit `{}` hash identically across repos.
+  const hashed = Object.fromEntries(Object.entries(profile).filter(([, v]) => !(isObj(v) && Object.keys(v).length === 0)));
+  return Object.freeze({ profile, profile_sha256: sha256Hex(canonicalJson(hashed)) });
 }

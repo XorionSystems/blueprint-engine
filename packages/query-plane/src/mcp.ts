@@ -1,8 +1,12 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, resolve, sep } from "node:path";
 import type { OverlayCursor, OverlayNode, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
 import { canonicalJson, sanitizeUntrustedText, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
-import { evaluateReadContract, serializePrefixSafeEnvelope, validateEnvelopeJson, type CanonicalEnvelope, type OverrideAuthorization } from "./envelope.ts";
+import { evaluateIsolationGate, evaluateNonPassReceipt, getReadContractAction } from "../../shared/src/receipt-policy.ts";
+import { scrubLiteral } from "../../shared/src/redact.ts";
+import { evaluateReadContract, fitEnvelope, formatVisceralRiskSummary, validateEnvelopeJson, type CanonicalEnvelope, type OverrideAuthorization } from "./envelope.ts";
 import { FactIndexSkewError, resolveSnapshot, type ContractDocument, type QueryRetrieverPort } from "./retriever.ts";
 
 export interface OverrideAuditEvent { kind: "GRANTED" | "REJECTED"; node_id: string; state: TrustState; actor_id: string; reason_code: string; expires_at_ms: number; nonce?: string; key_id?: string; at_ms: number; }
@@ -14,20 +18,21 @@ export interface QueryPlaneDeps {
   audit?: (event: OverrideAuditEvent) => void | Promise<void>;
   consumeOverrideNonce?: (nonce: string, event: OverrideAuditEvent) => Promise<"OK" | "REPLAY">;
   sessionSecret?: string; sessionTaintStore?: SessionTaintStore;
+  repoRoot?: string; planTests?: (changedFiles: string[]) => TestPlan; fallbackNonceMax?: number; listNodeIds?: () => Promise<string[]>;
 }
+/** Injected (layering: query-plane may not import ingest); wire `(f) => planImpactedTests(f, graph)`. */
+export interface TestPlan { changed_files: string[]; impacted_files: string[]; selected_tests: string[]; full_suite_required: boolean; fallback_reasons: string[]; plan_sha256: string; }
 export interface ParsedOverride extends OverrideAuthorization { token?: string; nonce?: string; key_id?: string; }
 export interface OverrideTokenClaims { key_id: string; actor_id: string; method: string; path: string; node_id: string; overlay_epoch_uuid: string; reason_code: string; expires_at_ms: number; nonce: string; }
-export interface RequestContext { method?: string; path?: string; session_id?: string; ack_token?: string; }
-export interface OperationResult { status: number; headers: Record<string, string>; body: string; }
+export interface RequestContext { method?: string; path?: string; session_id?: string; ack_token?: string; caller?: string; allow_stale?: boolean; tier?: string; }
+export interface OperationResult { status: number; headers: Record<string, string>; body: string; env?: CanonicalEnvelope; meta?: Record<string, unknown>; }
 
 export const DEFAULT_MAX_OVERRIDE_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_RPC_ID_LENGTH = 128;
 export const MCP_MAX_BODY_BYTES = 1_000_000;
-export const TOOL_NAMES = ["bp_get_contract", "bp_search_contracts", "bp_blast_radius", "bp_get_handle"] as const;
-export type ToolName = (typeof TOOL_NAMES)[number];
 
 const IDENT = /^[A-Za-z0-9._:-]{1,64}$/, TOKEN = /^[\x21-\x7e]{1,2048}$/, ZERO_SHA = `sha256:${"0".repeat(64)}`, CONTRACT_HANDLE_PREFIX = "bp://handle/contract/";
-const FALLBACK_NONCES = new WeakMap<QueryPlaneDeps, Map<string, number>>();
+const FALLBACK_NONCES = new WeakMap<QueryPlaneDeps, Map<string, number>>(), NONCE_WARNED = new WeakSet<QueryPlaneDeps>();
 type Args = Record<string, unknown>;
 
 const hmacHex = (secret: string, data: string) => createHmac("sha256", secret).update(data, "utf8").digest("hex");
@@ -76,9 +81,9 @@ const contractHandle = (id: string) => `${CONTRACT_HANDLE_PREFIX}${encodeURIComp
 function finish(status: number, env: CanonicalEnvelope, header: string | null, extraHeaders?: Record<string, string>): OperationResult {
   const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
   if (header) { const i = header.indexOf(": "); headers[header.slice(0, i)] = header.slice(i + 2); }
-  const body = serializePrefixSafeEnvelope(env), v = validateEnvelopeJson(body);
+  const { json: body, ledger } = fitEnvelope(env), v = validateEnvelopeJson(body);
   if (!v.ok) throw new Error(`ENVELOPE_SCHEMA_VIOLATION: ${v.errors.join(",")}`);
-  return { status, headers, body };
+  return { status, headers, body, env, meta: { ...ledger } };
 }
 
 function envelope(p: { cursor: OverlayCursor; sha?: string; ir?: string; state: TrustState; taint?: Iterable<string>; risks?: Iterable<string>; drift?: Iterable<string>; omitted?: number; header: string | null; summary: string; handles?: Record<string, string> }): CanonicalEnvelope {
@@ -142,6 +147,15 @@ export function parseOverride(raw: unknown): { ok: true; override?: ParsedOverri
   return { ok: true, override: { actor_id: o.actor_id, reason_code: o.reason_code, expires_at_ms: o.expires_at_ms, ...(o.token !== undefined ? { token: o.token } : {}) } };
 }
 
+/** `allow_stale: true` opt-in: HTTP 200 but explicitly degraded; contract content stays withheld. Default remains fail-closed 503. */
+function degradedStale(detail: string, lag: number | null, cursor: OverlayCursor): OperationResult {
+  const header = "X-Blueprint-Trust: STALE";
+  const r = finish(200, envelope({ cursor, state: "STALE", taint: ["STALE_DEGRADED"], drift: ["FACT_INDEX_SKEW"], omitted: 1, header, summary: `DEGRADED STALE (FACT_INDEX_SKEW): content withheld; fact index lags overlay. ${detail}` }), header);
+  return { ...r, meta: { ...r.meta, degraded: true, trust_verdict: "STALE", stale_reason: "FACT_INDEX_SKEW", watermark_lag: lag } };
+}
+const skewOr = async (deps: QueryPlaneDeps, res: { code: string; detail: string }, ctx: RequestContext, cursor?: OverlayCursor) =>
+  res.code === "FACT_INDEX_SKEW" && ctx.allow_stale ? degradedStale(res.detail, null, cursor ?? (await deps.retriever.overlay.getCursor())) : errorResult(deps, res.code === "FACT_INDEX_SKEW" ? 503 : 412, res.code, res.detail, cursor);
+
 async function checkSessionTaintBefore(deps: QueryPlaneDeps, ctx: RequestContext, cursor: OverlayCursor): Promise<OperationResult | null> {
   if (!ctx.session_id || !deps.sessionSecret || !deps.sessionTaintStore) return null;
   const existing = await deps.sessionTaintStore.getTaint(ctx.session_id);
@@ -174,7 +188,7 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
   if (snap.pinned && node.overlay_seq > snap.cursor.logical_seq) return { done: await errorResult(deps, 412, "SNAPSHOT_NODE_ADVANCED", `node ${safeId(nodeId)} changed after pinned seq`, snap.cursor), cursor: snap.cursor, taintReasons: ["SNAPSHOT_NODE_ADVANCED"] };
   let doc: ContractDocument | undefined;
   try { doc = (await deps.retriever.getDocuments([nodeId], { cursor: snap.cursor, liveSeq: snap.live_seq })).get(nodeId); }
-  catch (e) { if (e instanceof FactIndexSkewError) return { done: await errorResult(deps, 503, "FACT_INDEX_SKEW", e.message, snap.cursor), cursor: snap.cursor, taintReasons: ["FACT_INDEX_SKEW"] }; throw e; }
+  catch (e) { if (e instanceof FactIndexSkewError) return { done: ctx.allow_stale ? degradedStale(e.message, e.lag, snap.cursor) : await errorResult(deps, 503, "FACT_INDEX_SKEW", e.message, snap.cursor), cursor: snap.cursor, taintReasons: ["FACT_INDEX_SKEW"] }; throw e; }
   if (needDoc && !doc) return { done: await errorResult(deps, 404, "NO_CONTRACT_DOCUMENT", `no contract document for ${safeId(nodeId)}`, snap.cursor), cursor: snap.cursor, taintReasons: [] };
 
   let authorized: OverrideAuthorization | undefined, claims: OverrideTokenClaims | undefined;
@@ -199,10 +213,10 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
       } else {
         let seen = FALLBACK_NONCES.get(deps);
         if (!seen) FALLBACK_NONCES.set(deps, (seen = new Map()));
-        for (const [k, exp] of seen) if (exp <= nowMs) seen.delete(k);
-        if (seen.has(claims.nonce)) consumed = "REPLAY";
-        else if (seen.size >= 10_000) return { done: await errorResult(deps, 503, "AUDIT_SINK_UNAVAILABLE", "fallback nonce cache saturated", snap.cursor), cursor: snap.cursor, taintReasons: ["AUDIT_SINK_UNAVAILABLE"] };
-        else { seen.set(claims.nonce, claims.expires_at_ms); consumed = "OK"; }
+        if (!NONCE_WARNED.has(deps)) { NONCE_WARNED.add(deps); console.warn("NONCE_STORE_PROCESS_LOCAL: override nonces are not durable; wire consumeOverrideNonce (PG) for multi-process replay protection"); }
+        for (const [k, exp] of seen) if (exp <= nowMs) seen.delete(k); // TTL sweep
+        if (seen.has(claims.nonce)) { seen.delete(claims.nonce); seen.set(claims.nonce, claims.expires_at_ms); consumed = "REPLAY"; }
+        else { while (seen.size >= (deps.fallbackNonceMax ?? 10_000)) seen.delete(seen.keys().next().value!); seen.set(claims.nonce, claims.expires_at_ms); consumed = "OK"; } // bounded LRU, never bricks
       }
       if (consumed === "REPLAY") {
         await Promise.resolve(deps.audit?.({ ...ev, kind: "REJECTED" })).catch(() => {});
@@ -231,7 +245,15 @@ async function opGetContract(deps: QueryPlaneDeps, args: Args, ctx: RequestConte
   const g = await gate(deps, nodeId, snap.pin, ov.override, true, ctx);
   if (g.done) return applySessionTaintAfter(deps, ctx, g.done, g.cursor, g.taintReasons);
   const doc = g.doc!, drift = [...new Set([...(doc.drift_flags ?? []), ...(g.node.drift_flags ?? [])]), ...(g.pinned ? ["SNAPSHOT_PINNED"] : []), ...(g.overrideApplied ? ["OVERRIDE_APPLIED"] : [])];
-  const res = finish(200, envelope({ cursor: g.cursor, sha: g.node.canonical_sha256, ir: g.node.ir_schema_version, state: g.node.state, taint: taintFlagsFor(g.node.state, doc, g.node), risks: [...(doc.non_omittable_risks ?? []), ...(g.node.non_omittable_risks ?? [])], drift, header: g.header, summary: doc.summary, handles: { ...(doc.handles ?? {}), self: contractHandle(nodeId) } }), g.header);
+  let res = finish(200, envelope({ cursor: g.cursor, sha: g.node.canonical_sha256, ir: g.node.ir_schema_version, state: g.node.state, taint: taintFlagsFor(g.node.state, doc, g.node), risks: [...(doc.non_omittable_risks ?? []), ...(g.node.non_omittable_risks ?? [])], drift, header: g.header, summary: doc.summary, handles: { ...(doc.handles ?? {}), self: contractHandle(nodeId) } }), g.header);
+  if (args.section !== undefined || args.offset_bytes !== undefined || args.max_bytes !== undefined) { // sectioned/paged read; trust _prefix stays first
+    const section = (args.section ?? "full") as string, off = (args.offset_bytes ?? 0) as number, max = (args.max_bytes ?? 4096) as number;
+    const src = Buffer.from(section === "summary" ? doc.summary : section === "deps" ? JSON.stringify(doc.handles ?? {}) : section === "source" ? (doc.handles?.source ?? "") : doc.text, "utf8");
+    let end = Math.min(src.length, off + max);
+    while (end < src.length && end > off && (src[end]! & 0xc0) === 0x80) end--;
+    res = { ...res, body: JSON.stringify({ _prefix: (JSON.parse(res.body) as CanonicalEnvelope)._prefix, section, offset_bytes: off, bytes: Math.max(0, end - off), total_bytes: src.length, next_offset_bytes: end < src.length ? end : null, text: sanitizeUntrustedText(src.subarray(Math.min(off, src.length), end).toString("utf8")).text }) };
+    delete res.env;
+  }
   return applySessionTaintAfter(deps, ctx, res, g.cursor, g.taintReasons);
 }
 
@@ -242,10 +264,11 @@ async function opSearch(deps: QueryPlaneDeps, args: Args, ctx: RequestContext): 
   if (typeof query !== "string" || !query.trim() || query.length > 1000) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid query");
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50) return errorResult(deps, 400, "INVALID_ARGUMENT", "limit must be 1..50");
   const snap = parseSnapshotPin(args.snapshot); if (!snap.ok) return errorResult(deps, 400, "INVALID_ARGUMENT", snap.detail);
+  if (args.query_vector !== undefined && (!Array.isArray(args.query_vector) || args.query_vector.length === 0 || args.query_vector.length > 4096 || args.query_vector.some((x) => typeof x !== "number" || !Number.isFinite(x)))) return errorResult(deps, 400, "INVALID_ARGUMENT", "query_vector must be 1..4096 finite numbers");
   const sBlk = await checkSessionTaintBefore(deps, ctx, await deps.retriever.overlay.getCursor());
   if (sBlk) return sBlk;
-  const res = await deps.retriever.search(query, { limit, ...(snap.pin ? { pin: snap.pin } : {}) });
-  if (!("hits" in res)) return errorResult(deps, res.code === "FACT_INDEX_SKEW" ? 503 : 412, res.code, res.detail);
+  const res = await deps.retriever.search(query, { limit, ...(snap.pin ? { pin: snap.pin } : {}), ...(Array.isArray(args.query_vector) ? { queryVector: args.query_vector as number[] } : {}) });
+  if (!("hits" in res)) return skewOr(deps, res, ctx);
   const docs = await deps.retriever.getDocuments(res.hits.map((h) => h.node_id), { cursor: res.cursor });
 
   let worst: TrustState = "FRESH";
@@ -277,8 +300,8 @@ async function opBlastRadius(deps: QueryPlaneDeps, args: Args, ctx: RequestConte
   const snap = parseSnapshotPin(args.snapshot); if (!snap.ok) return errorResult(deps, 400, "INVALID_ARGUMENT", snap.detail);
   const g = await gate(deps, nodeId, snap.pin, undefined, true, ctx);
   if (g.done) return applySessionTaintAfter(deps, ctx, g.done, g.cursor, g.taintReasons);
-  const res = await deps.retriever.blastRadius(nodeId, { maxDepth, pin: g.cursor });
-  if (!("dependents" in res)) return errorResult(deps, res.code === "FACT_INDEX_SKEW" ? 503 : 412, res.code, res.detail, g.cursor);
+  const res = await deps.retriever.blastRadius(nodeId, { maxDepth: ctx.tier === "fast_inner" ? 1 : maxDepth, pin: g.cursor, includeLexical: args.include_lexical === true });
+  if (!("dependents" in res)) return skewOr(deps, res, ctx, g.cursor);
   if (res.excluded_after_pin > 0) return errorResult(deps, 412, "SNAPSHOT_NODE_ADVANCED", "dependent changed after snapshot seq", g.cursor);
 
   const taint = new Set(taintFlagsFor(g.node.state, g.doc, g.node)), risks = new Set<string>([...(g.doc?.non_omittable_risks ?? []), ...(g.node.non_omittable_risks ?? [])]), drift = new Set<string>([...(g.doc?.drift_flags ?? []), ...(g.node.drift_flags ?? [])]);
@@ -301,10 +324,12 @@ async function opBlastRadius(deps: QueryPlaneDeps, args: Args, ctx: RequestConte
     lines.push(`hop${d.hop} ${safeId(d.node_id)} ${d.state} via ${d.via_precision}${noHandle ? " (handle withheld, fail closed)" : ""}`);
   }
   if (res.ignored_lexical_edges > 0) drift.add("LEXICAL_EDGES_IGNORED");
+  if (ctx.tier === "fast_inner") drift.add("FAST_INNER_1HOP_NOT_MERGE_CERTIFYING");
   if (g.pinned) drift.add("SNAPSHOT_PINNED");
   let state = g.node.state, header = g.header;
   if (depFailClosed && !FAIL_CLOSED_STATES.has(state)) { state = "TAINTED_PENDING_REVERIFY"; taint.add(state); header = header ?? `X-Blueprint-Trust: ${state}`; }
   const out = finish(200, envelope({ cursor: g.cursor, sha: g.node.canonical_sha256, ir: g.node.ir_schema_version, state, taint, risks, drift, omitted: res.dependents.length - listed.length + withheld, header, summary: lines.join("\n"), handles }), header);
+  if (args.include_lexical === true) out.meta = { ...out.meta, lexical_candidates: (res.lexical_candidates ?? []).slice(0, 50), warnings: ["LEXICAL_CANDIDATE_UNVERIFIED"] };
   return applySessionTaintAfter(deps, ctx, out, g.cursor, [...g.taintReasons, ...(depFailClosed ? ["DEPENDENT_FAIL_CLOSED"] : [])]);
 }
 
@@ -315,43 +340,185 @@ async function opGetHandle(deps: QueryPlaneDeps, args: Args, ctx: RequestContext
   catch { return errorResult(deps, 400, "INVALID_ARGUMENT", "handle is not valid percent-encoding"); }
 }
 
-export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unknown, ctx: RequestContext = {}): Promise<OperationResult> {
+const json = (status: number, obj: unknown, headers: Record<string, string> = {}): OperationResult => ({ status, headers, body: JSON.stringify(obj) });
+const SECTIONS = ["summary", "full", "deps", "source"], TIERS = ["fast_inner", "strict_outer"], GEARS = ["gear1_inner", "gear2_pr", "gear3_risk"];
+const gearOf = (a: Args) => { const gear = GEARS.includes(a.gear as string) ? (a.gear as string) : a.tier === "fast_inner" ? "gear1_inner" : "gear2_pr"; return { gear, tier: gear === "gear1_inner" ? "fast_inner" : "strict_outer" }; };
+
+async function opReadSpan(deps: QueryPlaneDeps, args: Args): Promise<OperationResult> {
+  const p = args.path, bad = (d: string) => errorResult(deps, 403, "PATH_CONFINEMENT_VIOLATION", d), start = args.start_line ?? 1;
+  if (typeof p !== "string" || !p || p.length > 1024 || typeof start !== "number" || !Number.isInteger(start) || start < 1 || (args.end_line !== undefined && (typeof args.end_line !== "number" || !Number.isInteger(args.end_line) || args.end_line < start))) return errorResult(deps, 400, "INVALID_ARGUMENT", "path and 1-based start_line<=end_line required");
+  if (!deps.repoRoot) return errorResult(deps, 503, "REPO_ROOT_UNCONFIGURED", "bp_read_span needs deps.repoRoot");
+  if (p.includes("\0") || isAbsolute(p) || p.split(/[\\/]/).includes("..")) return bad("path must be repo-relative without .. or NUL");
+  let real: string, root: string;
+  try { root = realpathSync(deps.repoRoot); const abs = resolve(root, p); lstatSync(abs); real = realpathSync(abs); } catch { return bad("path missing or dangling symlink"); }
+  if (real !== root && !real.startsWith(root + sep)) return bad("path resolves outside repo root");
+  const st = statSync(real);
+  if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap");
+  const buf = readFileSync(real);
+  if (buf.subarray(0, 8192).includes(0)) return bad("binary file refused");
+  const lines = buf.toString("utf8").split("\n"), last = Math.min(args.end_line === undefined ? Infinity : (args.end_line as number), start + 199, lines.length);
+  let text = lines.slice(start - 1, last).join("\n"), end = last;
+  const clip = clipUtf8(text, 16384);
+  if (clip.clipped) { text = clip.text.includes("\n") ? clip.text.slice(0, clip.text.lastIndexOf("\n")) : clip.text; end = start + text.split("\n").length - 1; }
+  const sc = scrubLiteral(text);
+  return json(200, { path: safeId(p), start_line: start, end_line: end, next_start_line: end < lines.length ? end + 1 : null, total_lines: lines.length, scrubbed: sc.scrubbed, text: sc.value }, { "X-Blueprint-Trust": "UNVERIFIED_SOURCE" });
+}
+
+const strList = (v: unknown, max: number, len = 512): v is string[] => Array.isArray(v) && v.length >= 1 && v.length <= max && v.every((x) => typeof x === "string" && x.length > 0 && x.length <= len);
+
+async function opTestImpact(deps: QueryPlaneDeps, args: Args): Promise<OperationResult> {
+  if (!strList(args.changed_files, 200)) return errorResult(deps, 400, "INVALID_ARGUMENT", "changed_files must be 1..200 repo-relative paths");
+  if (!deps.planTests) return json(200, { full_suite_required: true, selected_tests: [], fallback_reasons: ["CODE_GRAPH_UNAVAILABLE"] });
+  const { changed_files, impacted_files, selected_tests, full_suite_required, fallback_reasons, plan_sha256 } = deps.planTests(args.changed_files);
+  return json(200, { changed_files, impacted_files, selected_tests, full_suite_required, fallback_reasons, plan_sha256 });
+}
+
+async function opVerifyReceipt(deps: QueryPlaneDeps, args: Args): Promise<OperationResult> {
+  const { state, context, isolation_tier } = args;
+  if (typeof state !== "string" || !IDENT.test(state) || (context !== undefined && (typeof context !== "string" || typeof isolation_tier !== "string"))) return errorResult(deps, 400, "INVALID_ARGUMENT", "state (and optional context+isolation_tier strings) required");
+  const r = evaluateNonPassReceipt(state);
+  return json(200, { state, receipt_action: r.action, timeout_hours: r.timeout_hours, allow_expiring_waiver: r.allow_expiring_waiver, read_contract_action: getReadContractAction(state), ...(typeof context === "string" ? { isolation_gate: evaluateIsolationGate(context, isolation_tier as string) } : {}) });
+}
+
+async function opCheckMerge(deps: QueryPlaneDeps, args: Args, ctx: RequestContext): Promise<OperationResult> {
+  if (!strList(args.node_ids, 50)) return errorResult(deps, 400, "INVALID_ARGUMENT", "node_ids must be 1..50 strings");
+  const cursor = await deps.retriever.overlay.getCursor(), sBlk = await checkSessionTaintBefore(deps, ctx, cursor);
+  if (sBlk) return sBlk;
+  const blocking: Array<{ node_id: string; state: string; reason: string }> = [];
+  for (const id of args.node_ids) {
+    const n = deps.retriever.resolveOverlayNode ? await deps.retriever.resolveOverlayNode(id) : await deps.retriever.overlay.getNode(id);
+    const reason = !n ? "NODE_NOT_FOUND" : FAIL_CLOSED_STATES.has(n.state) ? `HOLD_${n.state}` : n.verdict === "RETRACTED" ? "RETRACTED" : (n.taint_flags ?? []).length > 0 ? "TAINTED" : (n.drift_flags ?? []).length > 0 ? "DRIFT" : null;
+    if (reason) blocking.push({ node_id: safeId(id), state: n?.state ?? "UNKNOWN", reason });
+  }
+  const mergeable = blocking.length === 0;
+  return json(mergeable ? 200 : 409, { mergeable, merge_certified: mergeable && ctx.tier !== "fast_inner", checked: args.node_ids.length, blocking, overlay_cursor: cursor });
+}
+
+const RISK_WARNINGS: Record<string, string> = { schema_drop: "non-null tightening or column rename breaks dependent queries/webhooks", abi_break: "signature/ABI change breaks every compiled dependent", auth: "relaxing this check exposes unauthenticated callers", money: "rounding or currency change corrupts ledger totals", external_send: "payload change reaches real recipients" };
+const BOUNDARY_KIND = /^(db|http|event|rpc|gql|env|ext|seam):/;
+
+async function opPlanChange(deps: QueryPlaneDeps, args: Args, ctx: RequestContext): Promise<OperationResult> {
+  if (!strList(args.targets, 8)) return errorResult(deps, 400, "INVALID_ARGUMENT", "targets must be 1..8 file or symbol names");
+  const kinds: Record<string, number> = {}, invariants = new Set<string>(), warnings = new Set<string>(), risks: Array<{ kind: string; detail: string }> = [], unresolved: string[] = [], touched: string[] = [];
+  let dependents = 0, lexical = 0, blocked = 0;
+  for (const t of args.targets) {
+    let id = (deps.retriever.resolveOverlayNode ? await deps.retriever.resolveOverlayNode(t) : await deps.retriever.overlay.getNode(t))?.logical_node_id;
+    if (!id) { const r = await deps.retriever.search(t, { limit: 1 }); id = "hits" in r ? r.hits[0]?.node_id : undefined; }
+    if (!id) { unresolved.push(safeId(t)); continue; }
+    const node = deps.retriever.resolveOverlayNode ? await deps.retriever.resolveOverlayNode(id) : await deps.retriever.overlay.getNode(id), blast = await deps.retriever.blastRadius(id, { maxDepth: ctx.tier === "fast_inner" ? 1 : 3, includeLexical: true });
+    if (!node || !("dependents" in blast)) { unresolved.push(safeId(t)); continue; }
+    touched.push(t);
+    if (FAIL_CLOSED_STATES.has(node.state)) { blocked++; risks.push({ kind: "BLOCKED", detail: `${safeId(id)} is ${node.state}` }); }
+    dependents += blast.dependents.length; lexical += blast.lexical_candidates?.length ?? blast.ignored_lexical_edges;
+    for (const d of blast.dependents) { const k = BOUNDARY_KIND.exec(d.node_id)?.[1] ?? "code"; kinds[k] = (kinds[k] ?? 0) + 1; }
+    for (const r of node.non_omittable_risks ?? []) { invariants.add(r); warnings.add(RISK_WARNINGS[r] ?? `${r} must stay true`); risks.push({ kind: r, detail: RISK_WARNINGS[r] ?? `${r} gate` }); }
+    for (const [k, n] of Object.entries(kinds)) if (k === "db" || k === "http") { warnings.add(`${n} ${k} dependents break on shape change`); }
+  }
+  const plan = deps.planTests ? deps.planTests(touched.filter((t) => /[./]/.test(t))) : null;
+  const out: Record<string, unknown> = {
+    first_screen: formatVisceralRiskSummary(risks),
+    blast_radius: { verified_dependents: dependents, by_kind: kinds, lexical_unverified: lexical, blocked_targets: blocked },
+    min_invariants: [...invariants].sort(), smallest_test_set: plan ? { tests: plan.selected_tests.slice(0, 8), full_suite_required: plan.full_suite_required } : { tests: [], full_suite_required: true },
+    counterexample_warnings: [...warnings].sort(), unresolved,
+  };
+  while (Buffer.byteLength(JSON.stringify(out), "utf8") > 1900 && (out.counterexample_warnings as string[]).length > 1) (out.counterexample_warnings as string[]).pop();
+  return json(200, out);
+}
+
+const FIX_CMD = "bun packages/ingest/src/cli.ts --auto";
+function fixPathFor(res: OperationResult, ack?: string): { action: string; command?: string; files?: string[]; ack_token?: string; hint: string } | undefined {
+  const code = res.headers["X-Blueprint-Error"], blocked = res.headers["X-Blueprint-Blocked"];
+  if (!blocked && ![409, 412, 503].includes(res.status)) return undefined;
+  const ackPart = ack ? { ack_token: ack } : {};
+  if (blocked) return { action: "reverify_then_retry", command: FIX_CMD, files: [], hint: BLOCK_GUIDANCE[blocked.trim()] ?? "Fail-closed state; reverify the contract.", ...ackPart };
+  if (code === "SESSION_TAINT_ACK_REQUIRED") return { action: "resend_with_ack_token", hint: "Re-send with session_id and the ack_token returned by the call that tainted this session.", ...ackPart };
+  if (code === "FACT_INDEX_SKEW") return { action: "reingest_or_allow_stale", command: FIX_CMD, hint: "Re-ingest to resync the fact index, or retry with allow_stale:true for a degraded STALE answer.", ...ackPart };
+  if (code === "OVERRIDE_NONCE_REPLAYED") return { action: "mint_fresh_override", hint: "Sign a new override token with a unique nonce.", ...ackPart };
+  if (code === "AUDIT_SINK_UNAVAILABLE") return { action: "retry_later", hint: "Audit/nonce sink is down; retry once it is healthy. Never bypass.", ...ackPart };
+  if (code === "STALE_EPOCH" || code === "SNAPSHOT_FUTURE" || code === "SNAPSHOT_NODE_ADVANCED") return { action: "drop_snapshot_pin", hint: "Omit `snapshot`, or re-pin to _prefix.overlay_cursor from a fresh read.", ...ackPart };
+  return { action: "inspect_error", hint: `HTTP ${res.status} ${code ?? "fail-closed"}; see summary.`, ...ackPart };
+}
+
+/** Adds tier/gear/latency, ack_token + fix_path (in body text AND structuredContent), compact refit and handle pagination. */
+function postProcess(res: OperationResult, a: Args, t0: number): OperationResult {
+  const { gear, tier } = gearOf(a), ack = res.headers["X-Blueprint-Ack-Token"], fix = fixPathFor(res, ack);
+  const suffix = [ack ? `ACK_REQUIRED: ack_token=${ack} (send as ack_token with the same session_id on your next call)` : "", fix ? `FIX_PATH: ${JSON.stringify(fix)}` : ""].filter(Boolean).join("\n");
+  const off = typeof a.handle_offset === "number" ? a.handle_offset : 0;
+  let out = res;
+  if (res.env && (suffix || a.compact === true || off > 0)) {
+    const env = suffix ? { ...res.env, summary: `${suffix}\n${clipUtf8(res.env.summary, 2040 - Buffer.byteLength(suffix, "utf8")).text}` } : res.env;
+    const fit = fitEnvelope(env, { maxTotalBytes: a.compact === true ? 2048 : 8192, offset: off });
+    out = { ...res, body: fit.json, meta: { ...res.meta, ...fit.ledger } };
+  }
+  out.meta = { ...out.meta, execution_tier: tier, gear, latency_ms: Math.max(0, Math.round(performance.now() - t0)), ...(fix ? { fix_path: fix } : {}), ...(ack ? { ack_token: ack, ack_instructions: "Pass this ack_token with the same session_id on your next call to acknowledge the session taint." } : {}) };
+  return out;
+}
+
+async function runToolInner(deps: QueryPlaneDeps, name: string, rawArgs: unknown, ctx: RequestContext): Promise<OperationResult> {
   const args = asArgs(rawArgs ?? {});
   if (!args) return errorResult(deps, 400, "INVALID_ARGUMENT", "arguments must be an object");
   if (args.session_id !== undefined && typeof args.session_id !== "string") return errorResult(deps, 400, "INVALID_ARGUMENT", "session_id must be a string");
   if (args.ack_token !== undefined && typeof args.ack_token !== "string") return errorResult(deps, 400, "INVALID_ARGUMENT", "ack_token must be a string");
   const rawSid = ctx.session_id ?? (typeof args.session_id === "string" ? args.session_id : undefined);
   if (rawSid !== undefined && !IDENT.test(rawSid)) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid session_id");
-  const reqCtx: RequestContext = { method: ctx.method ?? "MCP", path: ctx.path ?? "/mcp", session_id: rawSid, ack_token: ctx.ack_token ?? (typeof args.ack_token === "string" ? args.ack_token : undefined) };
-  const props = MCP_TOOLS.find((t) => t.name === name)?.inputSchema.properties;
+  const props = MCP_TOOLS.find((t) => t.name === name)?.inputSchema.properties as Record<string, unknown> | undefined;
   const unknownArg = props ? Object.keys(args).find((k) => !Object.hasOwn(props, k)) : undefined;
   if (unknownArg !== undefined) return errorResult(deps, 400, "INVALID_ARGUMENT", `unknown argument ${safeId(unknownArg)}`);
+  for (const k of ["compact", "allow_stale", "include_lexical"]) if (args[k] !== undefined && typeof args[k] !== "boolean") return errorResult(deps, 400, "INVALID_ARGUMENT", `${k} must be boolean`);
+  if ((args.tier !== undefined && !TIERS.includes(args.tier as string)) || (args.gear !== undefined && !GEARS.includes(args.gear as string))) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid tier/gear");
+  if ((args.handle_offset !== undefined && (!Number.isSafeInteger(args.handle_offset) || (args.handle_offset as number) < 0)) || (args.offset_bytes !== undefined && (!Number.isSafeInteger(args.offset_bytes) || (args.offset_bytes as number) < 0)) || (args.max_bytes !== undefined && (!Number.isSafeInteger(args.max_bytes) || (args.max_bytes as number) < 1 || (args.max_bytes as number) > 16384)) || (args.section !== undefined && !SECTIONS.includes(args.section as string))) return errorResult(deps, 400, "INVALID_ARGUMENT", "invalid paging argument");
+  const reqCtx: RequestContext = { method: ctx.method ?? "MCP", path: ctx.path ?? "/mcp", session_id: rawSid === undefined ? undefined : ctx.caller ? `${ctx.caller}.${rawSid}` : rawSid, ack_token: ctx.ack_token ?? (typeof args.ack_token === "string" ? args.ack_token : undefined), allow_stale: args.allow_stale === true, tier: gearOf(args).tier };
   try {
     if (name === "bp_get_contract") return await opGetContract(deps, args, reqCtx);
     if (name === "bp_search_contracts") return await opSearch(deps, args, reqCtx);
     if (name === "bp_blast_radius") return await opBlastRadius(deps, args, reqCtx);
     if (name === "bp_get_handle") return await opGetHandle(deps, args, reqCtx);
+    if (name === "bp_read_span") return await opReadSpan(deps, args);
+    if (name === "bp_test_impact") return await opTestImpact(deps, args);
+    if (name === "bp_verify_receipt") return await opVerifyReceipt(deps, args);
+    if (name === "bp_check_merge") return await opCheckMerge(deps, args, reqCtx);
+    if (name === "bp_plan_change") return await opPlanChange(deps, args, reqCtx);
     return await errorResult(deps, 400, "UNKNOWN_TOOL", `unknown tool ${safeId(name)}`);
   } catch (e) {
-    if (e instanceof FactIndexSkewError) return errorResult(deps, 503, "FACT_INDEX_SKEW", e.message);
+    if (e instanceof FactIndexSkewError) return reqCtx.allow_stale ? degradedStale(e.message, e.lag, await deps.retriever.overlay.getCursor()) : errorResult(deps, 503, "FACT_INDEX_SKEW", e.message);
     return errorResult(deps, 500, "INTERNAL", "unexpected error; failing closed");
   }
+}
+
+export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unknown, ctx: RequestContext = {}): Promise<OperationResult> {
+  const t0 = performance.now();
+  return postProcess(await runToolInner(deps, name, rawArgs, ctx), asArgs(rawArgs ?? {}) ?? {}, t0);
 }
 
 const SNAPSHOT_SCHEMA = { type: "object", properties: { overlay_epoch_uuid: { type: "string" }, logical_seq: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } }, required: ["overlay_epoch_uuid", "logical_seq"], additionalProperties: false } as const;
 const OVERRIDE_SCHEMA = { type: "object", properties: { actor_id: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,64}$" }, reason_code: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,64}$" }, expires_at_ms: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, token: { type: "string" } }, required: ["actor_id", "reason_code", "expires_at_ms"], additionalProperties: false } as const;
 
+const COMMON_IN = { session_id: { type: "string" }, ack_token: { type: "string" }, tier: { type: "string", enum: TIERS }, gear: { type: "string", enum: GEARS }, compact: { type: "boolean" }, allow_stale: { type: "boolean" } } as const;
+const OUT_META = { execution_tier: { type: "string" }, gear: { type: "string" }, latency_ms: { type: "number" }, fix_path: { type: "object" }, ack_token: { type: "string" }, ack_instructions: { type: "string" }, degraded: { type: "boolean" }, trust_verdict: { type: "string" }, stale_reason: { type: "string" }, watermark_lag: { type: ["number", "null"] }, lossy_compression: { type: "boolean" }, omitted_invariants_count: { type: "integer" }, must_read_spans: { type: "array" }, handles_truncated: { type: "boolean" }, total_handles: { type: "integer" }, next_offset: { type: ["integer", "null"] }, lexical_candidates: { type: "array" }, warnings: { type: "array" } } as const;
+const ENV_OUT = { _prefix: { type: "object" }, summary: { type: "string" }, handles: { type: "object" } } as const;
+const PAGE_IN = { handle_offset: { type: "integer", minimum: 0 }, offset_bytes: { type: "integer", minimum: 0 }, max_bytes: { type: "integer", minimum: 1, maximum: 16384 }, section: { type: "string", enum: SECTIONS } } as const;
+const tool = <N extends string>(name: N, description: string, props: Record<string, unknown>, required: string[], out: Record<string, unknown> = ENV_OUT) =>
+  Object.freeze({ name, description, inputSchema: { type: "object", properties: { ...props, ...COMMON_IN }, required, additionalProperties: false }, outputSchema: { type: "object", properties: { ...out, ...OUT_META }, additionalProperties: true } });
+
 export const MCP_TOOLS = Object.freeze([
-  Object.freeze({ name: "bp_get_contract", description: "Fetch a code contract by ID. Unverified or withdrawn contracts fail closed; overrides never apply to permanently withdrawn contracts.", inputSchema: { type: "object", properties: { node_id: { type: "string" }, snapshot: SNAPSHOT_SCHEMA, override: OVERRIDE_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["node_id"], additionalProperties: false } }),
-  Object.freeze({ name: "bp_search_contracts", description: "Hybrid keyword, exact-identifier, and code-link search; confirmed links always rank ahead of inferred matches.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 50 }, snapshot: SNAPSHOT_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["query"], additionalProperties: false } }),
-  Object.freeze({ name: "bp_blast_radius", description: "Reverse-transitive change impact using verified code links only; text-only keyword matches are never traversed.", inputSchema: { type: "object", properties: { node_id: { type: "string" }, max_depth: { type: "integer", minimum: 1, maximum: 8 }, snapshot: SNAPSHOT_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["node_id"], additionalProperties: false } }),
-  Object.freeze({ name: "bp_get_handle", description: "Resolve a bp://handle/contract/<id> handle to its contract.", inputSchema: { type: "object", properties: { handle: { type: "string" }, snapshot: SNAPSHOT_SCHEMA, override: OVERRIDE_SCHEMA, session_id: { type: "string" }, ack_token: { type: "string" } }, required: ["handle"], additionalProperties: false } }),
+  tool("bp_get_contract", "Fetch a code contract by ID. Unverified or withdrawn contracts fail closed; overrides never apply to permanently withdrawn contracts.", { node_id: { type: "string" }, snapshot: SNAPSHOT_SCHEMA, override: OVERRIDE_SCHEMA, ...PAGE_IN }, ["node_id"]),
+  tool("bp_search_contracts", "Hybrid exact-id, keyword, vector and code-link search; confirmed links get a bounded bonus, never an unconditional lead.", { query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 50 }, query_vector: { type: "array", items: { type: "number" } }, snapshot: SNAPSHOT_SCHEMA, handle_offset: PAGE_IN.handle_offset }, ["query"]),
+  tool("bp_blast_radius", "Reverse-transitive change impact using verified code links only; text-only keyword matches are never traversed (opt in with include_lexical for labeled, unverified candidates).", { node_id: { type: "string" }, max_depth: { type: "integer", minimum: 1, maximum: 8 }, include_lexical: { type: "boolean" }, snapshot: SNAPSHOT_SCHEMA, handle_offset: PAGE_IN.handle_offset }, ["node_id"]),
+  tool("bp_get_handle", "Resolve a bp://handle/contract/<id> handle to its contract; supports section/offset_bytes/max_bytes paging.", { handle: { type: "string" }, snapshot: SNAPSHOT_SCHEMA, override: OVERRIDE_SCHEMA, ...PAGE_IN }, ["handle"]),
+  tool("bp_read_span", "Read a repo-confined, redacted source span (max 200 lines / 16 KiB, paginated).", { path: { type: "string" }, start_line: { type: "integer", minimum: 1 }, end_line: { type: "integer", minimum: 1 } }, ["path"], { path: { type: "string" }, start_line: { type: "integer" }, end_line: { type: "integer" }, next_start_line: { type: ["integer", "null"] }, text: { type: "string" } }),
+  tool("bp_test_impact", "Deterministic affected-test selection for changed files (read-only).", { changed_files: { type: "array", items: { type: "string" } } }, ["changed_files"], { selected_tests: { type: "array" }, full_suite_required: { type: "boolean" } }),
+  tool("bp_verify_receipt", "Evaluate a receipt state against the receipt truth table (read-only).", { state: { type: "string" }, context: { type: "string" }, isolation_tier: { type: "string" } }, ["state"], { receipt_action: { type: "string" }, read_contract_action: { type: "string" } }),
+  tool("bp_check_merge", "Read-only freshness/hold/taint check across node_ids; fast_inner results are never merge-certifying.", { node_ids: { type: "array", items: { type: "string" } } }, ["node_ids"], { mergeable: { type: "boolean" }, merge_certified: { type: "boolean" }, blocking: { type: "array" } }),
+  tool("bp_plan_change", "Plan a change: cross-boundary blast radius, minimum invariants, smallest test set and concrete counterexample warnings in <2 KB.", { targets: { type: "array", items: { type: "string" } } }, ["targets"], { first_screen: { type: "string" }, blast_radius: { type: "object" }, min_invariants: { type: "array" }, smallest_test_set: { type: "object" }, counterexample_warnings: { type: "array" } }),
 ] as const);
+export const TOOL_DEFS = MCP_TOOLS;
+export const TOOL_NAMES = MCP_TOOLS.map((t) => t.name);
+export type ToolName = (typeof MCP_TOOLS)[number]["name"];
 
-export const MCP_TOOLS_SHA256 = sha256Hex(canonicalJson(MCP_TOOLS));
-export const verifyMcpToolsPin = (expectedSha = MCP_TOOLS_SHA256) => sha256Hex(canonicalJson(MCP_TOOLS)) === expectedSha;
+export const MCP_TOOLS_SHA256 = sha256Hex(canonicalJson(TOOL_DEFS)); // derived from canonical TOOL_DEFS: no manual hash to drift
+export const verifyMcpToolsPin = (expectedSha = MCP_TOOLS_SHA256) => sha256Hex(canonicalJson(TOOL_DEFS)) === expectedSha;
 
-export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
 export type SupportedMcpProtocolVersion = (typeof SUPPORTED_MCP_PROTOCOL_VERSIONS)[number];
 const SUPPORTED_MCP_SET: ReadonlySet<string> = new Set(SUPPORTED_MCP_PROTOCOL_VERSIONS);
 export function negotiateMcpProtocolVersion(requested: unknown): SupportedMcpProtocolVersion {
@@ -360,7 +527,17 @@ export function negotiateMcpProtocolVersion(requested: unknown): SupportedMcpPro
 
 export interface McpHttpResult { status: number; body: string; }
 const rpcError = (id: string | number | null, code: number, message: string, status = 200): McpHttpResult => ({ status, body: JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) });
-export const toolCallResult = (result: OperationResult) => ({ content: [{ type: "text" as const, text: result.body }], isError: result.status >= 400, _meta: { http_status: result.status, headers: result.headers, untrusted_data: true as const } });
+const rpcOk = (id: string | number | null, result: unknown): McpHttpResult => ({ status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result }) });
+export const toolCallResult = (result: OperationResult) => {
+  let base: Record<string, unknown> = {};
+  try { const p = JSON.parse(result.body) as unknown; if (p && typeof p === "object" && !Array.isArray(p)) base = p as Record<string, unknown>; } catch { /* body is plain text */ }
+  return { content: [{ type: "text" as const, text: result.body }], structuredContent: { ...base, ...(result.meta ?? {}) }, isError: result.status >= 400, _meta: { http_status: result.status, headers: result.headers, untrusted_data: true as const } };
+};
+const PROMPTS = [
+  { name: "impact-check", description: "Check the blast radius of changing a contract before editing.", arguments: [{ name: "node_id", required: true }] },
+  { name: "contract-audit", description: "Audit a contract's trust state, risks and drift before relying on it.", arguments: [{ name: "node_id", required: true }] },
+];
+const CONTRACT_URI = "bp://contract/";
 
 export async function handleMcpRequest(deps: QueryPlaneDeps, rawBody: string, ctx: RequestContext = {}): Promise<McpHttpResult> {
   if (Buffer.byteLength(rawBody, "utf8") > MCP_MAX_BODY_BYTES) return rpcError(null, -32600, "request too large", 413);
@@ -372,19 +549,33 @@ export async function handleMcpRequest(deps: QueryPlaneDeps, rawBody: string, ct
   if (hasId && typeof req.id === "string" && req.id.length > MAX_RPC_ID_LENGTH) return rpcError(null, -32600, "invalid request: id too long", 400);
   const id = hasId && (typeof req.id === "string" || typeof req.id === "number") ? req.id : null;
   if (!hasId) return { status: 202, body: "" };
+  const params = asArgs(req.params) ?? {}, callCtx = { ...ctx, method: "MCP", path: "/mcp" };
 
-  if (req.method === "initialize") {
-    const params = asArgs(req.params) ?? {};
-    return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion), capabilities: { tools: { listChanged: false } }, serverInfo: { name: "blueprint-engine-query-plane", version: "0.2.0", tools_sha256: MCP_TOOLS_SHA256 } } }) };
+  if (req.method === "initialize") return rpcOk(id, { protocolVersion: negotiateMcpProtocolVersion(params.protocolVersion), capabilities: { tools: { listChanged: false }, resources: {}, prompts: {} }, serverInfo: { name: "blueprint-engine-query-plane", version: "0.3.0", tools_sha256: MCP_TOOLS_SHA256 } });
+  if (req.method === "ping") return rpcOk(id, {});
+  if (req.method === "tools/list") return verifyMcpToolsPin() ? rpcOk(id, { tools: MCP_TOOLS, tools_sha256: MCP_TOOLS_SHA256 }) : rpcError(id, -32603, "MCP_TOOLS_PIN_MISMATCH", 500);
+  if (req.method === "resources/list") return rpcOk(id, { resources: (await (deps.listNodeIds?.() ?? Promise.resolve([] as string[]))).slice(0, 100).map((n) => ({ uri: `${CONTRACT_URI}${encodeURIComponent(n)}`, name: safeId(n), mimeType: "application/json" })) });
+  if (req.method === "resources/templates/list") return rpcOk(id, { resourceTemplates: [{ uriTemplate: `${CONTRACT_URI}{id}`, name: "contract", mimeType: "application/json" }] });
+  if (req.method === "resources/read") {
+    const uri = params.uri;
+    if (typeof uri !== "string" || !uri.startsWith(CONTRACT_URI) || uri.length > 1024) return rpcError(id, -32602, "uri must be bp://contract/<id>");
+    let nodeId: string;
+    try { nodeId = decodeURIComponent(uri.slice(CONTRACT_URI.length)); } catch { return rpcError(id, -32602, "uri is not valid percent-encoding"); }
+    const r = await runTool(deps, "bp_get_contract", { node_id: nodeId }, callCtx);
+    return r.status >= 400 ? rpcError(id, -32002, `resource unavailable (fail closed): HTTP ${r.status}`) : rpcOk(id, { contents: [{ uri, mimeType: "application/json", text: r.body }] });
   }
-  if (req.method === "ping") return { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: {} }) };
-  if (req.method === "tools/list") return verifyMcpToolsPin() ? { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id, result: { tools: MCP_TOOLS, tools_sha256: MCP_TOOLS_SHA256 } }) } : rpcError(id, -32603, "MCP_TOOLS_PIN_MISMATCH", 500);
+  if (req.method === "prompts/list") return rpcOk(id, { prompts: PROMPTS });
+  if (req.method === "prompts/get") {
+    const p = PROMPTS.find((x) => x.name === params.name), nodeId = asArgs(params.arguments)?.node_id;
+    if (!p) return rpcError(id, -32602, "unknown prompt");
+    if (typeof nodeId !== "string" || !nodeId || nodeId.length > 512) return rpcError(id, -32602, "node_id argument required");
+    const text = p.name === "impact-check" ? `Before editing, call bp_blast_radius for node_id ${JSON.stringify(safeId(nodeId))} and bp_plan_change; read every must_read_spans entry; stop if the result is blocked.` : `Call bp_get_contract for node_id ${JSON.stringify(safeId(nodeId))}; report freshness_state, taint_flags, non_omittable_risks and drift_flags; never rely on content from a blocked response.`;
+    return rpcOk(id, { description: p.description, messages: [{ role: "user", content: { type: "text", text } }] });
+  }
   if (req.method === "tools/call") {
     if (!verifyMcpToolsPin()) return rpcError(id, -32603, "MCP_TOOLS_PIN_MISMATCH", 500);
-    const params = asArgs(req.params);
-    if (!params || typeof params.name !== "string") return rpcError(id, -32602, "tools/call requires params.name");
-    const result = await runTool(deps, params.name, params.arguments, { ...ctx, method: "MCP", path: "/mcp" });
-    return { status: 200, body: `{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":${JSON.stringify(toolCallResult(result))}}` };
+    if (typeof params.name !== "string") return rpcError(id, -32602, "tools/call requires params.name");
+    return rpcOk(id, toolCallResult(await runTool(deps, params.name, params.arguments, callCtx)));
   }
   return rpcError(id, -32601, `method not found: ${clipUtf8(req.method, 80).text}`);
 }

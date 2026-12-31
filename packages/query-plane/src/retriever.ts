@@ -26,7 +26,7 @@ export const RRF_K = 60;
 const SEMANTIC_PRECISIONS: ReadonlySet<PrecisionTier> = new Set(["COMPILER_EXACT", "SCHEMA_VERIFIED", "RUNTIME_TRACE_VERIFIED"]);
 export const isSemanticEdge = (precision: PrecisionTier): boolean => SEMANTIC_PRECISIONS.has(precision);
 export const tokenize = (text: string): string[] => text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
-export class FactIndexSkewError extends Error { readonly code = "FACT_INDEX_SKEW" as const; }
+export class FactIndexSkewError extends Error { readonly code = "FACT_INDEX_SKEW" as const; constructor(msg: string, readonly lag: number | null = null) { super(msg); } }
 
 export function reciprocalRankFusion(lists: ReadonlyArray<ReadonlyArray<string>>, k = RRF_K): Map<string, number> {
   const fused = new Map<string, number>();
@@ -36,15 +36,15 @@ export function reciprocalRankFusion(lists: ReadonlyArray<ReadonlyArray<string>>
 
 export interface SearchHit { node_id: string; is_confirmed: boolean; state: TrustState; score: number; lexical_rank: number | null; graph_rank: number | null; node: OverlayNode; }
 export interface SearchResult { cursor: OverlayCursor; hits: SearchHit[]; excluded_fail_closed: number; excluded_after_pin: number; }
-export interface SearchOptions { limit?: number; pin?: OverlayCursor; }
+export interface SearchOptions { limit?: number; pin?: OverlayCursor; queryVector?: ReadonlyArray<number>; }
 export interface BlastDependent { node_id: string; hop: number; state: TrustState; is_confirmed: boolean; via_precision: PrecisionTier; }
-export interface BlastRadiusResult { cursor: OverlayCursor; dependents: BlastDependent[]; ignored_lexical_edges: number; excluded_after_pin: number; }
+export interface BlastRadiusResult { cursor: OverlayCursor; dependents: BlastDependent[]; ignored_lexical_edges: number; excluded_after_pin: number; lexical_candidates?: string[]; }
 export interface QueryRetrieverPort {
   readonly overlay: OverlayReaderAsync;
   resolveOverlayNode?(nodeId: string): Promise<OverlayNode | undefined>;
   getDocuments(nodeIds: ReadonlyArray<string>, opts?: { cursor?: OverlayCursor; liveSeq?: number }): Promise<Map<string, ContractDocument>>;
   search(query: string, opts?: SearchOptions): Promise<SearchResult | { ok: false; code: string; detail: string }>;
-  blastRadius(rootId: string, opts?: { maxDepth?: number; pin?: OverlayCursor }): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }>;
+  blastRadius(rootId: string, opts?: { maxDepth?: number; pin?: OverlayCursor; includeLexical?: boolean }): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }>;
 }
 
 const isSubSymbol = (id: string) => /^(?:sym|hdr|mod|seam):/.test(id);
@@ -162,14 +162,22 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     for (const n of neighbors) if (visibleFacts.has(n.node_id) && FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)) excludedIds.add(n.node_id);
     const graphIds = neighbors.filter((n) => visibleFacts.has(n.node_id) && !FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)).map((n) => n.node_id);
 
-    const fused = reciprocalRankFusion([lexIds, graphIds]);
+    const exactEligible = exactFacts.map((f) => f.logical_node_id).filter((id) => visibleFacts.has(id) && !FAIL_CLOSED_STATES.has(ovMap.get(id)!.state));
+    let vecIds: string[] = [];
+    if (opts.queryVector && opts.queryVector.length > 0) {
+      const vec = await this.factIndex.searchSemanticVector(opts.queryVector, budget);
+      const vSkew = await admit(await this.factIndex.getNodesByIds(vec.map((v) => v.logical_node_id).filter((id) => !ovMap.has(id))));
+      if (vSkew) return vSkew;
+      vecIds = vec.map((v) => v.logical_node_id).filter((id) => visibleFacts.has(id) && !FAIL_CLOSED_STATES.has(ovMap.get(id)!.state));
+    }
+    const fused = reciprocalRankFusion([exactEligible, lexIds, graphIds, vecIds]); // hybrid RRF: exact_id + lexical + graph + vector
     const rankOf = (ids: string[], id: string) => { const i = ids.indexOf(id); return i < 0 ? null : i + 1; };
     const candidates: RetrievalCandidate[] = [...fused.entries()].sort((a, b) => cmpCodeUnit(a[0], b[0])).map(([id, score]) => ({ id, is_confirmed: ovMap.get(id)!.is_confirmed, state: ovMap.get(id)!.state, score }));
     const hits: SearchHit[] = rankEligibleCandidates(candidates).slice(0, limit).map((c) => ({ node_id: c.id, is_confirmed: c.is_confirmed, state: c.state, score: c.score, lexical_rank: rankOf(lexIds, c.id), graph_rank: rankOf(graphIds, c.id), node: ovMap.get(c.id)! }));
     return { cursor: snap.cursor, hits, excluded_fail_closed: excludedIds.size, excluded_after_pin: afterPin };
   }
 
-  async blastRadius(rootId: string, opts: { maxDepth?: number; pin?: OverlayCursor } = {}): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }> {
+  async blastRadius(rootId: string, opts: { maxDepth?: number; pin?: OverlayCursor; includeLexical?: boolean } = {}): Promise<BlastRadiusResult | { ok: false; code: string; detail: string }> {
     const snap = await resolveSnapshot(this.overlay, opts.pin);
     if (!snap.ok) return snap;
     const wm = await this.factIndex.verifyWatermark(snap.cursor, undefined, { maxOverlaySeq: snap.live_seq, repoSeqs: await this.overlay.getRepoMaxSeqs() });
@@ -177,7 +185,7 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     const [rootFact, rootOv] = await Promise.all([this.factIndex.getNode(rootId), this.resolveOverlayNode(rootId)]);
     if (!rootFact || !rootOv) return { ok: false, code: "FACT_INDEX_SKEW", detail: `root ${rootId} missing from ${!rootFact ? "fact_index" : "overlay"}` };
     if (rootOv.dep_closure_sha !== rootFact.dep_closure_sha) return { ok: false, code: "FACT_INDEX_SKEW", detail: `dep_closure_sha mismatch for ${rootId}` };
-    const raw = await this.factIndex.semanticBlastRadiusDetailed(rootId, opts.maxDepth ?? 3);
+    const raw = await this.factIndex.semanticBlastRadiusDetailed(rootId, opts.maxDepth ?? 3, { includeLexical: opts.includeLexical === true });
     const ovMap = await this.overlay.getNodesBatch(raw.dependents.map((d) => d.node_id));
     const repoOvMap = await this.overlay.getNodesBatch([...new Set([...ovMap.values()].filter((n) => isSubSymbol(n.logical_node_id)).map((n) => `repo:${n.repo_id}`))]);
     const dependents: BlastDependent[] = [];
@@ -190,6 +198,6 @@ export class PgQueryRetriever implements QueryRetrieverPort {
       dependents.push({ node_id: d.node_id, hop: d.hop, state: ov.state, is_confirmed: ov.is_confirmed, via_precision: d.via_precision });
     }
     dependents.sort((a, b) => a.hop - b.hop || cmpCodeUnit(a.node_id, b.node_id));
-    return { cursor: snap.cursor, dependents, ignored_lexical_edges: raw.ignored_lexical_edges, excluded_after_pin: afterPin };
+    return { cursor: snap.cursor, dependents, ignored_lexical_edges: raw.ignored_lexical_edges, excluded_after_pin: afterPin, ...(opts.includeLexical === true ? { lexical_candidates: raw.lexical_candidates.map((l) => l.node_id).sort(cmpCodeUnit) } : {}) };
   }
 }
