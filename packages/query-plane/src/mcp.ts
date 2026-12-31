@@ -7,6 +7,10 @@ import { canonicalJson, sanitizeUntrustedText, sha256Hex, stripControlAndBidi } 
 import { evaluateIsolationGate, evaluateNonPassReceipt, getReadContractAction } from "../../shared/src/receipt-policy.ts";
 import { scrubLiteral } from "../../shared/src/redact.ts";
 import { evaluateReadContract, fitEnvelope, formatVisceralRiskSummary, validateEnvelopeJson, type CanonicalEnvelope, type OverrideAuthorization } from "./envelope.ts";
+import { formatCheckRolloutMcpResult, rolloutFromSpecs } from "../../forge/truth1-static/boundary-compat.ts";
+import { evaluateContractPacks, formatCheckPacksMcpResult } from "../../forge/truth1-static/contract-packs.ts";
+import { handleBrief, handleCheckRun, handleGetRun, handleStartRun } from "../../run/src/index.ts";
+import { STAGES, type Stage } from "../../run/src/manifest.ts";
 import { FactIndexSkewError, resolveSnapshot, type ContractDocument, type QueryRetrieverPort } from "./retriever.ts";
 
 export interface OverrideAuditEvent { kind: "GRANTED" | "REJECTED"; node_id: string; state: TrustState; actor_id: string; reason_code: string; expires_at_ms: number; nonce?: string; key_id?: string; at_ms: number; }
@@ -487,6 +491,57 @@ function postProcess(res: OperationResult, a: Args, t0: number): OperationResult
   return out;
 }
 
+/** Thin fail-closed run/pack/rollout tools. `repoRoot` comes ONLY from deps (never args); thrown messages are redacted+clipped (no stacks). */
+const MAX_PACK_FILES = 64, MAX_PACK_BYTES = 256 * 1024;
+const optStrs = (v: unknown, max: number) => v === undefined || (Array.isArray(v) && v.length <= max && v.every((x) => typeof x === "string" && x.length > 0 && x.length <= 512));
+async function opCheckRollout(deps: QueryPlaneDeps, args: Args): Promise<OperationResult> {
+  const sp = asArgs(args.specs);
+  if (!sp || Object.keys(sp).length === 0 || Object.keys(sp).length > 4) return errorResult(deps, 400, "INVALID_ARGUMENT", "specs must be a non-empty object with <=4 rollout pairs");
+  if (Buffer.byteLength(JSON.stringify(sp), "utf8") > 256 * 1024) return errorResult(deps, 400, "INVALID_ARGUMENT", "specs exceeds 256 KiB");
+  return json(200, formatCheckRolloutMcpResult(rolloutFromSpecs(sp)).structuredContent);
+}
+async function opCheckPacks(deps: QueryPlaneDeps, args: Args): Promise<OperationResult> {
+  const f = args.files;
+  if (!Array.isArray(f) || f.length < 1 || f.length > MAX_PACK_FILES) return errorResult(deps, 400, "INVALID_ARGUMENT", `files must be 1..${MAX_PACK_FILES} entries`);
+  let total = 0;
+  for (const x of f) {
+    const o = asArgs(x);
+    if (!o || Object.keys(o).some((k) => k !== "path" && k !== "text") || typeof o.path !== "string" || !o.path || o.path.length > 512 || typeof o.text !== "string") return errorResult(deps, 400, "INVALID_ARGUMENT", "files entries must be {path,text}");
+    total += Buffer.byteLength(o.text, "utf8");
+  }
+  if (total > MAX_PACK_BYTES) return errorResult(deps, 400, "INVALID_ARGUMENT", "files text exceeds 256 KiB");
+  if (!optStrs(args.packs, 16)) return errorResult(deps, 400, "INVALID_ARGUMENT", "packs must be string[] (<=16)");
+  try { return json(200, formatCheckPacksMcpResult(evaluateContractPacks(f as { path: string; text: string }[], args.packs as string[] | undefined)).structuredContent); }
+  catch { return errorResult(deps, 400, "INVALID_ARGUMENT", "unknown contract pack"); }
+}
+const RUN_NOT_FOUND = /RUN_NOT_FOUND/;
+async function opRun(deps: QueryPlaneDeps, name: string, args: Args): Promise<OperationResult> {
+  if (!deps.repoRoot) return errorResult(deps, 503, "REPO_ROOT_UNCONFIGURED", `${name} needs deps.repoRoot`);
+  const repoRoot = deps.repoRoot, bad = (d: string) => errorResult(deps, 400, "INVALID_ARGUMENT", d);
+  const hasId = typeof args.id === "string" && args.id.length > 0 && args.id.length <= 64;
+  if (name === "bp_start_run" || name === "bp_brief") {
+    if (typeof args.goal !== "string" || !args.goal || args.goal.length > 2000) return bad("goal must be a non-empty string (<=2000 chars)");
+    if (!optStrs(args.files, 200)) return bad("files must be string[] (<=200)");
+  }
+  if (name === "bp_start_run" && args.id !== undefined && !hasId) return bad("invalid id");
+  if (name !== "bp_start_run" && name !== "bp_brief" && !hasId) return bad("id must be a non-empty string (<=64 chars)");
+  if (name === "bp_check_run" && args.stage !== undefined && !(STAGES as readonly unknown[]).includes(args.stage)) return bad("invalid stage");
+  try {
+    const files = args.files as string[] | undefined, id = args.id as string;
+    if (name === "bp_start_run") return json(200, handleStartRun({ repoRoot, goal: args.goal as string, files, ...(hasId ? { id } : {}) }));
+    if (name === "bp_brief") return json(200, handleBrief({ repoRoot, goal: args.goal as string, files }));
+    if (name === "bp_get_run") return json(200, handleGetRun({ repoRoot, id }));
+    const r = handleCheckRun({ repoRoot, id, stage: args.stage as Stage | undefined });
+    return json(r.ok ? 200 : 409, r); // 409 => MCP isError:true while structuredContent keeps full failures
+  } catch (e) {
+    const m = e instanceof Error ? e.message : "";
+    if (RUN_NOT_FOUND.test(m)) return errorResult(deps, 404, "RUN_NOT_FOUND", "no such run");
+    if (m.startsWith("RECEIPT_KEY_MISSING")) return errorResult(deps, 503, "RECEIPT_KEY_UNCONFIGURED", "server BP_RECEIPT_KEY is not set; failing closed");
+    if (/^(?:INVALID_|BAD_)|_INVALID\b/.test(m)) return errorResult(deps, 400, "INVALID_RUN_ARGUMENT", "invalid run argument");
+    return errorResult(deps, 500, "RUN_ERROR", "run operation failed"); // never echo raw messages / filesystem paths
+  }
+}
+
 async function runToolInner(deps: QueryPlaneDeps, name: string, rawArgs: unknown, ctx: RequestContext): Promise<OperationResult> {
   const args = asArgs(rawArgs ?? {});
   if (!args) return errorResult(deps, 400, "INVALID_ARGUMENT", "arguments must be an object");
@@ -511,6 +566,9 @@ async function runToolInner(deps: QueryPlaneDeps, name: string, rawArgs: unknown
     if (name === "bp_verify_receipt") return await opVerifyReceipt(deps, args);
     if (name === "bp_check_merge") return await opCheckMerge(deps, args, reqCtx);
     if (name === "bp_plan_change") return await opPlanChange(deps, args, reqCtx);
+    if (name === "bp_check_rollout") return await opCheckRollout(deps, args);
+    if (name === "bp_check_packs") return await opCheckPacks(deps, args);
+    if (name === "bp_start_run" || name === "bp_check_run" || name === "bp_get_run" || name === "bp_brief") return await opRun(deps, name, args);
     return await errorResult(deps, 400, "UNKNOWN_TOOL", `unknown tool ${safeId(name)}`);
   } catch (e) {
     if (e instanceof FactIndexSkewError) return reqCtx.allow_stale ? degradedStale(e.message, e.lag, await deps.retriever.overlay.getCursor()) : errorResult(deps, 503, "FACT_INDEX_SKEW", e.message);
@@ -544,6 +602,12 @@ export const MCP_TOOLS = Object.freeze([
   tool("bp_verify_receipt", "Evaluate a receipt state against the receipt truth table (read-only).", { state: { type: "string" }, context: { type: "string" }, isolation_tier: { type: "string" } }, ["state"], { receipt_action: { type: "string" }, read_contract_action: { type: "string" } }),
   tool("bp_check_merge", "Read-only freshness/hold/taint check across node_ids; fast_inner results are never merge-certifying.", { node_ids: { type: "array", items: { type: "string" } } }, ["node_ids"], { mergeable: { type: "boolean" }, merge_certified: { type: "boolean" }, blocking: { type: "array" } }),
   tool("bp_plan_change", "Plan a change: cross-boundary blast radius, minimum invariants, smallest test set and concrete counterexample warnings in <2 KB.", { targets: { type: "array", items: { type: "string" } } }, ["targets"], { first_screen: { type: "string" }, blast_radius: { type: "object" }, min_invariants: { type: "array" }, smallest_test_set: { type: "object" }, counterexample_warnings: { type: "array" } }),
+  tool("bp_check_rollout", "Stateless rollout-choreography check from boundary specs (pNew_cLive/pLive_cNew/dbNew_appLive/dbLive_appNew, each {old,new,consumer}); malformed input fails closed.", { specs: { type: "object" } }, ["specs"], { _prefix: { type: "string" }, verdict: { type: "string" }, witnesses: { type: "array" } }),
+  tool("bp_check_packs", "Stateless version-pinned contract-pack check over <=64 files / 256 KiB.", { files: { type: "array", items: { type: "object", properties: { path: { type: "string" }, text: { type: "string" } }, required: ["path", "text"], additionalProperties: false } }, packs: { type: "array", items: { type: "string" } } }, ["files"], { _prefix: { type: "string" }, ok: { type: "boolean" }, findings: { type: "array" } }),
+  tool("bp_start_run", "Start a blueprint run manifest (repo fixed by server config; 503 if unconfigured).", { goal: { type: "string" }, files: { type: "array", items: { type: "string" } }, id: { type: "string" } }, ["goal"], { id: { type: "string" }, risk_tier: { type: "string" }, stage: { type: "string" }, required_cells: { type: "array" } }),
+  tool("bp_check_run", "Check a run at a stage; 409 with structured failures when not ok.", { id: { type: "string" }, stage: { type: "string", enum: [...STAGES] } }, ["id"], { ok: { type: "boolean" }, stage: { type: "string" }, failures: { type: "array" } }),
+  tool("bp_get_run", "Read a run manifest summary (404 if missing).", { id: { type: "string" } }, ["id"], { id: { type: "string" }, goal: { type: "string" }, risk_tier: { type: "string" }, stage: { type: "string" } }),
+  tool("bp_brief", "Pre-work brief: risk tier, adaptive profiles/cells, stack packs and scars.", { goal: { type: "string" }, files: { type: "array", items: { type: "string" } } }, ["goal"], { risk_tier: { type: "string" }, profiles: { type: "array" }, cells: { type: "array" }, packs: { type: "array" }, scars: { type: "array" } }),
 ] as const);
 export const TOOL_DEFS = MCP_TOOLS;
 export const TOOL_NAMES = MCP_TOOLS.map((t) => t.name);

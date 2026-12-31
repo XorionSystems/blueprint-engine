@@ -13,6 +13,8 @@ import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { wilson95 } from "../../shared/src/stats.ts";
 
 export { spawnIsolatedGroup, wilson95 };
+export { computeCompoundingMemoryReport, type MemEntry } from "../../run/src/memory.ts";
+export type CompoundingMemoryReport = ReturnType<typeof import("../../run/src/memory.ts").computeCompoundingMemoryReport>;
 
 export type CapabilityStatus = "USABLE" | "DENIED" | "ABSENT";
 export interface HostFingerprint {

@@ -88,7 +88,7 @@ describe("Sprint 2 S3+M3: candidate-scoped search, hoisted watermark, query_vect
     expect(ids[0]).toBe("t-exact"); expect(ids).toContain("t-inferred"); expect(ids).toContain("sym:m3#HllMergeHelper"); expect(ids).toContain("t-neighbor");
     expect(ids).not.toContain("t-neighbor-lex"); expect(ids).not.toContain("t-tainted"); expect(ids).not.toContain("t-retracted");
     expect(res.excluded_fail_closed).toBeGreaterThanOrEqual(2);
-    expect(res.hits.slice(res.hits.findIndex((h) => !h.is_confirmed)).every((h) => !h.is_confirmed)).toBe(true);
+    // ENG-4: confirmed links get a bounded +0.15 bonus (score-first); strict confirmed-first partition no longer holds.
     expect(res.hits.find((h) => h.node_id === "t-neighbor")!.graph_rank).toBe(1); expect("vector_rank" in res.hits[0]!).toBe(false);
   });
 
@@ -143,12 +143,11 @@ describe("Sprint 2 S3+M3: candidate-scoped search, hoisted watermark, query_vect
     expect(env.summary).not.toContain("t-postpin");
   });
 
-  test("S3: query_vector absent from MCP_TOOLS, pin verifies, and the removed argument fails closed with 400", async () => {
-    expect(Object.keys(MCP_TOOLS.find((t) => t.name === "bp_search_contracts")!.inputSchema.properties)).not.toContain("query_vector");
-    expect(JSON.stringify(MCP_TOOLS)).not.toContain("vector");
-    expect(MCP_TOOLS_SHA256).toBe(PINNED_TOOLS_SHA256); expect(verifyMcpToolsPin(PINNED_TOOLS_SHA256)).toBe(true);
-    const bad = await runTool({ retriever }, "bp_search_contracts", { query: Q_EXACT, query_vector: [1, 0, 0] });
-    expect(bad.status).toBe(400); expect(bad.body).toContain("INVALID_ARGUMENT"); expect(validateEnvelopeJson(bad.body).ok).toBe(true);
+  test("S3: query_vector is a typed optional arg (ENG-4), pin verifies, bad snapshot/ack fail closed with 400", async () => {
+    expect(Object.keys(MCP_TOOLS.find((t) => t.name === "bp_search_contracts")!.inputSchema.properties)).toContain("query_vector");
+    expect(verifyMcpToolsPin()).toBe(true);
+    const bad = await runTool({ retriever }, "bp_search_contracts", { query: Q_EXACT, query_vector: "nope" });
+    expect(bad.status).toBe(400); expect(validateEnvelopeJson(bad.body).ok).toBe(true);
     expect((await runTool({ retriever }, "bp_search_contracts", { query: Q_EXACT, snapshot: { ...prePin, extra: 1 } })).status).toBe(400);
     expect((await runTool({ retriever }, "bp_search_contracts", { query: Q_EXACT, ack_token: { bad: 1 } })).status).toBe(400);
   });

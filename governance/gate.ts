@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { checkVocabDrift } from "./check-vocab-drift.ts";
 
 export interface RatchetConfig {
   complexity_budget: { max_product_loc: number; max_runtime_dependencies: number; max_total_sql_tables: number; max_instruction_bytes: number };
@@ -166,7 +167,7 @@ export function checkGlobalRegexStateLint(root: string): string[] {
 }
 
 const LAYER_RANK: Readonly<Record<string, number>> = {
-  "packages/shared": 0, "packages/forge": 1, "packages/overlay": 2, "packages/fact-index": 2, "packages/tenancy": 2,
+  "packages/shared": 0, "packages/forge": 1, "packages/run": 1, "packages/overlay": 2, "packages/fact-index": 2, "packages/tenancy": 2,
   "packages/grounding": 3, "packages/query-plane": 3,
   "packages/governance": 4, "packages/ingest": 4,
 };
@@ -283,6 +284,7 @@ export function runGate(
   fails.push(...checkMigrationsIntegrity(root, trustedBase, ratchet.migrations_head));
   fails.push(...checkArchitectureDag(root));
   fails.push(...checkGlobalRegexStateLint(root));
+  if (existsSync(join(trustedBase, "schemas/vocab.json"))) fails.push(...checkVocabDrift(root, trustedBase)); // registry in trusted base => subject must keep it (deletion fails closed)
   const comp = checkComplexityBudget(root, ratchet.complexity_budget);
   fails.push(...comp.errs);
   const { productLoc, runtimeDeps, totalSqlTables, instructionBytes } = comp;

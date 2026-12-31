@@ -19,7 +19,23 @@ export const DEFAULT_MAX_GRAPH_EDGES = 40_000;
 export type SymbolNodeKind = "cpp_record" | "cpp_function" | "cpp_header" | "ts_function" | "ts_class" | "ts_module" | "go_function" | "go_type" | "py_class" | "py_function" | "rust_type" | "rust_function" | "jvm_type" | "jvm_function" | "dotnet_type" | "dotnet_function" | "swift_type" | "swift_function" | "ruby_type" | "ruby_function" | "php_type" | "php_function" | "shell_function" | "sql_object" | "hcl_block" | "poly_type" | "poly_function" | "file_module" | "seam" | "scip_symbol" | "db_table" | "db_column" | "db_migration" | "boundary" | "db_constraint";
 export type GraphEdgeKind = "CONTAINS" | "INCLUDES" | "IMPORTS" | "CALLS" | "EXPOSES_SEAM" | "DEFINES" | "REFERENCES" | "HAS_COLUMN" | "REFERENCES_FK" | "IMPLEMENTS_SEAM" | "CONSUMES_BOUNDARY" | "HAS_CONSTRAINT";
 
-export interface ExtractedSymbolNode { logical_node_id: string; file_path: string; symbol_name: string; kind: SymbolNodeKind; line: number | null; precision_tier: PrecisionTier; summary_text: string; }
+export type SymbolLanguage = "cpp" | "ts" | "go" | "py" | "rust" | "jvm" | "dotnet" | "swift" | "ruby" | "php" | "shell" | "sql" | "hcl" | "poly" | "generic";
+export type CanonicalSymbolKind = "function" | "type" | "class" | "record" | "header" | "module" | "object" | "block" | "file" | "seam" | "symbol" | "table" | "column" | "migration" | "boundary" | "constraint";
+export interface ExtractedSymbolNode { logical_node_id: string; file_path: string; symbol_name: string; kind: SymbolNodeKind; line: number | null; precision_tier: PrecisionTier; summary_text: string; language?: SymbolLanguage; symbol_kind?: CanonicalSymbolKind; }
+const DECOMPOSE: Readonly<Record<SymbolNodeKind, readonly [SymbolLanguage, CanonicalSymbolKind]>> = {
+  cpp_record: ["cpp", "record"], cpp_function: ["cpp", "function"], cpp_header: ["cpp", "header"], ts_function: ["ts", "function"], ts_class: ["ts", "class"], ts_module: ["ts", "module"],
+  go_function: ["go", "function"], go_type: ["go", "type"], py_class: ["py", "class"], py_function: ["py", "function"], rust_type: ["rust", "type"], rust_function: ["rust", "function"],
+  jvm_type: ["jvm", "type"], jvm_function: ["jvm", "function"], dotnet_type: ["dotnet", "type"], dotnet_function: ["dotnet", "function"], swift_type: ["swift", "type"], swift_function: ["swift", "function"],
+  ruby_type: ["ruby", "type"], ruby_function: ["ruby", "function"], php_type: ["php", "type"], php_function: ["php", "function"], shell_function: ["shell", "function"], sql_object: ["sql", "object"],
+  hcl_block: ["hcl", "block"], poly_type: ["poly", "type"], poly_function: ["poly", "function"], file_module: ["generic", "file"], seam: ["generic", "seam"], scip_symbol: ["generic", "symbol"],
+  db_table: ["sql", "table"], db_column: ["sql", "column"], db_migration: ["sql", "migration"], boundary: ["generic", "boundary"], db_constraint: ["sql", "constraint"],
+};
+/** Orthogonal (language, symbol_kind) for every SymbolNodeKind; unknown kinds throw (never swallowed). */
+export function decomposeSymbolKind(kind: SymbolNodeKind): { language: SymbolLanguage; symbol_kind: CanonicalSymbolKind } {
+  const d = Object.hasOwn(DECOMPOSE, kind) ? DECOMPOSE[kind] : undefined;
+  if (!d) throw new Error(`UNKNOWN_SYMBOL_KIND: ${String(kind).slice(0, 40)}`);
+  return { language: d[0], symbol_kind: d[1] };
+}
 export interface ExtractedGraphEdge { from_node_id: string; to_node_id: string; edge_kind: GraphEdgeKind; precision_tier: PrecisionTier; }
 export interface CodeGraphExtraction { nodes: ExtractedSymbolNode[]; edges: ExtractedGraphEdge[]; truncated: boolean; graph_sha256: string; }
 export interface BuildCodeGraphOptions { maxGraphNodes?: number; maxGraphEdges?: number; boundaryMap?: RepoBoundaryMap | null; }
@@ -319,8 +335,8 @@ export function buildCodeGraph(repoRoot: string, repo: IngestedRepo, clangByFile
   }
 
   const allNodes = [...nodeMap.values()].sort((a, b) => cmpCodeUnit(a.logical_node_id, b.logical_node_id));
-  const nodes = allNodes.slice(0, maxNodes), keptIds = new Set<string>([repoNodeId, ...nodes.map((n) => n.logical_node_id)]);
+  const rawNodes = allNodes.slice(0, maxNodes), keptIds = new Set<string>([repoNodeId, ...rawNodes.map((n) => n.logical_node_id)]);
   const allEdges = [...edgeMap.values()].filter((e) => keptIds.has(e.from_node_id) && keptIds.has(e.to_node_id)).sort((a, b) => cmpCodeUnit(`${a.from_node_id}\0${a.to_node_id}\0${a.edge_kind}`, `${b.from_node_id}\0${b.to_node_id}\0${b.edge_kind}`));
   const edges = allEdges.slice(0, maxEdges), truncated = allNodes.length > maxNodes || droppedFileModules || allEdges.length > maxEdges;
-  return { nodes, edges, truncated, graph_sha256: sha256Hex(canonicalJson({ v: "bp-code-graph/1", nodes, edges, truncated })) };
+  return { nodes: rawNodes.map((n) => ({ ...n, ...decomposeSymbolKind(n.kind) })), edges, truncated, graph_sha256: sha256Hex(canonicalJson({ v: "bp-code-graph/1", nodes: rawNodes, edges, truncated })) }; // hash over raw nodes: language/symbol_kind are pure functions of kind
 }

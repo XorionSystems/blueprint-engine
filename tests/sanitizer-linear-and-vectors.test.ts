@@ -56,7 +56,7 @@ describe("M1/S5 linear trace redactor", () => {
     expect(scrubLiteral(["AS", "IA", "Q7XQ7XQ7XQ7XQ7XQ"].join("")).scrubbed).toBe(1);
     expect(scrubLiteral(tok("bp", "ci", BODY)).value).not.toContain(BODY);
     for (const [kind, body] of [["tok", "deadbeefcafebabe"], ["mcp", "abcdefghijklmnop"], ["tok", "abcdefab12345678"], ["git", "deadbeef0123456789"]]) {
-      expect(scrubLiteral(`x ${tok("bp", kind!, body!)} y`).value, body).toMatch(/^x (?:\[REDACTED\])+ y$/);
+      expect(scrubLiteral(`x ${tok("bp", kind!, body!)} y`).value, body).toMatch(/^x (?:\[REDACTED_SECRET\])+ y$/);
     }
   });
 

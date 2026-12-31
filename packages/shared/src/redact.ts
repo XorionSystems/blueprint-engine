@@ -34,7 +34,7 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, Kind]> = [
   [/\b(?:[Bb]asic|BASIC)[ \t]+(?=[A-Za-z0-9+/]*(?:[0-9+/=]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=])/g, "SECRET"],
   [/(?<![A-Za-z0-9])["']?(?:set-)?cookie["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\r\n]*)/gi, "SECRET"],
   // Bare provider prefixes: no `key=` needed. Digit lookahead keeps identifiers like hf_AutoModelForCausalLM / npm_config_registry_url intact.
-  [/(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|bp_(?:api|tok|git|mcp|ci|live|test)_[A-Za-z0-9_-]{12,}|(?:hf|npm|gsk|xai|exa)_(?=[\w-]{0,63}\d)[\w-]{16,}|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-]))/g, "SECRET"],
+  [/(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{20,}|whsec_[A-Za-z0-9+/=_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|(?:hf|npm|gsk|xai|exa)_(?=[\w-]{0,63}\d)[\w-]{16,}|hf_[A-Za-z0-9]{34}(?![A-Za-z0-9_-])|npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_-]))/g, "SECRET"],
   [/<\/?(?:tool_call|tool_use|tool_result|function_calls?|system)>|<\|(?:im_start|im_end|system|endoftext|assistant|user)\|>|\[\/?INST\]|<<\/?SYS>>/gi, "INJECTION"],
 ];
 // name[:=]value; explicit type annotations (`password: string`, `apiKey?: number`) and clean identifier calls (`getToken()`, `validateKey(x)`) are code, not secrets.

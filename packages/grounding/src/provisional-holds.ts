@@ -3,7 +3,9 @@ import type { SQL } from "bun";
 import { sha256Hex, canonicalJson } from "../../shared/src/canonical.ts";
 import { createPgPool } from "../../shared/src/pg-pool.ts";
 
-export type HoldState = "ACTIVE" | "ESCALATED_EXPIRED" | "RESOLVED_S1" | "DISMISSED";
+export type HoldState = "ACTIVE" | "RENEWED" | "ESCALATED_EXPIRED" | "RESOLVED_S1" | "DISMISSED";
+/** A hold that still blocks consumers: every non-terminal state (RENEWED must never fail open). */
+export const isLiveHold = (s: HoldState): boolean => s === "ACTIVE" || s === "RENEWED" || s === "ESCALATED_EXPIRED";
 export interface HoldAuditEntry { at_iso: string; action: "CREATE" | "ESCALATE" | "RENEW" | "DISMISS" | "RESOLVE_S1" | "COMPACT"; actor: string; detail: string; attested?: boolean; compacted_count?: number; audit_compacted_sha256?: string; }
 export interface PersistedHoldRecord {
   hold_id: string; claim_id: string; mode: "PAUSE_CONSUMERS" | "WARN_ONLY"; state: HoldState;
@@ -44,11 +46,11 @@ const parseAudit = (v: unknown): HoldAuditEntry[] => (!v ? [] : Array.isArray(v)
 const toIso = (v: Date | string) => (v instanceof Date ? v.toISOString() : new Date(v).toISOString());
 interface RawHoldRow { hold_id: string; claim_id: string; mode: "PAUSE_CONSUMERS" | "WARN_ONLY"; status: string; is_expired: boolean; expires_at: Date | string; resolved_by: string | null; resolved_at: Date | string | null; audit_json: unknown; }
 
-function mapHoldRow(r: RawHoldRow): PersistedHoldRecord {
-  const state: HoldState = r.status === "RESOLVED_S1" || r.status === "DISMISSED" || r.status === "ESCALATED_EXPIRED" ? r.status : r.is_expired ? "ESCALATED_EXPIRED" : "ACTIVE";
+export function mapHoldRow(r: RawHoldRow): PersistedHoldRecord {
+  const state: HoldState = r.status === "RESOLVED_S1" || r.status === "DISMISSED" || r.status === "ESCALATED_EXPIRED" ? r.status : r.is_expired ? "ESCALATED_EXPIRED" : r.status === "RENEWED" ? "RENEWED" : "ACTIVE";
   return {
     hold_id: r.hold_id, claim_id: r.claim_id, mode: r.mode, state,
-    consumers_paused: r.mode === "PAUSE_CONSUMERS" && (state === "ACTIVE" || state === "ESCALATED_EXPIRED"),
+    consumers_paused: r.mode === "PAUSE_CONSUMERS" && isLiveHold(state),
     expires_at: toIso(r.expires_at), resolved_by: r.resolved_by, resolved_at: r.resolved_at === null ? null : toIso(r.resolved_at), audit: parseAudit(r.audit_json),
   };
 }

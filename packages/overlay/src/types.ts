@@ -26,6 +26,23 @@ export type TrustState =
 
 export type NodeVerdict = "FRESH" | "STALE" | "UNKNOWN" | "RETRACTED" | "TAINTED";
 
+/** Closed AIP-193 reason codes (registry: schemas/vocab.json `reason_codes`). */
+export type VerdictReasonCode = "FRESH_VERIFIED" | "SUSPECTED_UNVERIFIED" | "SUPERSESSION_PENDING" | "CONTRACT_DISPUTED" | "PROVISIONAL_HOLD_ACTIVE" | "SUPERSEDED_OR_STALE" | "UPSTREAM_RETRACTED_TAINT" | "CLOSURE_INCOMPLETE_UNVERIFIED" | "LEASE_EXPIRED_UNVERIFIED" | "RETRACTED_NO_REPLACEMENT";
+const ACTION_VERDICTS: Readonly<Record<TrustState, { verdict: NodeVerdict; reason_code: VerdictReasonCode }>> = {
+  FRESH: { verdict: "FRESH", reason_code: "FRESH_VERIFIED" },
+  SUSPECTED: { verdict: "UNKNOWN", reason_code: "SUSPECTED_UNVERIFIED" },
+  PENDING_SUPERSESSION: { verdict: "STALE", reason_code: "SUPERSESSION_PENDING" },
+  DISPUTED: { verdict: "UNKNOWN", reason_code: "CONTRACT_DISPUTED" },
+  PROVISIONAL_HOLD: { verdict: "UNKNOWN", reason_code: "PROVISIONAL_HOLD_ACTIVE" },
+  STALE: { verdict: "STALE", reason_code: "SUPERSEDED_OR_STALE" },
+  TAINTED_PENDING_REVERIFY: { verdict: "TAINTED", reason_code: "UPSTREAM_RETRACTED_TAINT" },
+  CLOSURE_INCOMPLETE_UNVERIFIED: { verdict: "UNKNOWN", reason_code: "CLOSURE_INCOMPLETE_UNVERIFIED" },
+  LEASE_EXPIRED_UNVERIFIED: { verdict: "UNKNOWN", reason_code: "LEASE_EXPIRED_UNVERIFIED" },
+  RETRACTED_NO_REPLACEMENT: { verdict: "RETRACTED", reason_code: "RETRACTED_NO_REPLACEMENT" },
+};
+/** Total 10-state TrustState -> 5-state NodeVerdict + closed reason_code (exhaustive Record: compile error if a state is added). */
+export const toActionVerdict = (state: TrustState): { verdict: NodeVerdict; reason_code: VerdictReasonCode } => ({ ...ACTION_VERDICTS[state] });
+
 export type PrecisionTier =
   | "COMPILER_EXACT"
   | "SCHEMA_VERIFIED"
@@ -47,8 +64,7 @@ export type NonPassReceiptState =
   | "SEAM_COVERAGE_INCOMPLETE"
   | "CLOSURE_INCOMPLETE_UNVERIFIED"
   | "FLAKY_DEFECT"
-  | "BASELINE_BUG_CANDIDATE"
-  | string;
+  | "BASELINE_BUG_CANDIDATE";
 
 export interface OverlayCursor {
   readonly overlay_epoch_uuid: string;

@@ -129,7 +129,7 @@ describe("Wave 2C: Methods/Calls extraction, scip-clang wiring, check-truth CLI 
 
   test("4. Core P1 bug fixes: ?-userinfo scrub, SQLite USING (COVERING) INDEX non-seq-scan, and evaluateMilestoneGate hardening", () => {
     const norm = normalizeTargetShape("https://alice:p?ssword@db.example.com/v1/users/99?api_key=xyz");
-    expect(norm.scrubbed).toBeGreaterThanOrEqual(1); expect(norm.shape).toBe("https://[REDACTED]@db.example.com/v1/users/:id");
+    expect(norm.scrubbed).toBeGreaterThanOrEqual(1); expect(norm.shape).toBe("https://[REDACTED_SECRET]@db.example.com/v1/users/:id");
     expect(norm.shape).not.toContain("alice"); expect(norm.shape).not.toContain("p?ssword");
 
     for (const [sql, plan, exp] of [

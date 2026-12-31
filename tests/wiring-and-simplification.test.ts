@@ -63,7 +63,7 @@ describe("Wiring & Simplification Regressions", () => {
     // 1. OTel + strace + explain + sanitizer adapter ingestion & drift detection
     const passIn = mkInput("adapters-pass", {
       declared_static: [
-        { edge_kind: "HTTP_CALL", source_component: "api", target_shape: "/v1/orders/:id" },
+        { edge_kind: "HTTP_CALL", source_component: "api", target_shape: "/v1/orders/:id", boundary_id: "http:unmapped:local/GET/v1/orders/{param}" },
         { edge_kind: "SQL_QUERY", source_component: "api", target_shape: "SELECT orders" },
         { edge_kind: "SYSCALL_NET", source_component: "api", target_shape: "tcp:port_5432" },
         { edge_kind: "DLOPEN_LOAD", source_component: "api", target_shape: "libcrypto.so.3" },
@@ -83,7 +83,7 @@ describe("Wiring & Simplification Regressions", () => {
       min_observations: 1,
     });
     const okRes = await runBpGateCli(["check-truth", "--kind", "trace", "--input", passIn]);
-    expect(okRes.exitCode).toBe(0);
+    expect(okRes.exitCode, okRes.output).toBe(0);
     const okJson = JSON.parse(okRes.output.replace(/^PASS observed: /, ""));
     expect([okJson.ok, okJson.observed_edges, okJson.drift_count, okJson.truncated]).toEqual([true, 4, 0, 0]);
 
@@ -198,7 +198,7 @@ describe("Wiring & Simplification Regressions", () => {
       if (prev === undefined) delete process.env.BP_PG_POOL_MAX; else process.env.BP_PG_POOL_MAX = prev;
     }
     expect(existsSync(join(ROOT, "deploy/self-hosted/bp-server.ts"))).toBe(true);
-    const srv = createQueryPlaneServer({ retriever: {} as never }, { hostname: "0.0.0.0", port: 0 });
+    const srv = createQueryPlaneServer({ retriever: {} as never, consumeOverrideNonce: async () => true }, { hostname: "0.0.0.0", port: 0 });
     try {
       expect(srv.hostname).toBe("0.0.0.0");
       expect((await fetch(`http://127.0.0.1:${srv.port}/healthz`)).status).toBe(200);

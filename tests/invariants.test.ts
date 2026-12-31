@@ -4,6 +4,8 @@ import { PgFetchTicketLimiter, canAutoPromoteR0DigestBump, canPromoteCanaryToSta
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
 import { evaluateReadContract, rankEligibleCandidates, serializePrefixSafeEnvelope } from "../packages/query-plane/src/envelope.ts";
 import { evaluateIsolationGate, evaluateNonPassReceipt } from "../packages/shared/src/receipt-policy.ts";
+import { isLiveHold, mapHoldRow } from "../packages/grounding/src/provisional-holds.ts";
+import { readFileSync as readSrc } from "node:fs";
 import { OVERLAY_URL, mkNode, shaHex, shaTag, uid } from "./_pg-helpers.ts";
 
 const baseNode = (id: string, sha = "1111", deps: Array<{ to_node_id: string; precision: "COMPILER_EXACT" }> = []) =>
@@ -83,8 +85,9 @@ describe("Query Plane prefix-safe envelope & precedence", () => {
     expect(rankEligibleCandidates([
       { id: "confirmed-tainted", is_confirmed: true, state: "TAINTED_PENDING_REVERIFY", score: 0.99 },
       { id: "inferred-fresh", is_confirmed: false, state: "FRESH", score: 0.95 },
-      { id: "confirmed-fresh", is_confirmed: true, state: "FRESH", score: 0.6 },
-    ]).map((r) => r.id)).toEqual(["confirmed-fresh", "inferred-fresh"]);
+      { id: "confirmed-fresh", is_confirmed: true, state: "FRESH", score: 0.85 },
+      { id: "confirmed-low", is_confirmed: true, state: "FRESH", score: 0.6 },
+    ]).map((r) => r.id)).toEqual(["confirmed-fresh", "inferred-fresh", "confirmed-low"]); // ENG-4 bounded +0.15 score-first bonus
   });
 
   test("non-FRESH read contract fails closed on high-risk states", () => {
@@ -204,5 +207,15 @@ describe("Blind critic regression tests (P1/P2 fixes — live PG16)", () => {
       expect(await limiter.request({ tenantId: "t1", claimId: "a", abi: "b|c", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
       expect(await limiter.request({ tenantId: "t2", claimId: "a|b", abi: "c", reproducerHash: "h1", windowBucket: win })).toBe("ALLOW");
     } finally { await limiter.close(); }
+  });
+});
+
+describe("P1-3 RENEWED hold never fails open", () => {
+  test("isLiveHold + consumers_paused + merge SQL include RENEWED", () => {
+    expect(isLiveHold("RENEWED")).toBe(true); expect(isLiveHold("RESOLVED_S1")).toBe(false); expect(isLiveHold("DISMISSED")).toBe(false);
+    const row = { hold_id: "h", claim_id: "c", mode: "PAUSE_CONSUMERS" as const, status: "RENEWED", is_expired: false, expires_at: new Date(0), resolved_by: null, resolved_at: null, audit_json: [] };
+    const rec = mapHoldRow(row as never); expect(rec.state).toBe("RENEWED"); expect(rec.consumers_paused).toBe(true);
+    expect(readSrc("packages/governance/src/kernel.ts", "utf8")).toMatch(/mode = 'PAUSE_CONSUMERS' AND status IN \([^)]*'RENEWED'/);
+    expect(evaluateReadContract("PROVISIONAL_HOLD").action).toBe("FAIL_CLOSED");
   });
 });

@@ -49,6 +49,10 @@ export interface EnvelopeValidationResult {
   prefix_ratio: number;
 }
 
+/** Closed flag grammar: UPPER_SNAKE code (<=63) or structured `namespace:id` (e.g. assumption:<id>, bcsha:<hex>); free-form prose is rejected. */
+const FLAG_CODE_RE = /^[A-Z][A-Z0-9_]{1,62}$/, FLAG_NS_RE = /^[a-z][a-z0-9_]{0,31}:[A-Za-z0-9._:\/=+-]{1,128}$/;
+const isFlag = (x: unknown): boolean => typeof x === "string" && (FLAG_CODE_RE.test(x) || FLAG_NS_RE.test(x));
+
 export function validateEnvelopeJson(rawJson: string): EnvelopeValidationResult {
   const errors: string[] = [];
   const totalBytes = Buffer.byteLength(rawJson, "utf8");
@@ -75,9 +79,9 @@ export function validateEnvelopeJson(rawJson: string): EnvelopeValidationResult 
     if (typeof p.contract_sha256 !== "string" || !SHA_RE.test(p.contract_sha256)) errors.push("INVALID_CONTRACT_SHA256");
     if (typeof p.ir_schema_version !== "string" || !VER_RE.test(p.ir_schema_version)) errors.push("INVALID_IR_SCHEMA_VERSION");
     if (typeof p.freshness_state !== "string" || !VALID_STATES.has(p.freshness_state)) errors.push("INVALID_FRESHNESS_STATE");
-    if (!Array.isArray(p.taint_flags) || !p.taint_flags.every((x) => typeof x === "string")) errors.push("INVALID_TAINT_FLAGS");
+    if (!Array.isArray(p.taint_flags) || !p.taint_flags.every(isFlag)) errors.push("INVALID_TAINT_FLAGS");
     if (!Array.isArray(p.non_omittable_risks) || !p.non_omittable_risks.every((x) => typeof x === "string" && VALID_RISKS.has(x))) errors.push("INVALID_NON_OMITTABLE_RISKS");
-    if (!Array.isArray(p.drift_flags) || !p.drift_flags.every((x) => typeof x === "string")) errors.push("INVALID_DRIFT_FLAGS");
+    if (!Array.isArray(p.drift_flags) || !p.drift_flags.every(isFlag)) errors.push("INVALID_DRIFT_FLAGS");
     if (typeof p.omitted_sections_count !== "number" || !Number.isInteger(p.omitted_sections_count) || p.omitted_sections_count < 0) errors.push("INVALID_OMITTED_SECTIONS_COUNT");
     if (p.retrieval_precedence !== ENVELOPE_SCHEMA.properties._prefix.properties.retrieval_precedence.const) errors.push("INVALID_RETRIEVAL_PRECEDENCE");
     if (!Array.isArray(p.advisory_headers) || !p.advisory_headers.every((x) => typeof x === "string")) errors.push("INVALID_ADVISORY_HEADERS");

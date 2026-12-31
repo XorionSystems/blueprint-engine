@@ -57,7 +57,7 @@ describe("ENG-4 honest MCP spec", () => {
   test("every tool has outputSchema; tools/call returns structuredContent; hash derives from TOOL_DEFS", async () => {
     const { deps } = mkDeps();
     const list = (await rpc(deps, "tools/list")).result;
-    expect(list.tools.length).toBe(9);
+    expect(list.tools.length).toBe(15);
     for (const t of list.tools) expect(t.outputSchema.type).toBe("object");
     const res = await call(deps, "bp_get_contract", { node_id: "root" });
     expect(res.structuredContent._prefix.freshness_state).toBe("FRESH");
