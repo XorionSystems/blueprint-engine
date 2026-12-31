@@ -21,6 +21,7 @@ export const PG_INTROSPECTION_QUERIES = {
   extensions: `SELECT e.extname AS name, e.extversion AS version, n.nspname AS schema FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace`,
 } as const;
 
+import type { ExtractedGraphEdge, ExtractedSymbolNode } from "./symbol-graph.ts";
 export interface PgSchema {
   kind: "postgres"; database: string;
   tables: unknown[]; columns: unknown[]; constraints: unknown[]; indexes: unknown[]; triggers: unknown[];
@@ -188,5 +189,43 @@ export function ingestMigrationDir(dirPath: string): MigrationDirResult {
   ];
   const dir_name = dirPath.replace(/\/+$/, "").split("/").pop() ?? dirPath;
   const body = { files, duplicate_prefixes, non_numeric, gaps, lexical_order_mismatch };
-  return { kind: "migrations", dir_name, ...body, ...(gaps_truncated ? { gaps_truncated } : {}), flags, migrations_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-mig/1", ...body })) };
+  const result: MigrationDirResult = { kind: "migrations", dir_name, ...body, ...(gaps_truncated ? { gaps_truncated } : {}), flags, migrations_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-mig/1", ...body })) };
+  // Non-enumerable (keeps the bundle JSON/hash shape unchanged): per-file DDL tables + FK references for buildDbSchemaGraph.
+  const ddl = files.map((f) => { const sql = readFileSync(join(dirPath, f.file), "utf8").replace(/--[^\n]*/g, ""); const out: { file: string; creates: Array<{ table: string; refs: string[] }> } = { file: f.file, creates: [] };
+    for (const m of sql.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?([\w.]+)["`]?\s*\(([\s\S]*?)\)\s*;/gi)) out.creates.push({ table: m[1]!.split(".").pop()!, refs: [...new Set([...m[2]!.matchAll(/references\s+["`]?([\w.]+)["`]?/gi)].map((r) => r[1]!.split(".").pop()!))].sort() });
+    return out; });
+  Object.defineProperty(result, "ddl", { value: ddl, enumerable: false });
+  return result;
+}
+
+export interface DbGraph { nodes: ExtractedSymbolNode[]; edges: ExtractedGraphEdge[]; }
+/** SCHEMA_VERIFIED db_table/db_column/db_migration nodes + HAS_COLUMN / REFERENCES_FK edges from PG, SQLite and migration DDL. */
+export function buildDbSchemaGraph(repoId: string, opts: { pg?: PgSchema; sqlite?: SqliteSchema; migrations?: MigrationDirResult }): DbGraph {
+  const nodes = new Map<string, ExtractedSymbolNode>(), edges = new Map<string, ExtractedGraphEdge>();
+  const tid = (t: string) => `db:${repoId}:table:${t}`;
+  const node = (id: string, name: string, kind: ExtractedSymbolNode["kind"], file: string) => { if (!nodes.has(id)) nodes.set(id, { logical_node_id: id, file_path: file, symbol_name: name, kind, line: null, precision_tier: "SCHEMA_VERIFIED", summary_text: `${kind} ${name}` }); };
+  const edge = (from_node_id: string, to_node_id: string, edge_kind: ExtractedGraphEdge["edge_kind"]) => { edges.set(`${from_node_id}\0${to_node_id}\0${edge_kind}`, { from_node_id, to_node_id, edge_kind, precision_tier: "SCHEMA_VERIFIED" }); };
+  const table = (name: string, file: string) => node(tid(name), name, "db_table", file);
+  const col = (t: string, c: string, file: string) => { const id = `db:${repoId}:column:${t}.${c}`; node(id, `${t}.${c}`, "db_column", file); edge(tid(t), id, "HAS_COLUMN"); };
+  const fk = (a: string, b: string, file: string) => { table(a, file); table(b, file); edge(tid(a), tid(b), "REFERENCES_FK"); };
+  if (opts.pg) {
+    const q = (s: unknown, n: unknown) => (s && s !== "public" ? `${s}.${n}` : String(n));
+    for (const t of opts.pg.tables as Array<{ schema: string; name: string }>) table(q(t.schema, t.name), "db:postgres");
+    for (const c of opts.pg.columns as Array<{ schema: string; table: string; name: string }>) { const t = q(c.schema, c.table); table(t, "db:postgres"); col(t, c.name, "db:postgres"); }
+    for (const c of opts.pg.constraints as Array<{ schema: string; table: string; type: string; definition: string }>) {
+      const m = c.type === "f" ? /REFERENCES\s+("?[\w.]+"?)/i.exec(c.definition) : null;
+      if (m) fk(q(c.schema, c.table), m[1]!.replace(/"/g, "").replace(/^public\./, ""), "db:postgres");
+    }
+  }
+  if (opts.sqlite) for (const t of opts.sqlite.tables as Array<{ name: string; columns: Array<{ name: string }>; foreign_keys: Array<{ table: string }> }>) {
+    table(t.name, "db:sqlite"); for (const c of t.columns) col(t.name, c.name, "db:sqlite"); for (const f of t.foreign_keys) fk(t.name, f.table, "db:sqlite");
+  }
+  const m = opts.migrations;
+  if (m) {
+    const ddl = ((m as unknown as { ddl?: Array<{ file: string; creates: Array<{ table: string; refs: string[] }> }> }).ddl) ?? [];
+    for (const f of m.files) { const mid = `db:${repoId}:migration:${m.dir_name}/${f.file}`; node(mid, `${m.dir_name}/${f.file}`, "db_migration", `${m.dir_name}/${f.file}`); }
+    for (const d of ddl) for (const c of d.creates) { table(c.table, `${m.dir_name}/${d.file}`); edge(`db:${repoId}:migration:${m.dir_name}/${d.file}`, tid(c.table), "DEFINES"); for (const r of c.refs) fk(c.table, r, `${m.dir_name}/${d.file}`); }
+  }
+  const k = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  return { nodes: [...nodes.values()].sort((a, b) => k(a.logical_node_id, b.logical_node_id)), edges: [...edges.values()].sort((a, b) => k(`${a.from_node_id}\0${a.to_node_id}\0${a.edge_kind}`, `${b.from_node_id}\0${b.to_node_id}\0${b.edge_kind}`)) };
 }

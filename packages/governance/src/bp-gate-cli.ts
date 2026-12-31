@@ -26,7 +26,16 @@ function readJsonArg(pathOrDash: string): unknown {
   return JSON.parse(raw);
 }
 
-const BUN_TEST_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
+/** Allowlisted polyglot test runners: strict argv arrays, never a shell. */
+export function resolveTestRunner(tests: readonly string[]): { cmd: string; args: string[] } | null {
+  if (tests.length === 0 || tests.some((t) => !/^[\w./@+-]+$/.test(t) || t.startsWith("-"))) return null;
+  if (tests.every((t) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(t))) return { cmd: "bun", args: ["test", "--", ...tests.map((t) => `./${t}`)] };
+  if (tests.every((t) => /\.py$/i.test(t))) return { cmd: "pytest", args: ["-q", "--", ...tests] };
+  if (tests.every((t) => /_test\.go$/i.test(t))) return { cmd: "go", args: ["test", ...[...new Set(tests.map((t) => `./${t.includes("/") ? t.slice(0, t.lastIndexOf("/")) : "."}`))]] };
+  if (tests.every((t) => /\.rs$/i.test(t))) return { cmd: "cargo", args: ["test"] };
+  if (tests.every((t) => /\.(c|cc|cpp|cxx)$/i.test(t))) return { cmd: "ctest", args: ["--output-on-failure"] };
+  return null;
+}
 const inRoot = (root: string, target: string) => { const r = relative(root, target); return Boolean(r) && !r.startsWith("..") && !isAbsolute(r); };
 const cleanDetail = (s: string) => stripControlAndBidi(s).slice(0, 160);
 
@@ -80,12 +89,13 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
     const base = { selected_tests: plan.selected_tests, uncovered_files: plan.uncovered_files, full_suite_required: plan.full_suite_required, fallback_reasons: plan.fallback_reasons, plan_sha256: plan.plan_sha256 };
     if (!runFlag) { const ok = !plan.full_suite_required; return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${JSON.stringify({ ok, ...base, exit_code: ok ? 0 : 1 })}` }; }
     if (plan.full_suite_required || plan.selected_tests.length === 0) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "FULL_SUITE_REQUIRED", ...base, exit_code: 1 })}` };
-    if (plan.selected_tests.some((t) => !BUN_TEST_RE.test(t))) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "UNSUPPORTED_TEST_RUNNER", ...base, exit_code: 1 })}` };
+    const runner = resolveTestRunner(plan.selected_tests);
+    if (!runner) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "UNSUPPORTED_TEST_RUNNER", ...base, exit_code: 1 })}` };
     const confinedTests = confinePaths(repoRoot, plan.selected_tests, true);
     if (!confinedTests.ok) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "PATH_CONFINEMENT_VIOLATION", detail: confinedTests.detail, ...base, exit_code: 1 })}` };
     const testEnv: Record<string, string> = {};
     for (const k of ["PATH", "HOME", "TMPDIR", "TERM", "CI", "NO_COLOR", "TZ", "LC_ALL"]) if (process.env[k]) testEnv[k] = process.env[k]!;
-    const r = await spawnIsolatedGroup("bun", ["test", "--", ...confinedTests.paths.map((t) => `./${t}`)], { cwd: repoRoot, timeoutMs: 120_000, maxOutputBytes: 4 * 1024 * 1024, env: testEnv });
+    const r = await spawnIsolatedGroup(runner.cmd, resolveTestRunner(confinedTests.paths)!.args, { cwd: repoRoot, timeoutMs: 120_000, maxOutputBytes: 4 * 1024 * 1024, env: testEnv });
     const exit_code = r.timedOut || r.errorCode ? 1 : (r.exitCode ?? 1), ok = exit_code === 0 && !r.timedOut && !r.errorCode;
     return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${JSON.stringify({ ok, ...base, exit_code, timed_out: r.timedOut })}` };
   } catch (e) {

@@ -7,12 +7,14 @@ import { isCFamilyPath, lexLangFor, rawStringModesFor, splicePhase12, stripComme
 
 export type SeamKind =
   | "OPENAPI" | "PROTOBUF" | "GRAPHQL" | "SQL_DDL" | "C_FFI"
-  | "JSON_SCHEMA" | "HTTP_SSE" | "POSTGREST" | "AWS_EVENTBRIDGE_DDB_KV" | "ENV_VAR";
+  | "JSON_SCHEMA" | "HTTP_SSE" | "POSTGREST" | "AWS_EVENTBRIDGE_DDB_KV" | "ENV_VAR"
+  | "HTTP_ROUTE" | "GRPC_TRPC" | "QUEUE_KAFKA_SQS" | "WORKFLOW_TEMPORAL" | "REDIS_CACHE_KEY" | "ORM_PRISMA_DRIZZLE" | "K8S_MANIFEST" | "SQL_MIGRATION" | "CUSTOM";
 
 export const ALL_SEAM_KINDS: readonly SeamKind[] = [
   "OPENAPI", "PROTOBUF", "GRAPHQL", "SQL_DDL", "C_FFI",
   "JSON_SCHEMA", "HTTP_SSE", "POSTGREST", "AWS_EVENTBRIDGE_DDB_KV", "ENV_VAR",
 ];
+export const UNIVERSAL_SEAM_KINDS: readonly SeamKind[] = ["HTTP_ROUTE", "GRPC_TRPC", "QUEUE_KAFKA_SQS", "WORKFLOW_TEMPORAL", "REDIS_CACHE_KEY", "ORM_PRISMA_DRIZZLE", "K8S_MANIFEST", "SQL_MIGRATION", "CUSTOM"];
 
 export type DynamicReason =
   | "COMPUTED_ROUTE" | "DYNAMIC_TEMPLATE_URL" | "DYNAMIC_ENV_KEY"
@@ -26,7 +28,7 @@ export interface SeamExtraction { seams: Seam[]; dynamic: DynamicSeam[]; kinds_f
 const isCodeFile = (p: string) =>
   /\.(c|cc|cpp|cxx|c\+\+|cp|cppm|ccm|cxxm|ixx|tpp|tcc|txx|cu|cuh|hip|metal|cl|mpp|ii|S|m|mm|h|hh|hpp|hxx|h\+\+|hp|ipp|inl|inc|def|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|java|go|rs|cs|sh|rb|php|kt|swift)$/i.test(p);
 
-interface Rule { kind: SeamKind; re: RegExp; paths?: RegExp; name?: number; tier?: Seam["precision_tier"]; }
+export interface Rule { kind: SeamKind; re: RegExp; paths?: RegExp; name?: number; tier?: Seam["precision_tier"]; }
 const HTTP_VERBS = "get|post|put|delete|patch|head|options|all";
 const RULES: Rule[] = [
   { kind: "OPENAPI", re: /^\s*["']?(openapi|swagger)["']?\s*:\s*["']?\d/, paths: /\.(ya?ml|json)$/i, tier: "SCHEMA_VERIFIED" },
@@ -48,8 +50,35 @@ const RULES: Rule[] = [
   { kind: "ENV_VAR", re: /\bprocess\.env\.([A-Za-z_]\w*)|\bprocess\.env\[\s*["']([^"']+)["']\s*\]|\b(?:std::)?getenv\s*\(\s*"([^"]+)"\s*\)|\bBun\.env\.([A-Za-z_]\w*)|\bimport\.meta\.env\.([A-Za-z_]\w*)/, tier: "LEXICAL_CANDIDATE" },
 ];
 
+/** Declarative universal ecosystem seams: [kind, regex, optional path filter, optional name capture group]. */
+const UNIVERSAL_SEAMS: ReadonlyArray<readonly [SeamKind, RegExp, RegExp?, number?]> = [
+  ["HTTP_ROUTE", /@(?:Get|Post|Put|Delete|Patch)Mapping\s*\(\s*"([^"]*)"|@(?:app|router|bp)\.(?:route|get|post|put|delete)\s*\(\s*["']([^"']+)["']|\bhttp\.HandleFunc\s*\(\s*"([^"]+)"|\b(?:r|mux|e|g)\.(?:GET|POST|PUT|DELETE|PATCH)\s*\(\s*"([^"]+)"/, undefined, 1],
+  ["GRPC_TRPC", /\b(?:grpc\.(?:Server|NewServer)|NewServer\s*\(\s*grpc|initTRPC|createTRPCRouter|trpc\.router|Register\w+Server)\b/],
+  ["QUEUE_KAFKA_SQS", /\b(?:new\s+Kafka|kafkajs|KafkaProducer|KafkaConsumer|SendMessageCommand|ReceiveMessageCommand|SQSClient|sarama\.New\w+|amqplib|channel\.(?:publish|consume|sendToQueue))\b/],
+  ["WORKFLOW_TEMPORAL", /\b(?:@temporalio\/\w+|proxyActivities|workflow\.ExecuteActivity|defineSignal|temporalio\.(?:workflow|activity)|@workflow\.defn|@activity\.defn)\b/],
+  ["REDIS_CACHE_KEY", /\b(?:redis|cache|client|ioredis)\s*\.\s*(?:get|set|setex|del|hget|hset|incr|expire)\s*\(\s*["'`]([^"'`]+)["'`]/i, undefined, 1],
+  ["ORM_PRISMA_DRIZZLE", /\b(?:new\s+PrismaClient|prisma\.\w+\.(?:find\w+|create\w*|update\w*|delete\w*)|pgTable|sqliteTable|mysqlTable|drizzle)\s*[(\w]/],
+  ["ORM_PRISMA_DRIZZLE", /^\s*(?:model|datasource|generator)\s+(\w+)\s*\{/, /\.prisma$/i, 1],
+  ["K8S_MANIFEST", /^\s*kind\s*:\s*(Deployment|Service|StatefulSet|DaemonSet|Ingress|ConfigMap|CronJob|Job|NetworkPolicy)\b/, /\.ya?ml$/i, 1],
+  ["SQL_MIGRATION", /\b(?:CREATE|ALTER|DROP)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?([\w."]+)/i, /(?:^|\/)(?:migrations?|db\/migrate|alembic\/versions|prisma\/migrations)\/.*\.(?:sql|py|ts|js)$/i, 1],
+];
+for (const [kind, re, paths, name] of UNIVERSAL_SEAMS) RULES.push({ kind, re, ...(paths ? { paths } : {}), ...(name ? { name } : {}), tier: paths ? "SCHEMA_VERIFIED" : "LEXICAL_CANDIDATE" });
+
+/** Parse `.blueprint/seams.json` (`{"patterns":[{"name":"x","regex":"..."}]}`) into rules; rejects long / nested-quantifier (ReDoS-prone) patterns. */
+export function compileCustomSeams(json: string): { rules: Rule[]; rejected: string[] } {
+  const rules: Rule[] = [], rejected: string[] = [];
+  let doc: unknown; try { doc = JSON.parse(json); } catch { return { rules, rejected: ["<invalid-json>"] }; }
+  const list = (doc as { patterns?: unknown })?.patterns;
+  for (const p of (Array.isArray(list) ? list : []).slice(0, 32) as Array<{ name?: unknown; regex?: unknown }>) {
+    const src = typeof p?.regex === "string" ? p.regex : "", label = typeof p?.name === "string" ? p.name.slice(0, 64) : src.slice(0, 32);
+    if (!src || src.length > 200 || /\([^)]*[+*][^)]*\)\s*[+*{]|\\[1-9]|\(\?[=!<]/.test(src)) { rejected.push(label); continue; }
+    try { rules.push({ kind: "CUSTOM", re: new RegExp(src), tier: "LEXICAL_CANDIDATE" }); } catch { rejected.push(label); }
+  }
+  return { rules, rejected };
+}
+
 const nameFromMatch = (m: RegExpMatchArray, r: Rule) =>
-  r.kind === "ENV_VAR" ? m.slice(1).find((x) => x !== undefined) : r.name !== undefined ? m[r.name] || undefined : undefined;
+  r.kind === "ENV_VAR" || r.kind === "HTTP_ROUTE" ? m.slice(1).find((x) => x !== undefined) : r.name !== undefined ? m[r.name] || undefined : undefined;
 
 const DYNAMIC_RULES: Array<{ reason: DynamicReason; re: RegExp; keepStrings?: boolean }> = [
   { reason: "COMPUTED_ROUTE", re: /\b(?:app|router|server|api|svr|express)\s*\[[^\]]+\]\s*\(/ },
@@ -78,7 +107,7 @@ function macroBindingFindings(path: string, stripped: string, origLineAt: (off: 
   return out;
 }
 
-export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
+export function extractSeams(files: readonly SourceFile[], customRules: readonly Rule[] = []): SeamExtraction {
   const seams: Seam[] = [], dynamic: DynamicSeam[] = [], seen = new Set<string>();
   for (const f of files) {
     const code = isCodeFile(f.path), lang = lexLangFor(f.path), rawModes = rawStringModesFor(f.path), cFam = isCFamilyPath(f.path);
@@ -86,7 +115,7 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
     const text = code ? stripCommentsAndStrings(spliced, true, true, false, rawModes[rawModes.length - 1]!, lang) : f.content;
     const lines = text.split("\n"), rawLines = normSrc.split("\n");
 
-    for (const rule of RULES) {
+    for (const rule of customRules.length ? [...RULES, ...customRules] : RULES) {
       if (rule.paths && !rule.paths.test(f.path)) continue;
       const gRe = globalCopy(rule.re);
       for (let i = 0, off = 0; i < lines.length; off += lines[i]!.length + 1, i++) {
@@ -125,6 +154,6 @@ export function extractSeams(files: readonly SourceFile[]): SeamExtraction {
       }
     }
   }
-  const kinds_found = ALL_SEAM_KINDS.filter((k) => seams.some((s) => s.kind === k));
+  const kinds_found = [...ALL_SEAM_KINDS, ...UNIVERSAL_SEAM_KINDS].filter((k) => seams.some((s) => s.kind === k));
   return { seams, dynamic, kinds_found, receipt_state: dynamic.length > 0 ? "SEAM_COVERAGE_INCOMPLETE" : null };
 }

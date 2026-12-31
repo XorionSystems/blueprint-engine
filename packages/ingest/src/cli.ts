@@ -12,13 +12,13 @@ import { serializePrefixSafeEnvelope, validateEnvelopeJson, type CanonicalEnvelo
 import { clipUtf8 } from "../../query-plane/src/mcp.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { CPP_RE, SEAM_CODE_RE, ingestCodebase, mkBlock, type CodebaseIntake, type IngestBlock, type IngestCodebaseOptions } from "./codebase-intake.ts";
-import { SQLITE_VERSION_FLOOR, SqliteVersionFloorError, auditSqliteSafety, ingestMigrationDir, ingestPostgresSchema, ingestSqliteSchema, type MigrationDirResult, type PgSchema, type SqliteSchema } from "./db-intake.ts";
+import { buildDbSchemaGraph, SQLITE_VERSION_FLOOR, SqliteVersionFloorError, auditSqliteSafety, ingestMigrationDir, ingestPostgresSchema, ingestSqliteSchema, type MigrationDirResult, type PgSchema, type SqliteSchema } from "./db-intake.ts";
 import { ingestGitRepo, type IngestedRepo } from "./repo-intake.ts";
 
 export interface RunBpIngestOptions {
   repoRoot: string; postgresUrls?: string[]; sqlitePaths?: string[];
   sqliteSafetyOpts?: { maxFkOrphans?: number; maxWalBytes?: number; maxFkScanBytes?: number; filesystemType?: string };
-  migrationDirs?: string[]; overlayUrl?: string; factUrl?: string; codebaseOpts?: IngestCodebaseOptions;
+  migrationDirs?: string[]; repoId?: string; maxFileBytes?: number; overlayUrl?: string; factUrl?: string; codebaseOpts?: IngestCodebaseOptions;
 }
 export type DatabaseResult = PgSchema | SqliteSchema | { kind: "postgres" | "sqlite"; target: string; error: string; schema_sha256: null };
 export interface IngestBundle {
@@ -41,10 +41,13 @@ const SQLITE_SAFETY_HINTS: Record<string, [string, string]> = {
   WAL_CHECKPOINT_STARVATION: ["SQLite WAL file exceeds safe checkpoint threshold", "Run `PRAGMA wal_checkpoint(TRUNCATE)` after closing long-lived readers, then re-run `bp-ingest`."],
   UNSAFE_SQLITE_WAL_FILESYSTEM: ["SQLite WAL mode detected on an unsafe network/shared filesystem", "Move the SQLite database to a local POSIX filesystem or switch `PRAGMA journal_mode = DELETE`."],
 };
+/** Block code families whose scope is a single language/frontend, not the whole repo. */
+const SCOPED_NON_REPO_WIDE = new Set(["FRONTEND_MISSING", "FRONTEND_FAILED", "FRONTEND_TIMEOUT", "SCIP_DECODE_FAILED", "GRAPH_TRUNCATED", "CASE_COLLISION_PORTABILITY", "MULTIPLE_ROOT_COMMITS"]);
 const HIGH_SEVERITY_BLOCKS = new Set(["UNSAFE_REPO_PATH", "SEAM_COVERAGE_INCOMPLETE", "MIGRATION_DUPLICATE_PREFIX", "MIGRATION_SYMLINK_REJECTED", "SQLITE_FK_ORPHANS_FOUND", "UNSAFE_SQLITE_WAL_FILESYSTEM"]);
 
 export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundle> {
-  const repoRoot = resolve(opts.repoRoot), blocks: IngestBlock[] = [], repo = await ingestGitRepo(repoRoot);
+  const repoRoot = resolve(opts.repoRoot), blocks: IngestBlock[] = [], repo = await ingestGitRepo(repoRoot, { ...(opts.repoId ? { repoId: opts.repoId } : {}), ...(opts.maxFileBytes ? { maxFileBytes: opts.maxFileBytes } : {}) });
+  for (const w of repo.warnings) blocks.push(mkBlock(w.startsWith("MULTIPLE_ROOT") ? "MULTIPLE_ROOT_COMMITS" : "CASE_COLLISION_PORTABILITY", `repo:${w.split(":")[1] ?? ""}`, w.slice(0, 200), "Pin identity with --repo-id / .blueprint-repo-id, or rename case-colliding paths for portable checkouts."));
   for (const ex of repo.excluded) {
     if (ex.reason === "UNSAFE_PATH") blocks.push(mkBlock("UNSAFE_REPO_PATH", `repo:${ex.path}`, `Rejected unsafe repository tree path "${ex.path}".`, "Remove path traversal or absolute path entries from the git tree before re-running `bp-ingest`."));
     else if (ex.reason === "SUBMODULE" || SEAM_CODE_RE.test(ex.path)) {
@@ -101,6 +104,8 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     try {
       const closureComplete = !codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED"), nodeId = `repo:${repo.repo_id}`, depClosureSha = codebase.closure.closure_hash ?? `sha256:${bundle_sha256}`, srcTime = new Date().toISOString();
       const nonOmit = codes.includes("MIGRATION_DUPLICATE_PREFIX") ? (["schema_drop"] as const) : [], driftFlags = codes.slice(0, 8), taintFlags = blocks.length > 0 ? ["INGEST_BLOCKS_PRESENT"] : [];
+      const dbGraph = buildDbSchemaGraph(repo.repo_id, { pg: databases.find((d): d is PgSchema => d.kind === "postgres" && !("error" in d)), sqlite: databases.find((d): d is SqliteSchema => d.kind === "sqlite" && !("error" in d)), migrations: migrations[0] });
+      const dbNodes = dbGraph.nodes, dbEdges = dbGraph.edges;
       const verified = codebase.graph.nodes.filter((n) => n.precision_tier === "COMPILER_EXACT" || n.precision_tier === "SCHEMA_VERIFIED");
       const verifiedIds = new Set(verified.map((n) => n.logical_node_id)), verifiedById = new Map(verified.map((n) => [n.logical_node_id, n]));
       const depsByFrom = new Map<string, Array<{ to_node_id: string; precision: "COMPILER_EXACT" | "SCHEMA_VERIFIED" }>>();
@@ -116,19 +121,28 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
       const visitV = (id: string) => { if (seenV.has(id)) return; seenV.add(id); for (const d of depsByFrom.get(id) ?? []) visitV(d.to_node_id); const n = verifiedById.get(id); if (n) orderedVerified.push(n); };
       for (const n of verified) if (n.kind === "cpp_header" || n.kind === "seam") visitV(n.logical_node_id);
       for (const n of verified) visitV(n.logical_node_id);
-      const common = { repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", is_confirmed: blocks.length === 0, source_time: srcTime, closure_complete: closureComplete, non_omittable_risks: nonOmit, drift_flags: driftFlags, taint_flags: taintFlags };
+      // Scope each block to the files/nodes it affects; only repo-wide blocks taint every contract.
+      const blockFile = (b: IngestBlock): string | null => b.scope.startsWith("repo:") ? b.scope.slice(5) : null;
+      const fileBlocks = new Map<string, string[]>(), repoWide: IngestBlock[] = [];
+      for (const b of blocks) { const f = blockFile(b); if (f) (fileBlocks.get(f) ?? fileBlocks.set(f, []).get(f)!).push(b.code); else if (!SCOPED_NON_REPO_WIDE.has(b.code.split(":")[0]!)) repoWide.push(b); }
+      const baseCommon = { repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", source_time: srcTime, closure_complete: closureComplete, non_omittable_risks: nonOmit };
+      const repoWideCodes = [...new Set(repoWide.map((b) => b.code))].sort();
+      const commonFor = (filePath: string | null) => { const local = filePath ? fileBlocks.get(filePath) ?? [] : []; const clean = repoWide.length === 0 && local.length === 0 && (filePath !== null || blocks.length === 0); return { ...baseCommon, is_confirmed: clean, drift_flags: [...new Set([...repoWideCodes, ...local])].sort().slice(0, 8), taint_flags: clean ? [] : ["INGEST_BLOCKS_PRESENT"] }; };
       const batchNodes = [
-        ...orderedVerified.map((n) => ({ ...common, logical_node_id: n.logical_node_id, canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, deps: depsByFrom.get(n.logical_node_id) ?? [] })),
-        { ...common, logical_node_id: nodeId, canonical_sha256: `sha256:${bundle_sha256}`, deps: depsByFrom.get(nodeId) ?? [] },
+        ...orderedVerified.map((n) => ({ ...commonFor(n.file_path), logical_node_id: n.logical_node_id, canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, deps: depsByFrom.get(n.logical_node_id) ?? [] })),
+        ...dbNodes.map((n) => ({ ...commonFor(null), is_confirmed: repoWide.length === 0, logical_node_id: n.logical_node_id, canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, deps: [] })),
+        { ...commonFor(null), logical_node_id: nodeId, canonical_sha256: `sha256:${bundle_sha256}`, deps: depsByFrom.get(nodeId) ?? [] },
       ];
-      const driftEvents = closureComplete && blocks.length > 0 ? [{ kind: "INGEST_BLOCK", severity: (codes.some((c) => HIGH_SEVERITY_BLOCKS.has(c)) ? "HIGH" : "MEDIUM") as "HIGH" | "MEDIUM" }] : [];
+      const driftSeverity = (cs: string[]) => (cs.some((c) => HIGH_SEVERITY_BLOCKS.has(c)) ? "HIGH" : "MEDIUM") as "HIGH" | "MEDIUM";
+      const driftEvents = closureComplete && repoWide.length > 0 ? [{ kind: "INGEST_BLOCK", severity: driftSeverity(repoWideCodes) }] : [];
       cursor = await overlay.ingestBatchWithDrift(batchNodes, driftEvents, "bp-ingest");
       if (opts.factUrl) {
         const fact = new PgFactIndex(opts.factUrl);
         try {
           const rootFactNode = { logical_node_id: nodeId, file_path: ".", symbol_name: repo.repo_id, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", canonical_sha256: `sha256:${bundle_sha256}`, summary_text: clipUtf8(`bp-ingest ${repo.commit_sha.slice(0, 12)}: ${repo.files.length} files, ${codebase.graph.nodes.length} symbols, ${codebase.graph.edges.length} edges, ${blocks.length} block(s)`, 900).text, handles: { bundle: `bp://handle/ingest/${bundle_sha256.slice(0, 16)}` } };
           const symbolFactNodes = codebase.graph.nodes.map((n) => ({ logical_node_id: n.logical_node_id, file_path: n.file_path, symbol_name: n.symbol_name, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, summary_text: clipUtf8(`[${n.kind}/${n.precision_tier}] ${n.summary_text}`, 900).text, handles: {} }));
-          await fact.upsertSnapshotBatch({ snapshot_id: `snap:${repo.repo_id}:${repo.commit_sha}`, repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, tree_sha: repo.tree_sha, overlay_cursor: cursor }, [rootFactNode, ...symbolFactNodes], codebase.graph.edges);
+          const dbFactNodes = dbNodes.map((n) => ({ logical_node_id: n.logical_node_id, file_path: n.file_path, symbol_name: n.symbol_name, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, summary_text: clipUtf8(`[${n.kind}/${n.precision_tier}] ${n.summary_text}`, 900).text, handles: {} }));
+          await fact.upsertSnapshotBatch({ snapshot_id: `snap:${repo.repo_id}:${repo.commit_sha}`, repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, tree_sha: repo.tree_sha, overlay_cursor: cursor }, [rootFactNode, ...symbolFactNodes, ...dbFactNodes], [...codebase.graph.edges, ...dbEdges]);
         } finally { await fact.close(); }
       }
     } finally { await overlay.close(); }
@@ -154,7 +168,7 @@ function buildEnvelope(sha: string, repo: IngestedRepo, nDb: number, nMig: numbe
 }
 
 const INGEST_USAGE =
-  "usage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--max-clang-files N] [--frontend-timeout-ms N] [--tu-cache-dir DIR|off] [--max-graph-nodes N] [--max-graph-edges N] [--json] [--help]\n" +
+  "usage: bp-ingest [--repo DIR] [--pg URL]... [--sqlite FILE]... [--migrations DIR]... [--overlay-url URL] [--fact-url URL] [--max-clang-files N] [--frontend-timeout-ms N] [--tu-cache-dir DIR|off] [--max-graph-nodes N] [--max-graph-edges N] [--max-file-bytes N] [--repo-id ID] [--scip FILE[,FILE]]... [--auto] [--json] [--help]\n" +
   "  env: BP_OVERLAY_URL, BP_FACT_URL, BP_TU_CACHE_DIR (used when corresponding CLI flags are omitted)";
 
 function parseIntFlag(flag: string, raw: string, min: number, max = Number.MAX_SAFE_INTEGER): number {
@@ -169,7 +183,7 @@ function parseArgs(argv: string[]) {
     overlayUrl: process.env.BP_OVERLAY_URL?.trim() || undefined, factUrl: process.env.BP_FACT_URL?.trim() || undefined,
     maxClangFiles: undefined as number | undefined, frontendTimeoutMs: undefined as number | undefined,
     tuCacheDir: undefined as string | undefined, maxGraphNodes: undefined as number | undefined, maxGraphEdges: undefined as number | undefined,
-    json: false, help: false,
+    json: false, help: false, auto: false, scip: [] as string[], repoId: undefined as string | undefined, maxFileBytes: undefined as number | undefined,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!, val = () => { const v = argv[++i]; if (v === undefined) throw new Error(`${a} requires a value`); return v; };
@@ -185,10 +199,26 @@ function parseArgs(argv: string[]) {
     else if (a === "--tu-cache-dir") { const v = val().trim(); if (!v || v.startsWith("-")) throw new Error(`${a} requires a non-empty path or 'off'`); o.tuCacheDir = v; }
     else if (a === "--max-graph-nodes") o.maxGraphNodes = parseIntFlag(a, val(), 1);
     else if (a === "--max-graph-edges") o.maxGraphEdges = parseIntFlag(a, val(), 1);
+    else if (a === "--max-file-bytes") o.maxFileBytes = parseIntFlag(a, val(), 1);
+    else if (a === "--repo-id") { const v = val().trim(); if (!v) throw new Error(`${a} requires a value`); o.repoId = v; }
+    else if (a === "--scip") o.scip.push(...val().split(",").map((x) => x.trim()).filter(Boolean));
+    else if (a === "--auto") o.auto = true;
     else if (a === "--json") o.json = true;
     else throw new Error(`unknown argument: ${a}`);
   }
   return o;
+}
+
+/** `--auto`: zero-config bootstrap — detect languages, SQLite/migration dirs and `.scip` indexes from the git tree. */
+async function autoDetect(args: ReturnType<typeof parseArgs>, cb: IngestCodebaseOptions): Promise<void> {
+  const repo = await ingestGitRepo(resolve(args.repo)), paths = repo.files.map((f) => f.path);
+  const langs = new Set(paths.map((p) => /\.(ts|tsx)$/.test(p) ? "typescript" : /\.go$/.test(p) ? "go" : /\.py$/.test(p) ? "python" : /\.rs$/.test(p) ? "rust" : CPP_RE.test(p) ? "cpp" : "").filter(Boolean));
+  const scips = paths.filter((p) => p.endsWith(".scip")), sqlite = paths.filter((p) => /\.(sqlite3?|db)$/.test(p));
+  const migDirs = [...new Set(paths.filter((p) => /(^|\/)migrations\/[^/]+\.sql$/.test(p)).map((p) => p.slice(0, p.lastIndexOf("/"))))].sort();
+  args.scip.push(...scips.filter((p) => !args.scip.includes(p))); if (args.scip.length) cb.scipPaths = args.scip;
+  for (const d of migDirs) if (!args.migrations.includes(d)) args.migrations.push(d);
+  for (const d of sqlite) if (!args.sqlite.includes(resolve(args.repo, d))) args.sqlite.push(resolve(args.repo, d));
+  console.error(`bp-ingest --auto: languages=[${[...langs].sort()}] scip=${scips.length} sqlite=${sqlite.length} migration_dirs=${migDirs.length}`);
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -201,16 +231,18 @@ export async function main(argv: string[]): Promise<number> {
     ...(args.tuCacheDir !== undefined ? { tuCacheDir: args.tuCacheDir } : {}),
     ...(args.maxGraphNodes !== undefined ? { maxGraphNodes: args.maxGraphNodes } : {}),
     ...(args.maxGraphEdges !== undefined ? { maxGraphEdges: args.maxGraphEdges } : {}),
+    ...(args.scip.length ? { scipPaths: args.scip } : {}),
   };
+  if (args.auto) await autoDetect(args, codebaseOptsObj);
   let bundle: IngestBundle;
   try {
-    bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations, overlayUrl: args.overlayUrl, factUrl: args.factUrl, codebaseOpts: Object.keys(codebaseOptsObj).length > 0 ? codebaseOptsObj : undefined });
+    bundle = await runBpIngest({ repoRoot: args.repo, postgresUrls: args.pg, sqlitePaths: args.sqlite, migrationDirs: args.migrations, repoId: args.repoId, maxFileBytes: args.maxFileBytes, overlayUrl: args.overlayUrl, factUrl: args.factUrl, codebaseOpts: Object.keys(codebaseOptsObj).length > 0 ? codebaseOptsObj : undefined });
   } catch (e) { console.error(`bp-ingest failed: ${(e as Error).message}`); return 1; }
   if (args.json) {
     const { files, ...repoRest } = bundle.repo;
     console.log(JSON.stringify({ ...bundle, repo: { ...repoRest, files_count: files.length } }));
   } else {
-    console.log(`bundle_sha256 ${bundle.bundle_sha256}\n${bundle.blocks.length} block(s)`);
+    console.log(`bundle_sha256 ${bundle.bundle_sha256}\n${bundle.blocks.length} block(s)${bundle.codebase.cap_hit.length ? ` truncated=true cap_hit=${bundle.codebase.cap_hit.join(",")}` : ""}`);
     for (const b of bundle.blocks) console.log(`- [${b.code}] ${b.scope}: ${b.message}\n    hint: ${b.resolution_hint}`);
   }
   return 0;

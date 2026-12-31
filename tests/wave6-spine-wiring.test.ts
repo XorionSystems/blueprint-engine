@@ -246,7 +246,7 @@ describe("Wave 6 Serial Spine — Migrations, S25 Hybrid Kernel, Drift Wire, App
     const travRes = await ingestCodebase(repoDir, { repo_id: "git:fake", commit_sha: "abc", tree_sha: "def", max_file_bytes: 1024, files: [{ path: "../escape.cpp", blob_sha: "1", size: 10 }], excluded: [], lockfiles: [], lockfile_manifest_sha256: "0", repo_sha256: "0" });
     expect(travRes.blocks.some((b) => b.code === "UNSAFE_REPO_PATH")).toBe(true);
     const extRepo = mkTmp();
-    gitCommitRepo(extRepo, { "dyn.tpp": 'void f(){ dlopen("x.so", 0); }\n', "big.cpp": `${" ".repeat(1_100_000)}\nvoid g(){ dlopen("y.so", 0); }\n`, "openapi.json": `{"openapi":"3.1.0","pad":"${"a".repeat(1_100_000)}"}\n`, "schema.graphql": "type Query { ping: String }\n" });
+    gitCommitRepo(extRepo, { "dyn.tpp": 'void f(){ dlopen("x.so", 0); }\n', "big.cpp": `${" ".repeat(4_300_000)}\nvoid g(){ dlopen("y.so", 0); }\n`, "openapi.json": `{"openapi":"3.1.0","pad":"${"a".repeat(4_300_000)}"}\n`, "schema.graphql": "type Query { ping: String }\n" });
     const extBundle = await runBpIngest({ repoRoot: extRepo });
     expect(extBundle.codebase.seams.dynamic_count).toBeGreaterThan(0); expect(extBundle.codebase.seams.kinds).toContain("GRAPHQL");
     expect(extBundle.blocks.some((b) => b.code === "SEAM_COVERAGE_INCOMPLETE" && b.scope === "repo:big.cpp")).toBe(true);

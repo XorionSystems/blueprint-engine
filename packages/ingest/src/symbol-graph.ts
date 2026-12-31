@@ -11,11 +11,11 @@ import type { PrecisionTier } from "../../overlay/src/types.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
 
-export const DEFAULT_MAX_GRAPH_NODES = 500;
-export const DEFAULT_MAX_GRAPH_EDGES = 1500;
+export const DEFAULT_MAX_GRAPH_NODES = 10_000;
+export const DEFAULT_MAX_GRAPH_EDGES = 40_000;
 
-export type SymbolNodeKind = "cpp_record" | "cpp_function" | "cpp_header" | "ts_function" | "ts_class" | "ts_module" | "go_function" | "go_type" | "py_class" | "py_function" | "rust_type" | "rust_function" | "jvm_type" | "jvm_function" | "dotnet_type" | "dotnet_function" | "swift_type" | "swift_function" | "ruby_type" | "ruby_function" | "php_type" | "php_function" | "shell_function" | "sql_object" | "hcl_block" | "poly_type" | "poly_function" | "file_module" | "seam";
-export type GraphEdgeKind = "CONTAINS" | "INCLUDES" | "IMPORTS" | "CALLS" | "EXPOSES_SEAM";
+export type SymbolNodeKind = "cpp_record" | "cpp_function" | "cpp_header" | "ts_function" | "ts_class" | "ts_module" | "go_function" | "go_type" | "py_class" | "py_function" | "rust_type" | "rust_function" | "jvm_type" | "jvm_function" | "dotnet_type" | "dotnet_function" | "swift_type" | "swift_function" | "ruby_type" | "ruby_function" | "php_type" | "php_function" | "shell_function" | "sql_object" | "hcl_block" | "poly_type" | "poly_function" | "file_module" | "seam" | "scip_symbol" | "db_table" | "db_column" | "db_migration";
+export type GraphEdgeKind = "CONTAINS" | "INCLUDES" | "IMPORTS" | "CALLS" | "EXPOSES_SEAM" | "DEFINES" | "REFERENCES" | "HAS_COLUMN" | "REFERENCES_FK";
 
 export interface ExtractedSymbolNode { logical_node_id: string; file_path: string; symbol_name: string; kind: SymbolNodeKind; line: number | null; precision_tier: PrecisionTier; summary_text: string; }
 export interface ExtractedGraphEdge { from_node_id: string; to_node_id: string; edge_kind: GraphEdgeKind; precision_tier: PrecisionTier; }

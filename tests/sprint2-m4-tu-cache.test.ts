@@ -156,9 +156,9 @@ describe("M4: repo-namespaced content-addressed C++ TU cache", () => {
     expect((await ingest(repo, cache)).hits).toBe(1);
   }, 60_000);
   test("25-TU first-ingest cap is preserved cold and warm, and an explicit maxClangFiles is honoured", async () => {
-    expect(DEFAULT_MAX_CLANG_FILES).toBe(25);
+    expect(DEFAULT_MAX_CLANG_FILES).toBe(250);
     const repo = mkRepo(Object.fromEntries(Array.from({ length: 27 }, (_, i) => [`t${String(i).padStart(2, "0")}.cpp`, `int f${i}() { return ${i}; }\n`]))), cache = mkCache();
-    const cold = await ingest(repo, cache), warm = await ingest(repo, cache), capped = await ingest(repo, cache, { maxClangFiles: 3 });
+    const cold = await ingest(repo, cache, { maxClangFiles: 25 }), warm = await ingest(repo, cache, { maxClangFiles: 25 }), capped = await ingest(repo, cache, { maxClangFiles: 3 });
     expect([cold.facts.clang_tus, cold.hits, cold.misses]).toEqual([25, 0, 25]); expect([warm.facts.clang_tus, warm.hits, warm.misses]).toEqual([25, 25, 0]);
     expect(warm.canonical).toBe(cold.canonical); expect(entries(cache, repo).length).toBe(25); expect([capped.facts.clang_tus, capped.hits, capped.misses]).toEqual([3, 3, 0]);
   }, 120_000);

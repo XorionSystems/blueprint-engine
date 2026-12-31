@@ -130,7 +130,7 @@ describe("Wave 3D: All 7 Wave 3A Core P1 Regressions", () => {
     const tsBundle = await runBpIngest({ repoRoot: initGitRepo({ "src/calc.ts": "export function add(a: number, b: number) { return a + b; }\n", "tests/calc.test.ts": 'import { add } from "../src/calc";\nadd(1, 2);\n' }) });
     expect(planImpactedTests(["src/calc.ts"], tsBundle.codebase.graph, { repo: tsBundle.repo, blocks: [{ code: "FRONTEND_MISSING", scope: "typescript:scip" }] }).full_suite_required).toBe(false);
     for (const blk of [{ code: "CPP_PARTIAL_EXTRACTION", scope: "cpp" }, { code: "FRONTEND_FAILED", scope: "typescript" }, { code: "FRONTEND_TIMEOUT", scope: "go" }, { code: "FRONTEND_MISSING", scope: "cpp" }]) {
-      const p = planImpactedTests(["src/calc.ts"], tsBundle.codebase.graph, { repo: tsBundle.repo, blocks: [blk] });
+      const p = planImpactedTests([blk.code.startsWith("FRONTEND_") ? ({ typescript: "src/calc.ts", go: "src/calc.go", cpp: "src/calc.cpp" } as Record<string, string>)[blk.scope]! : "src/calc.ts"], tsBundle.codebase.graph, { repo: tsBundle.repo, blocks: [blk] });
       expect(p.full_suite_required).toBe(true); expect(p.fallback_reasons).toContain(blk.code);
     }
   }, 60_000);

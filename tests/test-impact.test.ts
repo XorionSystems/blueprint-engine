@@ -144,6 +144,8 @@ describe("bp-gate test-impact CLI & path confinement", () => {
     const truncDepth = planImpactedTests(["src/a.ts"], b.codebase.graph, { repo: b.repo, maxDepth: 1 });
     expect(truncDepth.full_suite_required).toBe(true); expect(truncDepth.fallback_reasons).toContain("MAX_DEPTH_EXCEEDED");
     const exclPlan = planImpactedTests(["src/a.ts"], b.codebase.graph, { repo: { ...b.repo, excluded: [{ path: "tests/big.test.ts", reason: "OVERSIZED", size: 2_000_000 }] } });
-    expect(exclPlan.full_suite_required).toBe(true); expect(exclPlan.fallback_reasons).toContain("SEAM_COVERAGE_INCOMPLETE");
+    expect(exclPlan.fallback_reasons).not.toContain("SEAM_COVERAGE_INCOMPLETE"); // unrelated oversized file no longer forces the full suite
+    const exclChanged = planImpactedTests(["src/a.ts", "tests/big.test.ts"], b.codebase.graph, { repo: { ...b.repo, excluded: [{ path: "tests/big.test.ts", reason: "OVERSIZED", size: 2_000_000 }] } });
+    expect(exclChanged.full_suite_required).toBe(true); expect(exclChanged.fallback_reasons).toContain("SEAM_COVERAGE_INCOMPLETE");
   }, 60_000);
 });
