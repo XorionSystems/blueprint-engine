@@ -1,45 +1,54 @@
 /** `bp run` / `bp init` commands (pure functions + thin argv main). */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { join, sep } from "node:path";
 import { detectStackPacks, inferGoalProfiles, initProjectProfile, type StackPack } from "./adaptive.ts";
 import { checkBuild, checkClaims, checkPrep, checkProve, checkRisk, computeRiskTier, goalTier, loadReceipts, loadRun, maxTier, reconcileGitDiff, safeWriteBlueprintFile, saveRun, sealReceipt, STAGES, TIER_RANK, verifyReceipts, type Failure, type RunManifest, type Stage } from "./manifest.ts";
 import { compileResearchTruthPacket, demoteStale, sha256, type ResearchInput } from "./research.ts";
 import { runWireChecks, type WireInput } from "./wire-check.ts";
 
 export { initProjectProfile };
+const git = (root: string, args: string[]) => { const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" }); return { ok: r.status === 0, out: (r.stdout ?? "").split("\n").filter(Boolean) }; };
 export interface StartOpts { id?: string; now?: number; bins?: string[]; research?: Partial<ResearchInput> }
 export function runStart(root: string, goal: string, files: string[] = [], o: StartOpts = {}): { manifest: RunManifest; packs: StackPack[] } {
-  const now = o.now ?? Date.now(), packs = detectStackPacks(root, o.bins);
+  const now = o.now ?? Date.now(), base = git(root, ["rev-parse", "HEAD"]), packs = detectStackPacks(root, o.bins);
   const tier = maxTier(computeRiskTier(files.map((file) => ({ file }))), goalTier(goal, files)), { profiles, cells } = inferGoalProfiles(goal, files, TIER_RANK[tier] < 2);
   const r = compileResearchTruthPacket({ repoRoot: root, goal, files, now, ...o.research });
   const manifest: RunManifest = {
     id: o.id ?? `r-${sha256(goal + now).slice(0, 12)}`, goal, risk_tier: tier, stage: "RESEARCH", truth_packet: r.claims, invariants: [], profiles,
     failure_matrix: Object.fromEntries(cells.map((c) => [c, ""])), required_cells: profiles.includes("prototype") ? [] : cells, rollout_order: [], scars: r.scars,
-    touched_files: [...files], touched_boundaries: r.touched_boundaries, wire: {}, metrics: { started_at: now, rework_loops: 0, override_bypass_count: 0, post_merge_redo_count: 0, first_try_green: true },
+    touched_files: [...files], ...(base.ok && base.out[0] ? { base_commit_sha: base.out[0] } : {}), touched_boundaries: r.touched_boundaries, wire: {}, metrics: { started_at: now, rework_loops: 0, override_bypass_count: 0, post_merge_redo_count: 0, first_try_green: true },
   };
   saveRun(root, manifest);
   return { manifest, packs };
 }
 const FIX: Record<Stage, string> = { RESEARCH: "bp run check --stage research", PREP: "bp run check --stage prep", BUILD: "bp run check --stage build", WIRE: "bp run check --stage wire", PROVE: "bp run check --stage prove" };
-export interface CheckOpts { now?: number; currentHashes?: Record<string, string>; claimHashes?: Record<string, string>; gitDiffs?: { file: string; diff?: string; boundaries?: string[] }[]; gitDiffFiles?: string[] }
-const liveDiff = (root: string): { file: string }[] => {
-  if (!existsSync(join(root, ".git"))) return [];
-  const r = spawnSync("git", ["-C", root, "diff", "--name-only", "HEAD"], { encoding: "utf8" });
-  return r.status === 0 ? r.stdout.split("\n").filter(Boolean).map((file) => ({ file })) : [];
+export interface CheckOpts { now?: number; currentHashes?: Record<string, string>; claimHashes?: Record<string, string>; gitDiffs?: { file: string; diff?: string; boundaries?: string[] }[]; gitDiffFiles?: string[]; receiptKey?: string; provenanceMap?: Record<string, string> }
+/** Union of committed-since-start + working-tree + untracked; any git failure fails closed. */
+const liveDiff = (root: string, base?: string): { ok: boolean; files: { file: string }[] } => {
+  if (!existsSync(join(root, ".git"))) return { ok: true, files: [] };
+  const rs = [...(base ? [git(root, ["diff", "--name-only", `${base}...HEAD`])] : []), git(root, ["diff", "--name-only", "HEAD"]), git(root, ["ls-files", "-o", "--exclude-standard"])];
+  return rs.some((r) => !r.ok) ? { ok: false, files: [] } : { ok: true, files: [...new Set(rs.flatMap((r) => r.out))].filter((f) => !f.startsWith(".blueprint/")).map((file) => ({ file })) };
+};
+/** Real on-disk sha256 of a repo-confined, non-symlink file ("" when missing/escaping). */
+const diskSha = (root: string, ref: string): string => {
+  try { const f = join(root, ref); if (lstatSync(f).isSymbolicLink() || !lstatSync(f).isFile() || !realpathSync(f).startsWith(realpathSync(root) + sep)) return ""; return sha256(readFileSync(f, "utf8")); } catch { return ""; }
 };
 const SCHEMA_RE = /migrations?\/|\.sql$|(^|:)db:|schema/i, API_RE = /(^|:)http:|(^|\/)api\/|routes?\/|openapi|\.proto$|\.graphql$/i;
 export function runCheck(root: string, id: string, stage?: Stage | string, o: CheckOpts = {}): { ok: boolean; stage: Stage; failures: Failure[] } {
   let m = loadRun(root, id);
   const now = o.now ?? Date.now(), st = String(stage ?? m.stage).toUpperCase() as Stage;
   if (!STAGES.includes(st)) return { ok: false, stage: m.stage, failures: [{ code: "INVALID_STAGE", detail: String(stage), fix: `use one of ${STAGES.join("|")}` }] };
-  const changes = o.gitDiffs ?? (o.gitDiffFiles ? o.gitDiffFiles.map((file) => ({ file })) : liveDiff(root));
+  const key = o.receiptKey ?? process.env.BP_RECEIPT_KEY, ld = o.gitDiffs || o.gitDiffFiles ? { ok: true, files: [] } : liveDiff(root, m.base_commit_sha);
+  const changes = o.gitDiffs ?? (o.gitDiffFiles ? o.gitDiffFiles.map((file) => ({ file })) : ld.files);
   const list = [...m.touched_files.filter((f) => !changes.some((c) => c.file === f)).map((file) => ({ file })), ...changes];
   const computed = maxTier(computeRiskTier(list), goalTier(m.goal, list.map((c) => c.file))), rec = reconcileGitDiff(m, changes);
   m = rec.manifest;
   const me: RunManifest = { ...m, risk_tier: maxTier(m.risk_tier, computed) };
-  const claims = demoteStale(m.truth_packet, o.claimHashes ?? Object.fromEntries(m.truth_packet.map((c) => [c.ref ?? "", c.sha256 ?? ""])), now);
-  let failures: Failure[] = [...verifyReceipts(m, loadReceipts(root, id)), ...checkRisk(m, computed), ...(rec.ok ? [] : [{ code: rec.code, detail: rec.extra.join(","), fix: "update touched_files/boundaries (DELTA_UPDATE_REQUIRED)" }]), ...checkClaims({ ...m, truth_packet: claims })];
+  if (TIER_RANK[me.risk_tier] >= 2 && !me.required_cells.length) { me.required_cells = inferGoalProfiles(m.goal, list.map((c) => c.file), false).cells; me.failure_matrix = { ...Object.fromEntries(me.required_cells.map((c) => [c, ""])), ...m.failure_matrix }; }
+  const hashes = o.claimHashes ?? Object.fromEntries(m.truth_packet.filter((c) => c.state === "PROVEN" && c.ref).map((c) => [c.ref!, c.source_kind === "REPO_FILE" || c.source_kind === "S1_LOCKFILE_ADVISORY" ? diskSha(root, c.ref!) : o.provenanceMap?.[c.ref!] ?? ""]));
+  const claims = demoteStale(m.truth_packet, hashes, now);
+  let failures: Failure[] = [...(ld.ok ? [] : [{ code: "GIT_DIFF_FAILED", detail: "git diff/ls-files failed", fix: "repair git state; check fails closed" }]), ...verifyReceipts(m, loadReceipts(root, id), key), ...checkRisk(m, computed), ...(rec.ok ? [] : [{ code: rec.code, detail: rec.extra.join(","), fix: "update touched_files/boundaries (DELTA_UPDATE_REQUIRED)" }]), ...checkClaims(m).filter((f) => f.code === "S2_LAUNDERING_FORBIDDEN"), ...checkClaims({ ...m, truth_packet: claims })];
   if (st === "PREP") failures.push(...checkPrep(me, now));
   else if (st === "BUILD") failures.push(...checkBuild(me, o.currentHashes ?? {}));
   else if (st === "WIRE") {
@@ -48,7 +57,7 @@ export function runCheck(root: string, id: string, stage?: Stage | string, o: Ch
   } else if (st === "PROVE") failures.push(...checkProve(me));
   const ok = !failures.length, idx = STAGES.indexOf(st);
   if (ok && m.stage === st) {
-    if (idx < STAGES.length - 1 || loadReceipts(root, id).at(-1)?.stage !== "PROVE") sealReceipt(root, id, st, me.risk_tier, m.touched_files, now);
+    if (idx < STAGES.length - 1 || loadReceipts(root, id).at(-1)?.stage !== "PROVE") sealReceipt(root, m, st, me.risk_tier, now, key);
     if (idx < STAGES.length - 1) saveRun(root, { ...m, stage: STAGES[idx + 1]! });
   } else if (!ok) saveRun(root, { ...m, metrics: { ...m.metrics, rework_loops: m.metrics.rework_loops + 1, first_try_green: false } });
   return { ok, stage: st, failures: failures.map((f) => ({ ...f, fix: `${f.fix} (then: ${FIX[st]})` })) };

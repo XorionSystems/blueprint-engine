@@ -14,7 +14,7 @@ export const handleStartRun = (a: { repoRoot: string; goal: string; files?: stri
   const { manifest: m, packs } = runStart(a.repoRoot, a.goal, a.files ?? [], a.id ? { id: a.id } : {});
   return { id: m.id, risk_tier: m.risk_tier, stage: m.stage, profiles: m.profiles, required_cells: m.required_cells, test_runner: packs[0]?.test_runner ?? null };
 };
-export const handleCheckRun = (a: { repoRoot: string; id: string; stage?: Stage }) => runCheck(a.repoRoot, a.id, a.stage);
+export const handleCheckRun = (a: { repoRoot: string; id: string; stage?: Stage }) => runCheck(a.repoRoot, a.id, a.stage, {}); // never forward gitDiffs/claimHashes/now from MCP args
 export const handleGetRun = (a: { repoRoot: string; id: string }) => { const m = loadRun(a.repoRoot, a.id); return { id: m.id, goal: m.goal, risk_tier: m.risk_tier, stage: m.stage, profiles: m.profiles, invariants: m.invariants.length, rework_loops: m.metrics.rework_loops }; };
 export const handleBrief = (a: { repoRoot: string; goal: string; files?: string[] }) => {
   const f = a.files ?? [], p = inferGoalProfiles(a.goal, f);

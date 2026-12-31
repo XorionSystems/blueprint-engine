@@ -24,7 +24,7 @@ export function detectStackPacks(root: string, bins?: string[]): StackPack[] {
     return { ...p, test_runner: runner, symbols: { ...p.symbols, precision_tier: have ? "SCIP" : "LEXICAL_CANDIDATE" } };
   });
 }
-export const ALLOWLISTED_PACK_BINS = ["bun", "vitest", "pytest", "ctest", "go", "cargo", "scip-typescript", "scip-python", "scip-go", "clangd", "rust-analyzer", "otel", "sql-explain", "asan", "ubsan", "perf", "pprof"];
+export const ALLOWLISTED_PACK_BINS = ["bun", "vitest", "jest", "pytest", "ctest", "go", "cargo", "scip-typescript", "scip-python", "scip-go", "clangd", "rust-analyzer", "otel", "sql-explain", "asan", "ubsan", "perf", "pprof"];
 const META = /[^\x21-\x7e ]|[$`;|&><\\'"]/;
 const num = /^\d+$/, eq = (...v: string[]) => v;
 /** Strict per-bin argv templates: subcommand + exact-match/regex flags only. Anything else is rejected. */
@@ -43,7 +43,7 @@ function validateCmd(c: unknown, bare = false): string | null {
   const r = ARGV[bin!]; if (!r) return `args forbidden for ${bin}`;
   if (r.sub && a.shift() !== r.sub) return `only '${bin} ${r.sub}' allowed: ${JSON.stringify(c)}`;
   for (let i = 0; i < a.length; i++) {
-    const t = a[i]!, v = r.val?.[t];
+    const t = a[i]!, v = Object.hasOwn(r.val ?? {}, t) ? r.val![t] : undefined;
     if (v) { if (!v.test(a[++i] ?? "")) return `bad value for ${t}`; }
     else if (!r.flags.some((f) => (typeof f === "string" ? f === t : f.test(t)))) return `flag not allowed ${JSON.stringify(t)} for ${bin}`;
   }

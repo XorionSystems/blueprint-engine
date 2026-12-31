@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -285,3 +287,44 @@ describe("ENG-6 R1 critic fixes", () => {
     expect(R.runStart(root, "quick spike", ["src/x.ts"], { id: "sp2" }).manifest.required_cells).toEqual([]);
   });
 });
+describe("ENG-6 R2 critic fixes", () => {
+  const gx = (d: string, ...a: string[]) => spawnSync("git", ["-C", d, "-c", "user.email=t@t", "-c", "user.name=t", ...a], { encoding: "utf8" });
+  const gitRepo = (files: Record<string, string>) => { const d = repo(files); gx(d, "init", "-q"); gx(d, "add", "-A"); gx(d, "commit", "-qm", "i"); return d; };
+  test("receipts: forged receipt w/o key fails closed; dropped touched_files fails", () => {
+    const root = repo({ "package.json": "{}" }); R.runStart(root, "g", ["src/a.ts"], { id: "x1" });
+    expect(R.runCheck(root, "x1", "RESEARCH", { receiptKey: "k" }).ok).toBe(true);
+    expect(R.loadReceipts(root, "x1")[0]!.sig).toBeTruthy();
+    const f = join(root, ".blueprint/runs/x1.receipts.jsonl"), r = JSON.parse(readFileSync(f, "utf8").trim()); delete r.sig; writeFileSync(f, JSON.stringify(r) + "\n");
+    expect(codes(R.runCheck(root, "x1", "PREP", { receiptKey: "k" }).failures)).toContain("MANIFEST_STAGE_TAMPERED");
+    const r2 = repo({ "package.json": "{}" }); R.runStart(r2, "g", ["src/a.ts"], { id: "x2" }); R.runCheck(r2, "x2", "RESEARCH");
+    expect(R.loadReceipts(r2, "x2")[0]!.unsigned_local_receipt).toBe(true);
+    R.saveRun(r2, { ...R.loadRun(r2, "x2"), touched_files: [] });
+    expect(codes(R.runCheck(r2, "x2", "PREP").failures)).toContain("MANIFEST_FILES_DROPPED");
+  });
+  test("committed migration since start is detected (R3), MCP cannot override diffs", () => {
+    const root = gitRepo({ "package.json": "{}", "README.md": "x" }); R.runStart(root, "g", ["README.md"], { id: "g1" });
+    mkdirSync(join(root, "migrations")); writeFileSync(join(root, "migrations/001.sql"), "select 1;"); gx(root, "add", "-A"); gx(root, "commit", "-qm", "m");
+    const c = R.runCheck(root, "g1", "RESEARCH"); expect(codes(c.failures)).toContain("RISK_DOWNGRADE_FORBIDDEN"); expect(c.failures.find((f) => f.code === "RISK_DOWNGRADE_FORBIDDEN")!.detail).toContain("R3");
+    expect(codes(R.handleCheckRun({ repoRoot: root, id: "g1", gitDiffs: [], now: 1 } as never).failures)).toContain("DELTA_UPDATE_REQUIRED");
+    rmSync(join(root, ".git/HEAD")); expect(codes(R.runCheck(root, "g1", "RESEARCH").failures)).toContain("GIT_DIFF_FAILED");
+  });
+  test("PROVEN claims verified against real disk hash; forged kinds/URIs fail", () => {
+    const root = repo({ "package.json": "{}", "f.txt": "v1" }); R.runStart(root, "g", ["src/a.ts"], { id: "p1" });
+    const cl = (id: string, ref: string, sha256 = "h") => ({ id, text: "", state: "PROVEN" as const, source_kind: "REPO_FILE", ref, sha256, ttl_ms: 1e12, bound_at: Date.now() });
+    R.saveRun(root, { ...R.loadRun(root, "p1"), truth_packet: [cl("ok", "f.txt", createHash("sha256").update("v1").digest("hex")), cl("gone", "nope.txt"), cl("ftp", "ftp://evil/x")] });
+    let f = R.runCheck(root, "p1", "RESEARCH").failures; expect(f.filter((x) => x.code === "CLAIM_STALE").map((x) => x.detail)).toEqual(["gone", "ftp"]); expect(codes(f)).toContain("S2_LAUNDERING_FORBIDDEN");
+    writeFileSync(join(root, "f.txt"), "v2"); f = R.runCheck(root, "p1", "RESEARCH").failures;
+    expect(f.filter((x) => x.code === "CLAIM_STALE").map((x) => x.detail)).toContain("ok");
+  });
+  test("DOC only R0 when path tier is R1; P2s", () => {
+    const t = (f: string) => R.classifySemanticRiskTier(f);
+    expect([t("CMakeLists.txt"), t("requirements.txt"), t("docs/001.sql"), t("docs/api.hpp"), t("docs/guide.md")]).toEqual(["R2", "R2", "R3", "R3", "R0"]);
+    const bad = (c: string) => R.validateExternalPack({ id: "x", test_runner: "bun test", probes: [c] });
+    expect(() => bad("perf stat constructor")).not.toThrow(); expect(() => bad("perf stat __proto__")).not.toThrow();
+    expect(R.ALLOWLISTED_PACK_BINS).toContain("jest");
+    const root = repo({ "package.json": "{}" }); R.runStart(root, "quick spike", ["src/x.ts"], { id: "q" });
+    R.saveRun(root, { ...R.loadRun(root, "q"), goal: "quick spike" });
+    expect(codes(R.runCheck(root, "q", "PREP", { gitDiffs: [{ file: "src/billing/a.ts" }] }).failures)).toContain("CHECKLIST_THEATER_REJECTED");
+  });
+});
+
