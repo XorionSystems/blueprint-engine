@@ -22,7 +22,7 @@ export const VALID_EDGE_KINDS: ReadonlySet<TraceEdgeKind> = new Set([
   "HTTP_CALL", "SQL_QUERY", "SYSCALL_IO", "SYSCALL_NET", "DLOPEN_LOAD", "FUNCTION_CALL", "SANITIZER_FINDING", "EXEC", "SECRET_ACCESS", "PRIV_ESC",
 ]);
 
-const ENUM_LIKE = /^[A-Z][A-Z0-9_]{1,39}$/, FIELD_NAME = /^[A-Za-z_][\w-]{0,63}$/;
+const ENUM_LIKE = /^[A-Z][A-Z_]{1,39}$/, SENSITIVE_FIELD = /(secret|token|key|pass|seed|totp|mfa|otp|ssn|passport|card|cvv|auth|cred|hash|sig)/i, FIELD_NAME = /^[A-Za-z_][\w-]{0,63}$/;
 /** Infers `{field: {type, nullable, enum_values?}}` (<= 64 fields, depth 2, dotted names) from a JSON payload without retaining values other than enum-like constants. */
 export function inferObservedFields(body: unknown): Record<string, ObservedField> {
   const out: Record<string, ObservedField> = {};
@@ -33,7 +33,7 @@ export function inferObservedFields(body: unknown): Record<string, ObservedField
       if (!FIELD_NAME.test(k) || scrubLiteral(k).scrubbed) continue;
       const name = prefix + k, f: ObservedField = { type: null, nullable: val === null };
       if (val !== null) f.type = Array.isArray(val) ? "array" : typeof val;
-      if (typeof val === "string") { if (ENUM_LIKE.test(val) && !scrubLiteral(val).scrubbed) f.enum_values = [val]; else f.non_enum_string = true; }
+      if (typeof val === "string") { if (!SENSITIVE_FIELD.test(k) && ENUM_LIKE.test(val) && !scrubLiteral(val).scrubbed) f.enum_values = [val]; else f.non_enum_string = true; }
       out[name] = f;
       if (depth < 2 && val && typeof val === "object") walk(val, `${name}.`, depth + 1);
     }

@@ -23,10 +23,12 @@ export function verifyHoldActorSig(secret: string, holdId: string, action: strin
 export function appendBoundedAudit(prev: ReadonlyArray<HoldAuditEntry>, entry: HoldAuditEntry): HoldAuditEntry[] {
   const all = [...prev, entry];
   if (all.length <= MAX_HOLD_AUDIT_ENTRIES) return all;
-  const older = all.slice(0, all.length - (MAX_HOLD_AUDIT_ENTRIES - 1)), recent = all.slice(older.length);
+  const pin = all[0]!.action === "CREATE" ? all[0]! : null; // the CREATE entry is never folded away
+  const body = pin ? all.slice(1) : all, keep = MAX_HOLD_AUDIT_ENTRIES - 1 - (pin ? 1 : 0);
+  const older = body.slice(0, body.length - keep), recent = body.slice(older.length);
   const count = older.reduce((n, e) => n + (e.action === "COMPACT" ? e.compacted_count ?? 0 : 1), 0);
   const compact: HoldAuditEntry = { at_iso: entry.at_iso, action: "COMPACT", actor: "system", detail: "older audit entries compacted", compacted_count: count, audit_compacted_sha256: sha256Hex(canonicalJson(older)) };
-  return [compact, ...recent];
+  return pin ? [pin, compact, ...recent] : [compact, ...recent];
 }
 
 const MAX_TTL_MS = 30 * 24 * 3600 * 1000;
@@ -61,7 +63,8 @@ export class PgProvisionalHoldStore {
   constructor(sqlOrUrl: SQL | string, opts?: PgProvisionalHoldStoreOptions) {
     this.sql = typeof sqlOrUrl === "string" ? createPgPool(sqlOrUrl) : sqlOrUrl;
     this.ownsSql = typeof sqlOrUrl === "string";
-    this.actorSecret = opts?.actorSecret || undefined;
+    if (opts?.actorSecret !== undefined && (typeof opts.actorSecret !== "string" || opts.actorSecret === "")) throw new Error("INVALID_ACTOR_SECRET");
+    this.actorSecret = opts?.actorSecret;
     this.autoEscalate = opts?.autoEscalate === true;
     this.defaultAllowedHumans = [...new Set((opts?.defaultAllowedHumans ?? []).map((h) => h.trim()).filter(Boolean))];
   }
@@ -88,7 +91,7 @@ export class PgProvisionalHoldStore {
 
   async escalateExpired(): Promise<string[]> {
     return this.sql.begin(async (tx) => {
-      const due = (await tx`SELECT hold_id::text, audit_json FROM provisional_holds WHERE status IN ('ACTIVE', 'RENEWED') AND clock_timestamp() >= expires_at FOR UPDATE`) as Array<{ hold_id: string; audit_json: unknown }>;
+      const due = (await tx`SELECT hold_id::text, audit_json FROM provisional_holds WHERE status IN ('ACTIVE', 'RENEWED') AND clock_timestamp() >= expires_at ORDER BY hold_id FOR UPDATE SKIP LOCKED`) as Array<{ hold_id: string; audit_json: unknown }>;
       for (const h of due) {
         const audit = appendBoundedAudit(parseAudit(h.audit_json), { at_iso: new Date().toISOString(), action: "ESCALATE", actor: "system", detail: "expired without S1 resolution" });
         await tx`UPDATE provisional_holds SET status = 'ESCALATED_EXPIRED', audit_json = ${JSON.stringify(audit)}::jsonb WHERE hold_id = ${h.hold_id}::uuid`;

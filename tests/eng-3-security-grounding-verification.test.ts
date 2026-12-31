@@ -255,10 +255,10 @@ describe("ENG-3 Step 1C/5 truth2 trace mining", () => {
     const id = "http:billing/GET/v1/invoices/{param}";
     const declared = [{ boundary_id: id, fields: { status: { type: "string", enum: ["OPEN", "PAID"] }, total: { type: "number", nullable: false }, memo: { type: "string", nullable: true } } }];
     const cap = (body: unknown) => ingestHttpCaptures([{ service: "billing", method: "GET", url: "/v1/invoices/5", body }], map).edges;
-    const r = mineRuntimeTraces(cap({ status: "DISPUTED_V2", total: null, memo: null }), declared, map);
+    const r = mineRuntimeTraces(cap({ status: "DISPUTED_ONLY", total: null, memo: null }), declared, map);
     expect(r.edges).toEqual([]);
     expect(r.findings.map((f) => [f.kind, f.drift, f.field, f.witness.observed, f.observation_count]).sort()).toEqual([
-      ["CONTRACT_DRIFT", "NULL_ON_NON_NULLABLE", "total", null, 1], ["CONTRACT_DRIFT", "UNDECLARED_ENUM_VALUE", "status", "DISPUTED_V2", 1],
+      ["CONTRACT_DRIFT", "NULL_ON_NON_NULLABLE", "total", null, 1], ["CONTRACT_DRIFT", "UNDECLARED_ENUM_VALUE", "status", "DISPUTED_ONLY", 1],
     ]);
     expect(mineRuntimeTraces(cap({ status: "PAID", total: 5, memo: null }), declared, map).findings).toEqual([]);
     expect(mineRuntimeTraces(cap({ status: "paid for by alice@example.com", total: 5 }), declared, map).findings[0]!.witness.observed).toBe("<non-enum-like string>");
@@ -282,5 +282,55 @@ describe("ENG-3 Wall #6a KeyRing", () => {
     expect(() => signWithKeyRing({ ...ring, active_kid: "k3" }, "p")).toThrow("KEYRING_REVOKED_KID");
     expect(() => signWithKeyRing({ ...ring, active_kid: "zz" }, "p")).toThrow("KEYRING_UNKNOWN_OR_EMPTY_KID");
     expect(() => signWithKeyRing({ ...ring, keys: { k2: "" } }, "p")).toThrow("KEYRING_UNKNOWN_OR_EMPTY_KID");
+  });
+});
+
+describe("ENG-3 R1 critic regressions", () => {
+  test("every bare provider prefix redacts without key=; benign code preserved", () => {
+    const body = "A1b2C3d4E5f6G7h8I9j0K1l2";
+    for (const t of [`whsec_${body}`, `glpat-${body}`, `sk-${body}`, `sk-or-v1-${body}`, `hf_${body}`, `npm_${body}`, `gsk_${body}`, `xai_${body}`, `xai-${body}`, `exa_${body}`, `bp_api_${body}`, "password=Pa55w0rd(x", `Basic ${"dXNlcjpQYXNzd29yZDEyMw=="}`, `bearer ${body}`, `Bearer ${"a".repeat(16)}`]) {
+      const r = sanitizeUntrustedText(`x ${t} y`);
+      expect(r.redacted).toBe(true);
+      expect(r.text).toContain("[REDACTED_SECRET]");
+      expect(r.text).not.toContain(body.slice(2, 14));
+      expect(r.text).not.toContain("Pa55w0rd");
+    }
+    for (const ok of ["password: string", "apiKey?: number", "apiKey = validateKey(x)", "token = getToken()", "ts=1700000000"]) expect(sanitizeUntrustedText(ok).text).toBe(ok);
+    expect(sanitizeUntrustedText("a‮b").redacted).toBe(true);
+    expect(sanitizeUntrustedText("x".repeat(40_000)).text.length).toBe(40_000);
+    expect(() => new PgProvisionalHoldStore({} as never, { actorSecret: "" })).toThrow("INVALID_ACTOR_SECRET");
+  });
+  test("drift: partial boundary coverage + http prefix + windowMs", () => {
+    const obs = { edge_kind: "SQL_QUERY" as const, source_component: "svc", target_shape: "q", operation: "SELECT", status_class: "OK" as const, observation_count: 3, precision_tier: "RUNTIME_TRACE_VERIFIED" as const, metadata_shape: {}, boundary_ids: ["db:core/public.invoices", "db:core/public.users"] };
+    const r = detectContractDrift([{ edge_kind: "SQL_QUERY", source_component: "svc", target_shape: "x", boundary_id: "db:core/public.invoices" }], [obs]);
+    expect(r.drift_events.some((e) => e.kind === "RUNTIME_ONLY_SQL_SEAM" && e.detail.includes("db:core/public.users"))).toBe(true);
+    const h = { ...obs, edge_kind: "HTTP_CALL" as const, boundary_ids: ["http:api/GET/file.exe"] };
+    const r2 = detectContractDrift([{ edge_kind: "HTTP_CALL", source_component: "svc", target_shape: "x", boundary_id: "http:api/GET/file" }], [h]);
+    expect(r2.drift_events.some((e) => e.kind === "RUNTIME_ONLY_HTTP_SEAM")).toBe(true);
+    expect(() => detectContractDrift([], [obs], { windowMs: 0 })).toThrow("INVALID_WINDOW_MS");
+  });
+  test("OSV re-introduced range, max severity, pagination fail-closed", async () => {
+    const ev = JSON.stringify({ id: "OSV-1", affected: [{ package: { ecosystem: "npm", name: "p" }, ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "1.2.3" }, { introduced: "2.0.0" }] }] }] });
+    expect(parseOsv(ev).packages[0]!.unfixed_vulnerable).toBe(true);
+    const paged = JSON.stringify({ vulns: [JSON.parse(ev)], next_page_token: "abc" });
+    const res = await scanAdvisoriesFailClosed({ fetchUpstream: async () => ({ status: 200, body: paged }), format: "OSV", currentVersion: "1.0.0" });
+    expect(res.ok).toBe(false);
+  });
+  test("trace fields never retain TOTP / secret-ish enum values", async () => {
+    const { inferObservedFields } = await import("../packages/forge/truth2-traces/sanitizer.ts");
+    const f = inferObservedFields({ totp_seed: "JBSWY3DPEHPK3PXP", secret_code: "ALPHA_BETA", status: "DISPUTED_ONLY", state: "OPEN", postcode: "SW1A2AA" });
+    expect(f["totp_seed"]!.enum_values).toBeUndefined();
+    expect(f["secret_code"]!.enum_values).toBeUndefined();
+    expect(f["postcode"]!.enum_values).toBeUndefined();
+    expect(f["status"]!.enum_values).toEqual(["DISPUTED_ONLY"]);
+    expect(f["state"]!.enum_values).toEqual(["OPEN"]);
+  });
+  test("S2: future issue, bad SHA, uppercase IPv6 private", async () => {
+    const claim: DecayClaim = { tier: "T0_PROVEN_MECHANICAL", state: "PROVEN", kind: "cve", issued_at_ms: 2_000, bound_shas: { a: "abcdef0123456789" } };
+    const sha = { a: "abcdef0123456789" };
+    expect(evaluateClaimDecay(claim, 1_000, sha)).toMatchObject({ state: "STALE", may_clear_block: false, reasons: ["ISSUED_IN_FUTURE"] });
+    expect(evaluateClaimDecay({ ...claim, issued_at_ms: 500, bound_shas: { a: "" } }, 1_000, { a: "" }).state).toBe("STALE");
+    expect(evaluateClaimDecay({ ...claim, issued_at_ms: 500 }, 1_000, sha).state).toBe("PROVEN");
+    for (const ip of ["FE80::1", "::FFFF:127.0.0.1"]) expect((await validatePublicHttpsUrlWithDns("https://example.com/", () => [ip])).ok).toBe(false);
   });
 });

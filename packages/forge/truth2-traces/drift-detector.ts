@@ -37,7 +37,7 @@ const HIGH_KINDS: ReadonlySet<TraceEdgeKind> = new Set(["DLOPEN_LOAD", "SYSCALL_
 const edgeKey = (e: { edge_kind: TraceEdgeKind; source_component: string; target_shape: string }) =>
   JSON.stringify([e.edge_kind, e.source_component, e.target_shape]);
 /** declared `boundary_id` covers an observed id when equal, or when the declared table id is the parent of an observed column id. */
-const covers = (declared: string, observed: string) => observed === declared || observed.startsWith(`${declared}.`);
+const covers = (declared: string, observed: string) => observed === declared || (declared.startsWith("db:") && observed.startsWith(`${declared}.`));
 
 /** Largest total weight inside any sliding window of `windowMs` (untimestamped observations count in every window). */
 function maxInWindow(obs: ReadonlyArray<[number | null, number]>, windowMs: number): number {
@@ -58,6 +58,7 @@ export function detectContractDrift(
   opts: { minObservationsForDrift?: number; windowMs?: number } = {},
 ): DriftAnalysisResult {
   const minObs = opts.minObservationsForDrift ?? 2;
+  if (opts.windowMs !== undefined && !(opts.windowMs > 0)) throw new Error("INVALID_WINDOW_MS: windowMs must be > 0");
   const staticMap = new Map<string, DeclaredStaticEdge>();
   for (const s of declaredStatic) staticMap.set(edgeKey(s), s);
 
@@ -91,6 +92,18 @@ export function detectContractDrift(
     } else {
       coldPreserved += 1;
       union_edges.push({ ...rec, status: "OBSERVED_NONE_STATIC_REACHABLE", observation_count: 0 });
+    }
+  }
+
+  // 1b. Partial coverage: every observed boundary id on a matched edge must itself be declared; uncovered ids are runtime-only drift.
+  const declaredIds = [...staticMap.values()].flatMap((s) => (s.boundary_id ? [s.boundary_id] : []));
+  for (const k of matchedKeys) {
+    const d = dynamicAgg.get(k)!;
+    if (d.edge_kind === "SANITIZER_FINDING") continue;
+    for (const id of d.boundary_ids ?? []) {
+      if (declaredIds.some((decl) => covers(decl, id))) continue;
+      union_edges.push({ edge_kind: d.edge_kind, source_component: d.source_component, target_shape: d.target_shape, observation_count: d.observation_count, boundary_id: id, status: "RUNTIME_ONLY" });
+      drift_events.push({ kind: RUNTIME_DRIFT_KIND[d.edge_kind], severity: HIGH_KINDS.has(d.edge_kind) ? "HIGH" : "MEDIUM", source_component: d.source_component, target_shape: d.target_shape, observation_count: d.observation_count, detail: `Runtime-only ${d.edge_kind} observed on undeclared boundary ${id} (edge only partially covered by static contract)` });
     }
   }
 

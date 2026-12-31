@@ -129,6 +129,8 @@ export async function validatePublicHttpsUrlWithDns(url: string, resolveHostIps?
   let ips: string[];
   try { ips = [...(await resolveHostIps(host))]; } catch { return no("DNS_FAILED"); }
   if (ips.length === 0) return no("DNS_EMPTY");
+  if (ips.some((ip) => typeof ip !== "string")) return no("DNS_PRIVATE_OR_INVALID:non-string");
+  ips = ips.map((ip) => ip.trim().toLowerCase()); // FE80::1 / ::FFFF:127.0.0.1 must hit the same private-range checks as lowercase
   for (const ip of ips) {
     const v4 = parseIpv4Quad(ip);
     if (typeof ip !== "string" || ip.includes("%") || (!v4 && !ip.includes(":")) || (v4 ? isPrivateOrReservedIpv4(ip) : isPrivateOrReservedIpv6(ip))) return no(`DNS_PRIVATE_OR_INVALID:${String(ip)}`);
@@ -155,10 +157,15 @@ export function evaluateClaimDecay(claim: DecayClaim, nowUtcMs: number, currentB
   const ttl = claim.ttl_ms ?? DEFAULT_CLAIM_DECAY_MS[claim.kind ?? ""], reasons: string[] = [];
   if (![nowUtcMs, claim.issued_at_ms].every((n) => Number.isFinite(n) && n >= 0)) reasons.push("BAD_TIMESTAMP");
   else if (!(typeof ttl === "number" && Number.isFinite(ttl) && ttl > 0)) reasons.push("TTL_MISSING");
+  else if (claim.issued_at_ms > nowUtcMs) reasons.push("ISSUED_IN_FUTURE");
   else if (nowUtcMs > claim.issued_at_ms + ttl) reasons.push("TTL_EXPIRED");
-  const keys = Object.keys(claim.bound_shas);
+  const keys = Object.keys(claim.bound_shas ?? {});
   if (keys.length === 0) reasons.push("NO_BOUND_SHAS");
-  for (const k of keys) if (currentBoundShas[k] !== claim.bound_shas[k]) reasons.push(`SHA_SHIFT:${k}`);
+  const validSha = (v: unknown) => typeof v === "string" && /^[0-9a-f]{16,64}$/i.test(v);
+  for (const k of keys) {
+    if (!validSha(claim.bound_shas[k]) || !validSha(currentBoundShas?.[k])) reasons.push(`BAD_SHA:${k}`);
+    else if (currentBoundShas[k]!.toLowerCase() !== claim.bound_shas[k]!.toLowerCase()) reasons.push(`SHA_SHIFT:${k}`);
+  }
   return reasons.length ? out("STALE", ...reasons) : out("PROVEN");
 }
 

@@ -56,9 +56,10 @@ export function canonicalJson(value: unknown): string {
 export { hasBidiOrControl, stripControlAndBidi } from "./redact.ts";
 
 /** A6: sanitizer before persistence or `< 2 KB` MCP rendering; delegates to the single strong redactor (`redact.ts`). */
-export function sanitizeUntrustedText(text: string, opts: { redactPii?: boolean } = {}): { text: string; redacted: boolean } {
-  const r = scrubLiteral(text, { pii: opts.redactPii !== false });
-  return { text: r.value, redacted: r.scrubbed > 0 };
+export function sanitizeUntrustedText(text: string, opts: { redactPii?: boolean; maxBytes?: number } = {}): { text: string; redacted: boolean } {
+  // No implicit clipping of persisted text: only an explicit caller-provided bound truncates.
+  const r = scrubLiteral(text, { pii: opts.redactPii !== false, maxChars: opts.maxBytes ?? Number.POSITIVE_INFINITY });
+  return { text: r.value, redacted: r.value !== text };
 }
 
 /** B1: Expands camelCase, ACRONYMWord, snake_case, and C++/path separators for identifier-safe FTS. */

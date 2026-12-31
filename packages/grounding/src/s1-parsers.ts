@@ -45,6 +45,7 @@ export interface ParsedAdvisory { source: "OSV" | "GHSA"; id: string; aliases: s
 /** Single object, bare array, or paginated envelope (`{vulns|advisories|items: [...]}`) -> list of advisory objects. */
 function unwrapAdvisories(raw: string | Uint8Array, what: string): Obj[] {
   const j = loadBoundedJson(raw);
+  if (isObj(j) && j.next_page_token !== undefined && j.next_page_token !== null && j.next_page_token !== "") throw new S1ParseError("PAGINATED_INCOMPLETE", "next_page_token set; later pages unread");
   const list = Array.isArray(j) ? j : isObj(j) ? (["vulns", "advisories", "items"].map((k) => j[k]).find(Array.isArray) as Json[] | undefined) ?? [j] : [];
   if (list.length === 0 || list.length > MAX_ITEMS) throw new S1ParseError("SCHEMA", `${what} must be an object, non-empty array or envelope`);
   return list.map((x) => reqObj(x, what));
@@ -53,7 +54,9 @@ function mergeAdvisories(all: ParsedAdvisory[]): ParsedAdvisory {
   const [first, ...rest] = all as [ParsedAdvisory, ...ParsedAdvisory[]];
   if (rest.length === 0) return first;
   const aliases = [...new Set([...first.aliases, ...rest.flatMap((a) => [a.id, ...a.aliases])])].filter((x) => x !== first.id);
-  return { ...first, aliases, withdrawn: all.every((a) => a.withdrawn) ? first.withdrawn : null, packages: all.flatMap((a) => a.packages) };
+  const rank = (v: string | null) => ["LOW", "MEDIUM", "MODERATE", "HIGH", "CRITICAL"].indexOf((v ?? "").toUpperCase()) + 1;
+  const severity = all.reduce<string | null>((best, a) => (rank(a.severity) > rank(best) || best === null ? a.severity ?? best : best), null);
+  return { ...first, severity, aliases, withdrawn: all.every((a) => a.withdrawn) ? first.withdrawn : null, packages: all.flatMap((a) => a.packages) };
 }
 
 function parseOsvOne(o: Obj): ParsedAdvisory {
@@ -63,14 +66,14 @@ function parseOsvOne(o: Obj): ParsedAdvisory {
     let unfixed = false;
     for (const r of arr(aff.ranges, "ranges")) {
       const rangeObj = reqObj(r, "range"), rangeType = (str(rangeObj.type) ?? "SEMVER").toUpperCase();
-      let rangeFixed = false, rangeOpen = false;
+      let rangeOpen = false; // event order matters: [introduced 0, fixed 1.2.3, introduced 2.0.0] ends open => still vulnerable
       for (const e of arr(rangeObj.events, "events")) {
         const ev = reqObj(e, "event"), f = str(ev.fixed), i = str(ev.introduced), l = str(ev.last_affected);
-        if (f) { rangeFixed = true; (rangeType === "GIT" ? fixedCommits : fixed).push(f); }
         if (i) { rangeOpen = true; introduced.push(i); }
         if (l) { rangeOpen = true; lastAffected.push(l); }
+        if (f) { rangeOpen = false; (rangeType === "GIT" ? fixedCommits : fixed).push(f); }
       }
-      if (rangeOpen && !rangeFixed) unfixed = true; // introduced/last_affected with no `fixed` => still vulnerable, fail closed
+      if (rangeOpen) unfixed = true;
     }
     packages.push({ ecosystem: reqStr(pkg.ecosystem, "ecosystem"), name: reqStr(pkg.name, "package name"), fixed_versions: fixed, ...(fixedCommits.length > 0 ? { fixed_commits: fixedCommits } : {}), ...(introduced.length ? { introduced } : {}), ...(lastAffected.length ? { last_affected: lastAffected } : {}), ...(unfixed ? { unfixed_vulnerable: true } : {}) });
   }
