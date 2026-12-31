@@ -209,8 +209,8 @@ describe("ENG-3 Step 1C/5 truth2 trace mining", () => {
     expect(ingestPgStatStatements("billing", [{ query: "SELECT a, b FROM invoices", calls: 1 }], map).edges[0]!.boundary_ids).toEqual(["db:core/public.invoices.a", "db:core/public.invoices.b"]);
     expect(ingestOtelSpans([{ service: "billing", name: "q", attributes: { "db.system": "postgresql", "db.statement": "UPDATE invoices SET status = 'x' WHERE id = 4" } }], map).edges[0]!.boundary_ids).toEqual(["db:core/public.invoices.status"]);
     const declared = [
-      { edge_kind: "HTTP_CALL" as const, source_component: "static-name-differs", target_shape: "GET /v1/invoices/{id}", boundary_id: "http:billing/GET/v1/invoices/{param}" },
-      { edge_kind: "SQL_QUERY" as const, source_component: "other", target_shape: "SELECT invoices", boundary_id: "db:core/public.invoices" },
+      { edge_kind: "HTTP_CALL" as const, source_component: "billing", target_shape: "GET /v1/invoices/{id}", boundary_id: "http:billing/GET/v1/invoices/{param}" },
+      { edge_kind: "SQL_QUERY" as const, source_component: "billing", target_shape: "SELECT invoices", boundary_id: "db:core/public.invoices" },
     ];
     const res = detectContractDrift(declared, [otel, pg]);
     expect(res.union_edges.map((e) => [e.status, e.precision_tier])).toEqual([["BOTH_VERIFIED", "RUNTIME_TRACE_VERIFIED"], ["BOTH_VERIFIED", "RUNTIME_TRACE_VERIFIED"]]);
@@ -316,6 +316,10 @@ describe("ENG-3 R1 critic regressions", () => {
     expect(sanitizeUntrustedText("Authorization: Basic YWRtaW46YWRtaW4=").text).not.toContain("YWRtaW46YWRtaW4");
     const dd = detectContractDrift([{ edge_kind: "SQL_QUERY", source_component: "A", target_shape: "a", boundary_id: "db:core/public.users" }, { edge_kind: "SQL_QUERY", source_component: "B", target_shape: "b", boundary_id: "db:core/public.invoices" }], [{ ...o, source_component: "B", target_shape: "b" }]);
     expect(dd.drift_events.some((e) => e.kind === "RUNTIME_ONLY_SQL_SEAM" && e.source_component === "B" && e.detail.includes("db:core/public.users"))).toBe(true);
+    expect(sanitizeUntrustedText("Basic YWRtaW46YWRtaW4=").text).toBe("[REDACTED_SECRET]");
+    expect(sanitizeUntrustedText("Basic dXNlcjpwYXNz").text).toBe("[REDACTED_SECRET]");
+    const x = detectContractDrift([{ edge_kind: "SQL_QUERY", source_component: "A", target_shape: "a", boundary_id: "db:core/public.users" }, { edge_kind: "SQL_QUERY", source_component: "B", target_shape: "b", boundary_id: "db:core/public.invoices" }], [{ ...o, source_component: "B", target_shape: "b", boundary_ids: ["db:core/public.users"] }]);
+    expect(x.drift_events.some((e) => e.kind === "RUNTIME_ONLY_SQL_SEAM" && e.source_component === "B" && e.detail.includes("db:core/public.users"))).toBe(true);
     for (const s of ["basic Configuration", "basic misunderstanding", "bp_profile_loader_config"]) expect(sanitizeUntrustedText(s).text).toBe(s);
   });
   test("drift: partial boundary coverage + http prefix + windowMs", () => {
