@@ -1,6 +1,7 @@
 /** `bp run` / `bp init` commands (pure functions + thin argv main). */
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { join, sep } from "node:path";
 import { detectStackPacks, inferGoalProfiles, initProjectProfile, type StackPack } from "./adaptive.ts";
 import { checkBuild, checkClaims, checkPrep, checkProve, checkRisk, computeRiskTier, goalTier, loadReceipts, loadRun, maxTier, reconcileGitDiff, safeWriteBlueprintFile, saveRun, sealReceipt, STAGES, TIER_RANK, verifyReceipts, type Failure, type RunManifest, type Stage } from "./manifest.ts";
@@ -8,9 +9,16 @@ import { compileResearchTruthPacket, demoteStale, sha256, type ResearchInput } f
 import { runWireChecks, type WireInput } from "./wire-check.ts";
 
 export { initProjectProfile };
-const git = (root: string, args: string[]) => { const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" }); return { ok: r.status === 0, out: (r.stdout ?? "").split("\n").filter(Boolean) }; };
-export interface StartOpts { id?: string; now?: number; bins?: string[]; research?: Partial<ResearchInput> }
+/** Isolated git: no user/system config, hooks, fsmonitor, quoting or prompts. `-z` args split on NUL. */
+const git = (root: string, args: string[]) => {
+  const r = spawnSync("git", ["-C", root, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" } });
+  return { ok: r.status === 0, raw: r.stdout ?? "", out: (r.stdout ?? "").split(args.includes("-z") ? "\0" : "\n").filter(Boolean) };
+};
+const gstate = (root: string) => { const h = git(root, ["rev-parse", "HEAD"]), t = git(root, ["write-tree"]); return { head: h.ok ? h.out[0] : "", tree: t.ok ? t.out[0] : "" }; };
+const keyOf = (o: { receiptKey?: string }) => (o.receiptKey ?? process.env.BP_RECEIPT_KEY ?? "").trim();
+export interface StartOpts { receiptKey?: string; allowUnsignedLocal?: boolean; id?: string; now?: number; bins?: string[]; research?: Partial<ResearchInput> }
 export function runStart(root: string, goal: string, files: string[] = [], o: StartOpts = {}): { manifest: RunManifest; packs: StackPack[] } {
+  const key = keyOf(o); if (!key && !o.allowUnsignedLocal) throw new Error("RECEIPT_KEY_MISSING");
   const now = o.now ?? Date.now(), base = git(root, ["rev-parse", "HEAD"]), packs = detectStackPacks(root, o.bins);
   const tier = maxTier(computeRiskTier(files.map((file) => ({ file }))), goalTier(goal, files)), { profiles, cells } = inferGoalProfiles(goal, files, TIER_RANK[tier] < 2);
   const r = compileResearchTruthPacket({ repoRoot: root, goal, files, now, ...o.research });
@@ -20,46 +28,59 @@ export function runStart(root: string, goal: string, files: string[] = [], o: St
     touched_files: [...files], ...(base.ok && base.out[0] ? { base_commit_sha: base.out[0] } : {}), touched_boundaries: r.touched_boundaries, wire: {}, metrics: { started_at: now, rework_loops: 0, override_bypass_count: 0, post_merge_redo_count: 0, first_try_green: true },
   };
   saveRun(root, manifest);
+  sealReceipt(root, manifest, "INIT", tier, now, key, o.allowUnsignedLocal, gstate(root));
   return { manifest, packs };
 }
 const FIX: Record<Stage, string> = { RESEARCH: "bp run check --stage research", PREP: "bp run check --stage prep", BUILD: "bp run check --stage build", WIRE: "bp run check --stage wire", PROVE: "bp run check --stage prove" };
-export interface CheckOpts { now?: number; currentHashes?: Record<string, string>; claimHashes?: Record<string, string>; gitDiffs?: { file: string; diff?: string; boundaries?: string[] }[]; gitDiffFiles?: string[]; receiptKey?: string; provenanceMap?: Record<string, string> }
-/** Union of committed-since-start + working-tree + untracked; any git failure fails closed. */
-const liveDiff = (root: string, base?: string): { ok: boolean; files: { file: string }[] } => {
-  if (!existsSync(join(root, ".git"))) return { ok: true, files: [] };
-  const rs = [...(base ? [git(root, ["diff", "--name-only", `${base}...HEAD`])] : []), git(root, ["diff", "--name-only", "HEAD"]), git(root, ["ls-files", "-o", "--exclude-standard"])];
-  return rs.some((r) => !r.ok) ? { ok: false, files: [] } : { ok: true, files: [...new Set(rs.flatMap((r) => r.out))].filter((f) => !f.startsWith(".blueprint/")).map((file) => ({ file })) };
+export interface CheckOpts { now?: number; currentHashes?: Record<string, string>; claimHashes?: Record<string, string>; gitDiffs?: { file: string; diff?: string; boundaries?: string[] }[]; gitDiffFiles?: string[]; receiptKey?: string; allowUnsignedLocal?: boolean; provenanceMap?: Record<string, string> }
+/** Union of committed-since-start + working-tree + untracked (with real diff text); any git failure / missing .git under a base commit fails closed. */
+const liveDiff = (root: string, base?: string): { ok: boolean; files: { file: string; diff?: string }[] } => {
+  const bad = { ok: false, files: [] }, top = git(root, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok || !top.out[0] || realpathSync(top.out[0]) !== realpathSync(root)) return base || existsSync(join(root, ".git")) ? bad : { ok: true, files: [] };
+  const tr = [...(base ? [git(root, ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`])] : []), git(root, ["diff", "--name-only", "--no-renames", "-z", "HEAD"])], un = git(root, ["ls-files", "-o", "--exclude-standard", "-z"]);
+  if ([...tr, un].some((r) => !r.ok)) return bad;
+  const keep = (f: string) => !f.startsWith(".blueprint/runs/"), tracked = [...new Set(tr.flatMap((r) => r.out))].filter(keep), fresh = un.out.filter(keep).filter((f) => !tracked.includes(f)), files: { file: string; diff?: string }[] = [];
+  for (const file of tracked) { const d = git(root, ["diff", "-U0", "--no-renames", base ?? "HEAD", "--", file]); if (!d.ok) return bad; files.push({ file, diff: d.raw }); }
+  for (const file of fresh) {
+    try { const f = join(root, file), st = lstatSync(f); files.push({ file, diff: st.isFile() ? (st.size > 65536 ? "+boundary: oversized untracked file" : readFileSync(f, "utf8").split("\n").map((l) => "+" + l).join("\n")) : undefined }); } catch { return bad; }
+  }
+  return { ok: true, files };
 };
-/** Real on-disk sha256 of a repo-confined, non-symlink file ("" when missing/escaping). */
-const diskSha = (root: string, ref: string): string => {
+/** Claim-bound sha256: immutable blob at base_commit_sha inside git (agent-written working files never count); confined non-symlink disk file outside git. "" when missing/escaping. */
+const claimSha = (root: string, ref: string, base?: string): string => {
+  if (isAbsolute(ref) || ref.split("/").includes("..")) return "";
+  if (base) { const b = git(root, ["cat-file", "blob", `${base}:${ref}`]); return b.ok ? sha256(b.raw) : ""; }
   try { const f = join(root, ref); if (lstatSync(f).isSymbolicLink() || !lstatSync(f).isFile() || !realpathSync(f).startsWith(realpathSync(root) + sep)) return ""; return sha256(readFileSync(f, "utf8")); } catch { return ""; }
 };
 const SCHEMA_RE = /migrations?\/|\.sql$|(^|:)db:|schema/i, API_RE = /(^|:)http:|(^|\/)api\/|routes?\/|openapi|\.proto$|\.graphql$/i;
 export function runCheck(root: string, id: string, stage?: Stage | string, o: CheckOpts = {}): { ok: boolean; stage: Stage; failures: Failure[] } {
   let m = loadRun(root, id);
+  const key = keyOf(o), m0 = m;
   const now = o.now ?? Date.now(), st = String(stage ?? m.stage).toUpperCase() as Stage;
   if (!STAGES.includes(st)) return { ok: false, stage: m.stage, failures: [{ code: "INVALID_STAGE", detail: String(stage), fix: `use one of ${STAGES.join("|")}` }] };
-  const key = o.receiptKey ?? process.env.BP_RECEIPT_KEY, ld = o.gitDiffs || o.gitDiffFiles ? { ok: true, files: [] } : liveDiff(root, m.base_commit_sha);
+  const ld = o.gitDiffs || o.gitDiffFiles ? { ok: true, files: [] } : liveDiff(root, m.base_commit_sha);
+  if (!key && !o.allowUnsignedLocal) return { ok: false, stage: st, failures: [{ code: "RECEIPT_KEY_MISSING", detail: "BP_RECEIPT_KEY unset/empty", fix: "set BP_RECEIPT_KEY (control-plane key)" }] };
   const changes = o.gitDiffs ?? (o.gitDiffFiles ? o.gitDiffFiles.map((file) => ({ file })) : ld.files);
   const list = [...m.touched_files.filter((f) => !changes.some((c) => c.file === f)).map((file) => ({ file })), ...changes];
   const computed = maxTier(computeRiskTier(list), goalTier(m.goal, list.map((c) => c.file))), rec = reconcileGitDiff(m, changes);
   m = rec.manifest;
   const me: RunManifest = { ...m, risk_tier: maxTier(m.risk_tier, computed) };
-  if (TIER_RANK[me.risk_tier] >= 2 && !me.required_cells.length) { me.required_cells = inferGoalProfiles(m.goal, list.map((c) => c.file), false).cells; me.failure_matrix = { ...Object.fromEntries(me.required_cells.map((c) => [c, ""])), ...m.failure_matrix }; }
-  const hashes = o.claimHashes ?? Object.fromEntries(m.truth_packet.filter((c) => c.state === "PROVEN" && c.ref).map((c) => [c.ref!, c.source_kind === "REPO_FILE" || c.source_kind === "S1_LOCKFILE_ADVISORY" ? diskSha(root, c.ref!) : o.provenanceMap?.[c.ref!] ?? ""]));
+  if (TIER_RANK[me.risk_tier] >= 2) { const ic = inferGoalProfiles(m.goal, list.map((c) => c.file), false); me.profiles = ic.profiles.filter((p) => p !== "prototype"); me.required_cells = [...new Set([...ic.cells, ...m.required_cells])]; me.failure_matrix = { ...Object.fromEntries(me.required_cells.map((c) => [c, ""])), ...m.failure_matrix }; }
+  const touched = new Set(list.map((c) => c.file)), tainted = m.truth_packet.filter((c) => c.state === "PROVEN" && c.ref && (c.source_kind === "REPO_FILE" || c.source_kind === "S1_LOCKFILE_ADVISORY") && touched.has(c.ref));
+  const hashes = o.claimHashes ?? Object.fromEntries(m.truth_packet.filter((c) => c.state === "PROVEN" && c.ref).map((c) => [c.ref!, c.source_kind === "REPO_FILE" || c.source_kind === "S1_LOCKFILE_ADVISORY" ? (touched.has(c.ref!) ? "" : claimSha(root, c.ref!, m.base_commit_sha)) : o.provenanceMap?.[c.ref!] ?? ""]));
   const claims = demoteStale(m.truth_packet, hashes, now);
-  let failures: Failure[] = [...(ld.ok ? [] : [{ code: "GIT_DIFF_FAILED", detail: "git diff/ls-files failed", fix: "repair git state; check fails closed" }]), ...verifyReceipts(m, loadReceipts(root, id), key), ...checkRisk(m, computed), ...(rec.ok ? [] : [{ code: rec.code, detail: rec.extra.join(","), fix: "update touched_files/boundaries (DELTA_UPDATE_REQUIRED)" }]), ...checkClaims(m).filter((f) => f.code === "S2_LAUNDERING_FORBIDDEN"), ...checkClaims({ ...m, truth_packet: claims })];
+  let failures: Failure[] = [...(ld.ok ? [] : [{ code: "GIT_DIFF_FAILED", detail: "git diff/ls-files failed", fix: "repair git state; check fails closed" }]), ...verifyReceipts(m0, loadReceipts(root, id), key, o.allowUnsignedLocal), ...tainted.map((c) => ({ code: "PROVEN_CLAIM_UNVERIFIED_MODIFIED", detail: c.id, fix: "REPO_FILE/lockfile claims cannot cite files modified since base_commit_sha" })), ...checkRisk(m, computed), ...(rec.ok ? [] : [{ code: rec.code, detail: rec.extra.join(","), fix: "update touched_files/boundaries (DELTA_UPDATE_REQUIRED)" }]), ...checkClaims(m).filter((f) => f.code === "S2_LAUNDERING_FORBIDDEN"), ...checkClaims({ ...m, truth_packet: claims })];
   if (st === "PREP") failures.push(...checkPrep(me, now));
   else if (st === "BUILD") failures.push(...checkBuild(me, o.currentHashes ?? {}));
   else if (st === "WIRE") {
     const t = [...m.touched_files, ...m.touched_boundaries], w = (m.wire ?? {}) as WireInput;
     failures.push(...runWireChecks({ ...w, invariants: m.invariants, rollout_order: m.rollout_order, schemaChanged: t.some((x) => SCHEMA_RE.test(x)) || !!w.schemaChanged, apiChanged: t.some((x) => API_RE.test(x)) || !!w.apiChanged }).failures);
-  } else if (st === "PROVE") failures.push(...checkProve(me));
+  } else if (st === "PROVE") { failures.push(...checkProve(me)); const l = loadReceipts(root, id).at(-1), g = gstate(root); if (l?.head_sha && (g.head !== l.head_sha || g.tree !== l.tree_sha)) failures.push({ code: "TREE_CHANGED_SINCE_BUILD", detail: `${l.head_sha.slice(0, 8)}/${(l.tree_sha ?? "").slice(0, 8)} -> ${g.head?.slice(0, 8)}/${g.tree?.slice(0, 8)}`, fix: "re-run WIRE after the tree changes" }); }
   const ok = !failures.length, idx = STAGES.indexOf(st);
   if (ok && m.stage === st) {
-    if (idx < STAGES.length - 1 || loadReceipts(root, id).at(-1)?.stage !== "PROVE") sealReceipt(root, m, st, me.risk_tier, now, key);
+    if (idx < STAGES.length - 1 || loadReceipts(root, id).at(-1)?.stage !== "PROVE") sealReceipt(root, m, st, me.risk_tier, now, key, o.allowUnsignedLocal, gstate(root));
     if (idx < STAGES.length - 1) saveRun(root, { ...m, stage: STAGES[idx + 1]! });
-  } else if (!ok) saveRun(root, { ...m, metrics: { ...m.metrics, rework_loops: m.metrics.rework_loops + 1, first_try_green: false } });
+  } else if (!ok) saveRun(root, { ...m0, metrics: { ...m0.metrics, rework_loops: m0.metrics.rework_loops + 1, first_try_green: false } });
   return { ok, stage: st, failures: failures.map((f) => ({ ...f, fix: `${f.fix} (then: ${FIX[st]})` })) };
 }
 const esc = (s: unknown): string => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);

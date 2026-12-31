@@ -6,7 +6,7 @@ import type { Claim } from "./manifest.ts";
 
 export const sha256 = (s: string): string => createHash("sha256").update(s).digest("hex");
 export interface ResearchInput {
-  repoRoot: string; goal: string; files: string[]; lockfileText?: string; boundaries?: string[]; deployPointers?: string[]; activeHolds?: string[]; scars?: string[];
+  repoRoot: string; goal: string; files: string[]; lockfileText?: string; lockfilePath?: string; boundaries?: string[]; deployPointers?: string[]; activeHolds?: string[]; scars?: string[];
   s1Advisories?: { pkg: string; version: string; advisory: string }[]; s2Snippets?: { url: string; text: string }[];
   claims?: Claim[]; currentHashes?: Record<string, string>; head?: string; now?: number;
 }
@@ -25,11 +25,12 @@ export function readScars(root: string, files: string[], boundaries: string[]): 
 }
 export function compileResearchTruthPacket(i: ResearchInput) {
   const now = i.now ?? 0, boundaries = [...new Set(i.boundaries ?? [])].filter((b) => b.startsWith("boundary:"));
-  const cur = { ...(i.currentHashes ?? {}), ...(i.lockfileText ? { lockfile: sha256(i.lockfileText) } : {}), ...(i.head ? { HEAD: i.head } : {}) };
+  const lp = i.lockfilePath ?? ["bun.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "poetry.lock", "go.sum"].find((f) => existsSync(join(i.repoRoot, f))) ?? "bun.lock";
+  const cur = { ...(i.currentHashes ?? {}), ...(i.lockfileText ? { [lp]: sha256(i.lockfileText) } : {}), ...(i.head ? { HEAD: i.head } : {}) };
   const claims: Claim[] = [...(i.claims ?? [])];
   for (const a of i.s1Advisories ?? []) {
     const pinned = !!i.lockfileText && i.lockfileText.includes(a.pkg) && i.lockfileText.includes(a.version);
-    claims.push({ id: `S1-${a.pkg}@${a.version}`, text: a.advisory, source_kind: "S1_LOCKFILE_ADVISORY", state: pinned ? "PROVEN" : "ASSUMED", ...(pinned ? { ref: "lockfile", sha256: cur.lockfile!, ttl_ms: 86_400_000, bound_at: now } : { spike_cmd: `grep -F ${a.pkg} bun.lock` }) });
+    claims.push({ id: `S1-${a.pkg}@${a.version}`, text: a.advisory, source_kind: "S1_LOCKFILE_ADVISORY", state: pinned ? "PROVEN" : "ASSUMED", ...(pinned ? { ref: lp, sha256: cur[lp]!, ttl_ms: 86_400_000, bound_at: now } : { spike_cmd: `grep -F ${a.pkg} bun.lock` }) });
   }
   (i.s2Snippets ?? []).forEach((s, n) => claims.push({ id: `S2-${n + 1}`, text: s.text, source_kind: "S2_WEB_DISCOVERY", state: "ASSUMED", ref: s.url, spike_cmd: "git rev-parse HEAD" }));
   return {

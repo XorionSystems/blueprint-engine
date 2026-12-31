@@ -64,8 +64,8 @@ export function loadRun(root: string, id: string): RunManifest {
 }
 
 // ---- Trap #4: semantic-diff risk classifier (path first; comment downgrade is extension-aware) ----
-const DOC = /\.(md|mdx|txt|rst)$|(^|\/)docs?\//i;
-const R3_PATH = /(^|\/)(migrations?)\/|\.sql$|\.hpp?$|billing|stripe|payment|auth|oauth|crypto|secret|(^|[/_.-])abi\b/i, R2_PATH = /(^|\/)(api|routes?|schema)\/|security|policy|webhook|mcp|deploy|money|permission|\.proto$|openapi|CMakeLists|(^|\/)requirements[^/]*\.txt$/i;
+const DOC = /\.(md|mdx|rst)$/i;
+const R3_PATH = /(^|\/)(migrations?)\/|\.sql$|\.hpp?$|billing|stripe|payment|auth|oauth|crypto|secret|(^|[/_.-])abi\b/i, R2_PATH = /(^|\/)(api|routes?|schema)\/|security|policy|webhook|mcp|deploy|money|permission|\.proto$|openapi|CMakeLists|(^|\/)requirements[^/]*\/?[^/]*\.txt$/i;
 const R3_LINE = /\b(ALTER|CREATE|DROP)\s+TABLE\b|\bmigrat|\bABI\b|boundary:/i, R2_LINE = /\b(auth\w*|token|password|charge|payment|price|amount|balance|refund|permission|session)\b/i;
 const CMT_RE = (f: string): RegExp | null => /\.(c|cc|cpp|h|hpp|ts|tsx|js|jsx|go|rs|java)$/i.test(f) ? /^\s*\/\// : /\.(py|sh|ya?ml|toml)$/i.test(f) ? /^\s*#/ : /\.sql$/i.test(f) ? /^\s*-- / : null;
 export function classifySemanticRiskTier(file: string, diff?: string): Tier {
@@ -103,7 +103,7 @@ export function checkClaims(m: RunManifest): Failure[] {
   const out: Failure[] = [];
   for (const c of m.truth_packet) {
     if (c.state === "PROVEN") {
-      if (!c.ref || !c.sha256 || !c.ttl_ms) out.push(F("PROVEN_UNBOUND", c.id, "bind ref + sha256 + ttl_ms or mark ASSUMED"));
+      if (!c.ref || !c.sha256 || !c.ttl_ms || !(c.ttl_ms > 0) || c.ttl_ms > 180 * 86_400_000) out.push(F("PROVEN_UNBOUND", c.id, "bind ref + sha256 + 0<ttl_ms<=180d or mark ASSUMED"));
       else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(c.ref) || !VERIFIED_KINDS.includes(c.source_kind ?? "")) out.push(F("S2_LAUNDERING_FORBIDDEN", c.id, "keep web/unverified claims ASSUMED until a verified-kind ref+sha256 proves them"));
     } else if (c.state === "STALE") out.push(F("CLAIM_STALE", c.id, "re-prove claim against current hashes"));
     else if (c.state === "ASSUMED" && !c.spike_cmd) out.push(F("ASSUMED_NO_SPIKE", c.id, "add 5s read-only spike_cmd"));
@@ -153,10 +153,13 @@ export function checkProve(m: RunManifest): Failure[] {
 // ---- tier helpers + tamper-evident stage receipts (sibling jsonl; hash chain over prev|stage|tier|files|time) ----
 export const maxTier = (...t: Tier[]): Tier => t.reduce((a, b) => (TIER_RANK[b] > TIER_RANK[a] ? b : a), "R0" as Tier);
 export const goalTier = (goal: string, files: string[]): Tier => (!files.length && /migrat|auth|payment|schema|billing|deploy|security/i.test(goal) ? "R2" : "R0");
-export interface Receipt { prev: string; stage: Stage; risk_tier: Tier; manifest_sha256: string; files: string[]; files_sha256: string; base_commit_sha: string; checked_at: number; hash: string; sig?: string; unsigned_local_receipt?: boolean }
+export interface Receipt { prev: string; stage: Stage | "INIT"; risk_tier: Tier; manifest_sha256: string; files: string[]; files_sha256: string; base_commit_sha: string; head_sha?: string; tree_sha?: string; checked_at: number; hash: string; sig?: string; unsigned_local_receipt?: boolean }
+export interface GitState { head?: string; tree?: string }
 const sh = (s: string) => createHash("sha256").update(s).digest("hex");
-const rh = (r: Omit<Receipt, "hash" | "sig" | "unsigned_local_receipt">) => sh([r.prev, r.stage, r.risk_tier, r.manifest_sha256, r.files_sha256, r.base_commit_sha, r.checked_at].join("|"));
-const msha = (m: RunManifest) => sh(JSON.stringify([m.id, m.goal, m.metrics.started_at]));
+const rh = (r: Omit<Receipt, "hash" | "sig" | "unsigned_local_receipt">) => sh([r.prev, r.stage, r.risk_tier, r.manifest_sha256, r.files_sha256, r.base_commit_sha, r.head_sha ?? "", r.tree_sha ?? "", r.checked_at].join("|"));
+const canon = (v: unknown): unknown => Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon((v as Record<string, unknown>)[k])])) : v;
+/** Full canonical manifest minus stage + metrics (those advance legitimately). */
+const msha = (m: RunManifest) => sh(JSON.stringify(canon({ ...JSON.parse(JSON.stringify(m)), stage: undefined, metrics: undefined })));
 const sig = (k: string, h: string) => createHmac("sha256", k).update(h).digest("hex");
 const rcpt = (root: string, id: string) => join(runDir(root, false), `${id}.receipts.jsonl`);
 export function loadReceipts(root: string, id: string): Receipt[] {
@@ -164,19 +167,25 @@ export function loadReceipts(root: string, id: string): Receipt[] {
   if (lst(f)?.isSymbolicLink()) throw new Error("RUN_SYMLINK_FORBIDDEN");
   return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Receipt) : [];
 }
-export function sealReceipt(root: string, m: RunManifest, stage: Stage, tier: Tier, now: number, key?: string): void {
-  const files = [...m.touched_files].sort(), r = { prev: loadReceipts(root, m.id).at(-1)?.hash ?? "", stage, risk_tier: tier, manifest_sha256: msha(m), files, files_sha256: sh(files.join("\n")), base_commit_sha: m.base_commit_sha ?? "", checked_at: now }, hash = rh(r);
+export function sealReceipt(root: string, m: RunManifest, stage: Stage | "INIT", tier: Tier, now: number, key = "", allowUnsigned = false, g: GitState = {}): void {
+  if (!key && !allowUnsigned) throw new Error("RECEIPT_KEY_MISSING");
+  const files = [...m.touched_files].sort(), r = { prev: loadReceipts(root, m.id).at(-1)?.hash ?? "", stage, risk_tier: tier, manifest_sha256: msha(m), files, files_sha256: sh(files.join("\n")), base_commit_sha: m.base_commit_sha ?? "", head_sha: g.head ?? "", tree_sha: g.tree ?? "", checked_at: now }, hash = rh(r);
   safeWriteBlueprintFile(root, `.blueprint/runs/${m.id}.receipts.jsonl`, JSON.stringify({ ...r, hash, ...(key ? { sig: sig(key, hash) } : { unsigned_local_receipt: true }) }) + "\n", true);
 }
-export function verifyReceipts(m: RunManifest, rs: Receipt[], key?: string): Failure[] {
+/** m must be the manifest as loaded from disk. Fail closed without a key unless allowUnsigned (local dev, never certified). Full-manifest hash is enforced against the latest receipt once PREP is sealed. */
+export function verifyReceipts(m: RunManifest, rs: Receipt[], key = "", allowUnsigned = false): Failure[] {
   const T = (d: string) => [F("MANIFEST_STAGE_TAMPERED", d, "restore .blueprint/runs receipts")];
+  if (!key && !allowUnsigned) return [F("RECEIPT_KEY_MISSING", "BP_RECEIPT_KEY unset/empty", "set BP_RECEIPT_KEY (control-plane key)")];
+  if (!rs.length) return T("INIT receipt missing");
   let prev = "", top: Tier = "R0"; const dropped: string[] = [];
   for (const r of rs) {
-    if (r.prev !== prev || r.hash !== rh(r) || r.files_sha256 !== sh([...(r.files ?? [])].join("\n")) || r.manifest_sha256 !== msha(m) || (r.base_commit_sha ?? "") !== (m.base_commit_sha ?? "")) return T("receipt chain/manifest binding broken");
+    if (!Array.isArray(r.files) || r.prev !== prev || r.hash !== rh(r) || r.files_sha256 !== sh([...r.files].join("\n")) || (r.base_commit_sha ?? "") !== (m.base_commit_sha ?? "")) return T("receipt chain/base binding broken");
     if (key) { const a = Buffer.from(r.sig ?? ""), b = Buffer.from(sig(key, r.hash)); if (a.length !== b.length || !timingSafeEqual(a, b)) return T("receipt signature invalid/missing"); }
     dropped.push(...r.files.filter((f) => !m.touched_files.includes(f))); prev = r.hash; top = maxTier(top, r.risk_tier);
   }
-  const want = Math.min(rs.length ? STAGES.indexOf(rs.at(-1)!.stage) + 1 : 0, STAGES.length - 1), out: Failure[] = [];
+  const last = rs.at(-1)!;
+  if (STAGES.indexOf(last.stage as Stage) >= 1 && last.manifest_sha256 !== msha(m)) return T("manifest edited after seal (full-manifest hash mismatch)");
+  const want = Math.min(STAGES.indexOf(last.stage as Stage) + 1, STAGES.length - 1), out: Failure[] = [];
   if (dropped.length) out.push(F("MANIFEST_FILES_DROPPED", [...new Set(dropped)].join(","), "touched_files is a ratchet: restore dropped files"));
   if (STAGES.indexOf(m.stage) !== want) out.push(F("MANIFEST_STAGE_TAMPERED", `stage ${m.stage} != sealed ${STAGES[want]}`, "restore manifest stage; stages advance only via bp run check"));
   if (TIER_RANK[m.risk_tier] < TIER_RANK[top]) out.push(F("RISK_TIER_DOWNGRADE_FORBIDDEN", `${m.risk_tier} < sealed ${top}`, "restore sealed risk_tier"));

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as R from "../packages/run/src/index.ts";
 
+process.env.BP_RECEIPT_KEY = "test-control-plane-key-32bytes!!";
 const dirs: string[] = [];
 const repo = (files: Record<string, string>) => {
   const d = mkdtempSync(join(tmpdir(), "eng6-")); dirs.push(d);
@@ -291,15 +292,15 @@ describe("ENG-6 R2 critic fixes", () => {
   const gx = (d: string, ...a: string[]) => spawnSync("git", ["-C", d, "-c", "user.email=t@t", "-c", "user.name=t", ...a], { encoding: "utf8" });
   const gitRepo = (files: Record<string, string>) => { const d = repo(files); gx(d, "init", "-q"); gx(d, "add", "-A"); gx(d, "commit", "-qm", "i"); return d; };
   test("receipts: forged receipt w/o key fails closed; dropped touched_files fails", () => {
-    const root = repo({ "package.json": "{}" }); R.runStart(root, "g", ["src/a.ts"], { id: "x1" });
+    const root = repo({ "package.json": "{}" }); R.runStart(root, "g", ["src/a.ts"], { id: "x1", receiptKey: "k" });
     expect(R.runCheck(root, "x1", "RESEARCH", { receiptKey: "k" }).ok).toBe(true);
     expect(R.loadReceipts(root, "x1")[0]!.sig).toBeTruthy();
-    const f = join(root, ".blueprint/runs/x1.receipts.jsonl"), r = JSON.parse(readFileSync(f, "utf8").trim()); delete r.sig; writeFileSync(f, JSON.stringify(r) + "\n");
+    const f = join(root, ".blueprint/runs/x1.receipts.jsonl"), ls = readFileSync(f, "utf8").trim().split("\n"), r = JSON.parse(ls.pop()!); delete r.sig; writeFileSync(f, [...ls, JSON.stringify(r)].join("\n") + "\n");
     expect(codes(R.runCheck(root, "x1", "PREP", { receiptKey: "k" }).failures)).toContain("MANIFEST_STAGE_TAMPERED");
-    const r2 = repo({ "package.json": "{}" }); R.runStart(r2, "g", ["src/a.ts"], { id: "x2" }); R.runCheck(r2, "x2", "RESEARCH");
-    expect(R.loadReceipts(r2, "x2")[0]!.unsigned_local_receipt).toBe(true);
+    const r2 = repo({ "package.json": "{}" }); R.runStart(r2, "g", ["src/a.ts"], { id: "x2", receiptKey: "", allowUnsignedLocal: true }); R.runCheck(r2, "x2", "RESEARCH", { receiptKey: "", allowUnsignedLocal: true });
+    expect(R.loadReceipts(r2, "x2")[1]!.unsigned_local_receipt).toBe(true);
     R.saveRun(r2, { ...R.loadRun(r2, "x2"), touched_files: [] });
-    expect(codes(R.runCheck(r2, "x2", "PREP").failures)).toContain("MANIFEST_FILES_DROPPED");
+    expect(codes(R.runCheck(r2, "x2", "PREP", { receiptKey: "", allowUnsignedLocal: true }).failures)).toContain("MANIFEST_FILES_DROPPED");
   });
   test("committed migration since start is detected (R3), MCP cannot override diffs", () => {
     const root = gitRepo({ "package.json": "{}", "README.md": "x" }); R.runStart(root, "g", ["README.md"], { id: "g1" });
@@ -310,7 +311,7 @@ describe("ENG-6 R2 critic fixes", () => {
   });
   test("PROVEN claims verified against real disk hash; forged kinds/URIs fail", () => {
     const root = repo({ "package.json": "{}", "f.txt": "v1" }); R.runStart(root, "g", ["src/a.ts"], { id: "p1" });
-    const cl = (id: string, ref: string, sha256 = "h") => ({ id, text: "", state: "PROVEN" as const, source_kind: "REPO_FILE", ref, sha256, ttl_ms: 1e12, bound_at: Date.now() });
+    const cl = (id: string, ref: string, sha256 = "h") => ({ id, text: "", state: "PROVEN" as const, source_kind: "REPO_FILE", ref, sha256, ttl_ms: 1e9, bound_at: Date.now() });
     R.saveRun(root, { ...R.loadRun(root, "p1"), truth_packet: [cl("ok", "f.txt", createHash("sha256").update("v1").digest("hex")), cl("gone", "nope.txt"), cl("ftp", "ftp://evil/x")] });
     let f = R.runCheck(root, "p1", "RESEARCH").failures; expect(f.filter((x) => x.code === "CLAIM_STALE").map((x) => x.detail)).toEqual(["gone", "ftp"]); expect(codes(f)).toContain("S2_LAUNDERING_FORBIDDEN");
     writeFileSync(join(root, "f.txt"), "v2"); f = R.runCheck(root, "p1", "RESEARCH").failures;
@@ -325,6 +326,48 @@ describe("ENG-6 R2 critic fixes", () => {
     const root = repo({ "package.json": "{}" }); R.runStart(root, "quick spike", ["src/x.ts"], { id: "q" });
     R.saveRun(root, { ...R.loadRun(root, "q"), goal: "quick spike" });
     expect(codes(R.runCheck(root, "q", "PREP", { gitDiffs: [{ file: "src/billing/a.ts" }] }).failures)).toContain("CHECKLIST_THEATER_REJECTED");
+  });
+  const K = "test-control-plane-key-32bytes!!";
+  test("P1-A: missing/empty key fails closed; full-manifest hash; INIT binds base_commit_sha; malformed receipt", () => {
+    const root = gitRepo({ "package.json": "{}" });
+    const saved = process.env.BP_RECEIPT_KEY; delete process.env.BP_RECEIPT_KEY;
+    try {
+      expect(() => R.runStart(root, "g", ["src/a.ts"], { id: "n2" })).toThrow("RECEIPT_KEY_MISSING");
+      expect(() => R.runStart(root, "g", ["src/a.ts"], { id: "n2", receiptKey: "  " })).toThrow("RECEIPT_KEY_MISSING");
+      R.runStart(root, "g", ["src/a.ts"], { id: "n1", receiptKey: K });
+      expect(codes(R.runCheck(root, "n1", "RESEARCH", { receiptKey: "" }).failures)).toEqual(["RECEIPT_KEY_MISSING"]);
+    } finally { process.env.BP_RECEIPT_KEY = saved; }
+    R.runStart(root, "Add billing", ["src/api/b.ts"], { id: "h1" });
+    expect(R.runCheck(root, "h1", "RESEARCH").ok).toBe(true);
+    const m = R.loadRun(root, "h1"); expect(m.base_commit_sha).toBeTruthy();
+    R.saveRun(root, { ...m, base_commit_sha: undefined }); expect(codes(R.runCheck(root, "h1", "PREP").failures)).toContain("MANIFEST_STAGE_TAMPERED");
+    R.saveRun(root, { ...m, failure_matrix: Object.fromEntries(m.required_cells.map((c) => [c, "N/A: nothing applies here at all"])), behavioral_examples: ["a", "b", "c"], non_goals: ["n"], kill_criteria: ["k"], worst_downside_ack: "x", invariants: [{ id: "INV-1", text: "t", status: "PASS" }] });
+    expect(R.runCheck(root, "h1", "PREP").ok).toBe(true);
+    R.saveRun(root, { ...R.loadRun(root, "h1"), failure_matrix: {} });
+    expect(codes(R.runCheck(root, "h1", "BUILD").failures)).toContain("MANIFEST_STAGE_TAMPERED");
+    expect(R.verifyReceipts(m, [{ ...R.loadReceipts(root, "h1")[0]!, files: "x" as never }], K)[0]!.code).toBe("MANIFEST_STAGE_TAMPERED");
+  });
+  test("P1-B: .git removal fails closed; rename keeps R3", () => {
+    const root = gitRepo({ "package.json": "{}", "src/billing/charge.ts": "export const x = 1;\n" }); R.runStart(root, "g", ["README.md"], { id: "b1" });
+    mkdirSync(join(root, "src/lib"), { recursive: true }); gx(root, "mv", "src/billing/charge.ts", "src/lib/c.ts");
+    const c = R.runCheck(root, "b1", "RESEARCH"); expect(c.failures.find((f) => f.code === "RISK_DOWNGRADE_FORBIDDEN")?.detail).toContain("R3");
+    const r2 = gitRepo({ "package.json": "{}" }); R.runStart(r2, "g", ["a.ts"], { id: "b2" }); rmSync(join(r2, ".git"), { recursive: true });
+    expect(codes(R.runCheck(r2, "b2", "RESEARCH").failures)).toContain("GIT_DIFF_FAILED");
+  });
+  test("P1-C: self-written REPO_FILE cannot launder a PROVEN claim; ttl capped", () => {
+    const root = gitRepo({ "package.json": "{}" }); R.runStart(root, "g", ["src/a.ts"], { id: "c1" });
+    const text = "api v1", sha = createHash("sha256").update(text).digest("hex");
+    mkdirSync(join(root, "notes")); writeFileSync(join(root, "notes/api.md"), text);
+    const m = R.loadRun(root, "c1"), cl = { id: "c", text: "", state: "PROVEN" as const, source_kind: "REPO_FILE", ref: "notes/api.md", sha256: sha, ttl_ms: 1e9, bound_at: Date.now() };
+    R.saveRun(root, { ...m, truth_packet: [cl] });
+    const f = codes(R.runCheck(root, "c1", "RESEARCH").failures); expect(f).toContain("PROVEN_CLAIM_UNVERIFIED_MODIFIED"); expect(f).toContain("CLAIM_STALE");
+    expect(codes(R.checkClaims({ ...m, truth_packet: [{ ...cl, ttl_ms: 181 * 86_400_000 }] }))).toContain("PROVEN_UNBOUND");
+  });
+  test("P1-E: real liveDiff content ratchets to R3; P2 docs/conf.py + requirements/prod.txt not R0", () => {
+    const root = gitRepo({ "package.json": "{}", "src/lib/x.ts": "export const a = 1;\n" }); R.runStart(root, "g", ["src/lib/x.ts"], { id: "e1" });
+    writeFileSync(join(root, "src/lib/x.ts"), 'export const a = 1;\ndb.exec("ALTER TABLE invoices ADD COLUMN x");\n');
+    const c = R.runCheck(root, "e1", "RESEARCH"); expect(c.failures.find((f) => f.code === "RISK_DOWNGRADE_FORBIDDEN")?.detail).toContain("R3");
+    expect([R.classifySemanticRiskTier("docs/conf.py"), R.classifySemanticRiskTier("requirements/prod.txt"), R.classifySemanticRiskTier("notes.txt")]).not.toContain("R0");
   });
 });
 
