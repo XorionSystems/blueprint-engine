@@ -374,7 +374,7 @@ async function opReadSpan(deps: QueryPlaneDeps, args: Args): Promise<OperationRe
   try {
     if (!lstatSync(real).isFile()) return bad("not a regular file"); // before open: a FIFO must never block the event loop
     const fd = openSync(real, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
-    try { const st = fstatSync(fd); if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap"); buf = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const n = readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; } buf = buf.subarray(0, off); } finally { closeSync(fd); }
+    try { const st = fstatSync(fd); if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap"); if (st.nlink !== 1) return bad("E_HARDLINK_DENIED: multi-linked files are refused (parity with bp-native)"); buf = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const n = readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; } buf = buf.subarray(0, off); } finally { closeSync(fd); }
   } catch { return bad("path not readable as a regular file"); }
   if (buf.subarray(0, 8192).includes(0)) return bad("binary file refused");
   const lines = buf.toString("utf8").split("\n"), last = Math.min(args.end_line === undefined ? Infinity : (args.end_line as number), start + 199, lines.length);

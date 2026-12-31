@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -256,6 +256,17 @@ describe("ENG-4 source drill-down + governance tools", () => {
     const sec = await call(deps, "bp_read_span", { path: "secret.ts" });
     expect(sec.structuredContent.text).not.toContain("hunter2"); expect(sec.structuredContent.scrubbed).toBeGreaterThan(0);
     expect((await runTool({ ...deps, repoRoot: undefined } as QueryPlaneDeps, "bp_read_span", { path: "a.ts" })).status).toBe(503);
+  });
+  // RS-03: st_nlink>1 can't be proven link-free outside repoRoot in O(1) (inodes store no parent dirs), so fail closed like bp-native (mcp.cpp st_nlink>1).
+  test("bp_read_span RS-03 refuses hard-linked files fail-closed, single-link still reads", async () => {
+    const MARK = "RS03-EXTERNAL-LOOT";
+    writeFileSync(join(outside, "rs03.txt"), MARK + "\n"); linkSync(join(outside, "rs03.txt"), join(root, "rs03-hl.txt"));
+    const r = await call(deps, "bp_read_span", { path: "rs03-hl.txt" });
+    expect(r._meta.http_status).toBe(403); expect(JSON.stringify(r)).not.toContain(MARK);
+    writeFileSync(join(root, "multi.txt"), "inside\n"); linkSync(join(root, "multi.txt"), join(root, "multi2.txt")); // in-repo multi-link also refused
+    expect((await call(deps, "bp_read_span", { path: "multi2.txt" }))._meta.http_status).toBe(403);
+    const ok = await call(deps, "bp_read_span", { path: "a.ts" });
+    expect(ok._meta.http_status).toBe(200);
   });
   test("bp_read_span denies sensitive files and scrubs before clipping", async () => {
     mkdirSync(join(root, ".git")); mkdirSync(join(root, "secrets"));
