@@ -127,7 +127,7 @@ const scrubCases: string[] = [
   "password: string", "password: hunter2", "apiKey?: number", "getToken()", "token = getToken()", `"api_key": "abc123"`, "secret_access_key=ABC", "private-key: xyz", "passwd=1", "mytoken:abc.def",
   S("sk-", "a".repeat(24)), S("whsec_", "a".repeat(20)), S("glpat-", "b".repeat(18)), S("hf_", "a".repeat(10), "1", "b".repeat(10)), "hf_AutoModelForCausalLM", "npm_config_registry_url",
   S("hf_", "A".repeat(34)), S("npm_", "B".repeat(36)), S("exa_", "1", "x".repeat(20)),
-  "postgres://user:pa55@host:5432/db", "https://a.b/c@d", "http://u:p%40ss@host/x", "ftp://%3Aabc@host/", "x://[REDACTED_SECRET]@h",
+  S("postgres", "://", "user", ":", "pa55", "@host:5432/db"), "https://a.b/c@d", S("http", "://", "u", ":", "p%40ss", "@host/x"), S("ftp", "://", "%3Aabc", "@host/"), "x://[REDACTED_SECRET]@h",
   S("Bearer ", "a".repeat(5), "1"), "mail me at bob@example.com now", "a@b.c", "x@y.zz z", "see foo.bar@baz.io.", "user@host",
   S("eyJ", "hbGciOiJIUzI1NiJ9", ".", "abcdef123"), S("AIza", "A".repeat(35)), S("xox", "b-", "1234567890"), S("bp_", "tok_", "ABCD1234"), S("bp_", "live_", "abcdefghijklmnop"), S("re_", "ab1", "c".repeat(14)),
   S("sk_", "test_", "12345678"), S("github_pat_", "A".repeat(20)),

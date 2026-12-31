@@ -366,6 +366,7 @@ bool constant_time_eq(std::string_view a, std::string_view b) {
 
 bool is_valid_utf8(std::string_view s) {
   for (std::size_t i = 0; i < s.size();) {
+    if (static_cast<unsigned char>(s[i]) < 0x80) { ++i; continue; }
     char32_t cp;
     int n = utf8_len(s, i, &cp);
     if (n == 0) return false;

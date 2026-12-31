@@ -6,6 +6,13 @@
 #include <charconv>
 #include <cstring>
 #include <sqlite3.h>
+#include <climits>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -15,11 +22,15 @@
 #include "bp/canonical.hpp"
 #include "bp/envelope.hpp"
 #include "bp/mcp.hpp"
+#include "bp/ingest.hpp"
 #include "bp/redact.hpp"
+#include "bp/sandbox.hpp"
+#include "bp/scip.hpp"
 #include "bp/store.hpp"
 
 int bp_run_self_tests(std::FILE* out);
 int bp_run_retriever_tests(std::FILE* out);
+int bp_run_sandbox_scip_tests(std::FILE* out, const char* self_exe);
 
 namespace {
 constexpr std::size_t kMaxStdin = 16u * 1024u * 1024u;
@@ -147,6 +158,90 @@ int store_cmd(const std::string& cmd, int argc, char** argv) {
   emit_canonical(out);
   return out.get("code") ? 1 : 0;
 }
+/// Absolute path of this executable (for the sandbox self-test helper).
+std::string self_exe() {
+  char buf[PATH_MAX];
+#ifdef __APPLE__
+  std::uint32_t n = sizeof buf;
+  if (_NSGetExecutablePath(buf, &n) != 0) return {};
+#else
+  ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
+  if (n <= 0) return {};
+  buf[n] = 0;
+#endif
+  char rp[PATH_MAX];
+  return ::realpath(buf, rp) ? rp : std::string();
+}
+/// Test helper: forks a sleeping grandchild (setsid-detached when given "setsid"), prints its pid, then sleeps (or exits when given "exit").
+int fork_helper(bool exit_now, bool detach) {
+  pid_t c = ::fork();
+  if (c == 0) {
+    if (detach) ::setsid();  // leaves the process group: outside what a PGID reaper can reach
+    ::execl("/bin/sleep", "sleep", "30", static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  if (detach) for (int i = 0; i < 400 && ::getsid(c) == ::getsid(0); ++i) ::usleep(5000);
+  std::printf("%s=%d\n", detach ? "DETACHED" : "GRANDCHILD", int(c));
+  std::fflush(stdout);
+  if (exit_now) return 0;
+  ::sleep(30);
+  return 0;
+}
+/// Strict decimal parse: digits only (no sign, space, hex, suffix), no overflow.
+bool parse_size(const char* s, std::size_t& out) {
+  std::size_t n = std::strlen(s);
+  if (n == 0 || n > 18) return false;
+  for (std::size_t i = 0; i < n; ++i) if (s[i] < '0' || s[i] > '9') return false;
+  out = std::size_t(std::strtoull(s, nullptr, 10));
+  return true;
+}
+int scip_cmd(int argc, char** argv) {
+  std::string repo, file;
+  std::size_t max_nodes = 10000, max_edges = 40000;
+  for (int i = 2; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--repo-id" && i + 1 < argc) repo = argv[++i];
+    else if (a == "--max-nodes" && i + 1 < argc) { if (!parse_size(argv[++i], max_nodes)) { std::fputs("bp-native scip-parse: --max-nodes must be a non-negative integer\n", stderr); return 2; } }
+    else if (a == "--max-edges" && i + 1 < argc) { if (!parse_size(argv[++i], max_edges)) { std::fputs("bp-native scip-parse: --max-edges must be a non-negative integer\n", stderr); return 2; } }
+    else if (!a.empty() && a[0] != '-' && file.empty()) file = a;
+    else { std::fprintf(stderr, "bp-native scip-parse: unknown argument %s\n", a.c_str()); return 2; }
+  }
+  if (repo.empty() || !bp::is_valid_utf8(repo)) { std::fputs("usage: bp-native scip-parse --repo-id <id> [<index.scip>]\n", stderr); return 2; }
+  std::string buf;
+  if (file.empty()) buf = read_stdin();
+  else {
+    std::FILE* f = std::fopen(file.c_str(), "rb");
+    if (!f) { std::fprintf(stderr, "bp-native: cannot open %s\n", file.c_str()); return 4; }
+    char b[65536];
+    std::size_t n;
+    while ((n = std::fread(b, 1, sizeof b, f)) > 0) {
+      if (buf.size() + n > 64u * 1024u * 1024u) { std::fclose(f); std::fputs("bp-native: index exceeds 64 MiB limit\n", stderr); return 3; }
+      buf.append(b, n);
+    }
+    std::fclose(f);
+  }
+  auto g = bp::parse_scip_index(buf, repo, {max_nodes, max_edges});
+  if (!g) { std::printf("ERR:%s\n", g.error().c_str()); return 1; }
+  emit_canonical(*g);
+  return 0;
+}
+int ingest_cmd(int argc, char** argv) {
+  std::string db, repo, root;
+  for (int i = 2; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--db" && i + 1 < argc) db = argv[++i];
+    else if (a == "--repo-id" && i + 1 < argc) repo = argv[++i];
+    else if (a == "--root" && i + 1 < argc) root = argv[++i];
+    else { std::fprintf(stderr, "bp-native ingest-dir: unknown argument %s\n", a.c_str()); return 2; }
+  }
+  if (db.empty() || repo.empty() || root.empty()) { std::fputs("usage: bp-native ingest-dir --db <path> --repo-id <id> --root <dir>\n", stderr); return 2; }
+  std::string err;
+  auto st = bp::NativeGraphStore::open(db, err);
+  if (!st) { std::fprintf(stderr, "bp-native: %s\n", err.c_str()); return 4; }
+  auto r = bp::ingest_directory(*st, root, repo);
+  emit_canonical(r);
+  return r.get("code") ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -159,6 +254,10 @@ int main(int argc, char** argv) {
   if (cmd == "retriever-test") return bp_run_retriever_tests(stdout);
   if (cmd == "mcp-test") return bp_run_mcp_tests(stdout);
   if (cmd == "mcp") return mcp_cmd(argc, argv);
+  if (cmd == "scip-parse") return scip_cmd(argc, argv);
+  if (cmd == "ingest-dir") return ingest_cmd(argc, argv);
+  if (cmd == "sandbox-scip-test") return bp_run_sandbox_scip_tests(stdout, self_exe().c_str());
+  if (cmd == "sandbox-fork-helper") return fork_helper(argc > 2 && std::strcmp(argv[2], "exit") == 0, argc > 2 && std::strcmp(argv[2], "setsid") == 0);
   if (cmd == "index-apply" || cmd == "query" || cmd == "blast") return store_cmd(cmd, argc, argv);
   if (cmd == "jcs") {
     std::string in = read_stdin();
@@ -198,6 +297,6 @@ int main(int argc, char** argv) {
       std::printf("%s\n", bp::sha256_hex(*bp::canonical_json(*bp::parse_json(s))).c_str());
     return 0;
   }
-  std::fputs("usage: bp-native --version|jcs|validate-envelope|validate-profile|scrub|self-test|schema-sha|index-apply|query|blast|retriever-test|mcp-test|mcp\n", stderr);
+  std::fputs("usage: bp-native --version|jcs|validate-envelope|validate-profile|scrub|self-test|schema-sha|index-apply|query|blast|retriever-test|mcp-test|mcp|scip-parse|ingest-dir|sandbox-scip-test\n", stderr);
   return 2;
 }
