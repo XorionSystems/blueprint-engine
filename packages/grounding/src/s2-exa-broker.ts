@@ -29,14 +29,16 @@ export interface S2RawCapture {
 const NEGATION_PATTERNS: ReadonlyArray<RegExp> = [
   /\bnot\b/i, /\bexcept\b/i, /\bonly\s+(?:on|affects?|in|applies?|for|under)\b/i, /\bdeprecated\b/i,
   /\bfixed\s+in\b/i, /\bdoes\s+not\s+affect\b/i, /\bno\s+longer\b/i, /\bunless\b/i, /n['’]t\b/i,
+  /\b(?:never|cannot|removed|without|refutes?|invalidates?|retracted|withdrawn)\b/i, /\bfails?\s+to\b/i, /\bcontrary\s+to\b/i, /\binstead\s+of\b/i, /\bdo\s+not\b/i,
 ];
 
 export function detectNegationBoundary(verbatimQuote: string, contextWindow: string): boolean {
   const quoteClean = stripControlAndBidi(verbatimQuote).normalize("NFKC").toLowerCase();
   if (!quoteClean.trim()) return true;
-  const ctxClean = stripControlAndBidi(contextWindow).normalize("NFKC").toLowerCase(), idx = ctxClean.indexOf(quoteClean);
-  if (idx < 0) return true;
-  const outside = ctxClean.slice(0, idx) + " " + ctxClean.slice(idx + quoteClean.length);
+  const ctxClean = stripControlAndBidi(contextWindow).normalize("NFKC").toLowerCase();
+  if (!ctxClean.includes(quoteClean)) return true;
+  // Remove EVERY occurrence of the quote (not just the first) so a later negated restatement is still judged on its surroundings.
+  const outside = ctxClean.split(quoteClean).join(" \u0000 ");
   return NEGATION_PATTERNS.some((re) => re.test(outside));
 }
 
@@ -103,15 +105,69 @@ export function isPrivateOrReservedIpv6(host: string): boolean {
 
 const LOOPBACK_REBIND_SUFFIXES = ["localtest.me", "lvh.me", "nip.io", "sslip.io", "xip.io"];
 
-function isSafePublicHttpsUrl(u: string): boolean {
+const NUMERIC_HOST_RE = /^(?:0x[0-9a-f]*|\d+)(?:\.(?:0x[0-9a-f]*|\d+))*$/i;
+
+export function isSafePublicHttpsUrl(u: string): boolean {
   try {
     const parsed = new URL(u);
     if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
     if (!host || host === "localhost" || /\.(?:localhost|local|internal|arpa)$/.test(host) || LOOPBACK_REBIND_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`))) return false;
-    if (isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) return false;
+    if (host.includes("%") || (NUMERIC_HOST_RE.test(host) && !parseIpv4Quad(host)) || isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) return false; // decimal/hex/octal/zone literals fail closed
     return host.includes(":") || host.includes(".");
   } catch { return false; }
+}
+
+export type HostResolver = (host: string) => ReadonlyArray<string> | Promise<ReadonlyArray<string>>;
+/** Syntactic check + EVERY resolved address must be public; empty/failed/unparseable DNS fails closed. Callers must connect to the returned `ips` (pinned). */
+export async function validatePublicHttpsUrlWithDns(url: string, resolveHostIps?: HostResolver): Promise<{ ok: boolean; reason: string; ips: string[] }> {
+  const no = (reason: string) => ({ ok: false, reason, ips: [] as string[] });
+  if (!isSafePublicHttpsUrl(url)) return no("URL_UNSAFE");
+  const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host.includes(":") || parseIpv4Quad(host)) return { ok: true, reason: "IP_LITERAL_PUBLIC", ips: [host] };
+  if (!resolveHostIps) return no("DNS_RESOLVER_REQUIRED");
+  let ips: string[];
+  try { ips = [...(await resolveHostIps(host))]; } catch { return no("DNS_FAILED"); }
+  if (ips.length === 0) return no("DNS_EMPTY");
+  if (ips.some((ip) => typeof ip !== "string")) return no("DNS_PRIVATE_OR_INVALID:non-string");
+  ips = ips.map((ip) => ip.trim().toLowerCase()); // FE80::1 / ::FFFF:127.0.0.1 must hit the same private-range checks as lowercase
+  for (const ip of ips) {
+    const v4 = parseIpv4Quad(ip);
+    if (typeof ip !== "string" || ip.includes("%") || (!v4 && !ip.includes(":")) || (v4 ? isPrivateOrReservedIpv4(ip) : isPrivateOrReservedIpv6(ip))) return no(`DNS_PRIVATE_OR_INVALID:${String(ip)}`);
+  }
+  return { ok: true, reason: "DNS_PUBLIC", ips };
+}
+
+// ---- RD-1 hard epistemic provenance lattice + claim-age decay (read-time, deterministic UTC ms) ----
+export const PROVENANCE_TIERS = ["T0_PROVEN_MECHANICAL", "T1_PROVEN_S1_EXTERNAL", "T2_PROVEN_HUMAN_SIGNED", "T3_ASSUMED", "T4_UNTRUSTED_S2"] as const;
+export type ProvenanceTier = (typeof PROVENANCE_TIERS)[number];
+export const tierRank = (t: ProvenanceTier): number => { const i = PROVENANCE_TIERS.indexOf(t); return i < 0 ? PROVENANCE_TIERS.length : i; };
+/** Monotone meet: combining evidence can only keep or lower trust. */
+export const joinTiers = (a: ProvenanceTier, b: ProvenanceTier): ProvenanceTier => (tierRank(a) >= tierRank(b) ? a : b);
+export const canTierProve = (t: ProvenanceTier): boolean => tierRank(t) <= 2;
+const DAY_MS = 86_400_000;
+export const DEFAULT_CLAIM_DECAY_MS: Readonly<Record<string, number>> = { cve: 30 * DAY_MS, api_limits: 90 * DAY_MS, benchmark: 180 * DAY_MS };
+export interface DecayClaim { tier: ProvenanceTier; state: "PROVEN" | "STALE" | "ASSUMED"; kind?: string; issued_at_ms: number; ttl_ms?: number; bound_shas: Readonly<Record<string, string>>; }
+export interface DecayVerdict { state: "PROVEN" | "STALE" | "ASSUMED" | "REJECTED"; reasons: string[]; may_clear_block: boolean; }
+export function evaluateClaimDecay(claim: DecayClaim, nowUtcMs: number, currentBoundShas: Readonly<Record<string, string>>): DecayVerdict {
+  const out = (state: DecayVerdict["state"], ...reasons: string[]): DecayVerdict => ({ state, reasons, may_clear_block: state === "PROVEN" && canTierProve(claim.tier) });
+  if (claim.tier === "T4_UNTRUSTED_S2") return out("REJECTED", "T4_UNTRUSTED_S2_CANNOT_PROVE_OR_CLEAR_BLOCK");
+  if (!canTierProve(claim.tier)) return out("ASSUMED", "TIER_CANNOT_BE_PROVEN");
+  if (claim.state !== "PROVEN") return out(claim.state === "ASSUMED" ? "ASSUMED" : "STALE", "NOT_PROVEN_INPUT");
+  const def = DEFAULT_CLAIM_DECAY_MS[claim.kind ?? ""], reasons: string[] = [];
+  const own = claim.ttl_ms, ttl = own !== undefined ? (typeof own === "number" && Number.isFinite(own) && own > 0 && def !== undefined ? Math.min(own, def) : undefined) : def;
+  if (![nowUtcMs, claim.issued_at_ms].every((n) => Number.isFinite(n) && n >= 0)) reasons.push("BAD_TIMESTAMP");
+  else if (!(typeof ttl === "number" && Number.isFinite(ttl) && ttl > 0)) reasons.push("TTL_MISSING");
+  else if (claim.issued_at_ms > nowUtcMs) reasons.push("ISSUED_IN_FUTURE");
+  else if (nowUtcMs > claim.issued_at_ms + ttl) reasons.push("TTL_EXPIRED");
+  const keys = Object.keys(claim.bound_shas ?? {});
+  if (keys.length === 0) reasons.push("NO_BOUND_SHAS");
+  const validSha = (v: unknown) => typeof v === "string" && /^[0-9a-f]{16,64}$/i.test(v);
+  for (const k of keys) {
+    if (!validSha(claim.bound_shas[k]) || !validSha(currentBoundShas?.[k])) reasons.push(`BAD_SHA:${k}`);
+    else if (currentBoundShas[k]!.toLowerCase() !== claim.bound_shas[k]!.toLowerCase()) reasons.push(`SHA_SHIFT:${k}`);
+  }
+  return reasons.length ? out("STALE", ...reasons) : out("PROVEN");
 }
 
 export function buildEvidenceEnvelope(raw: S2RawCapture): S2EvidenceEnvelope {

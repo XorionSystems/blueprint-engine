@@ -11,7 +11,7 @@ const expectProps = (o: object, want: Record<string, unknown>) => {
 
 describe("contract formalizer", () => {
   test("anchored clause stays SPEC_DERIVED; unanchored/mismatched downgrade to LEGACY_OBSERVED", () => {
-    const mk = (id: string, anchor?: FormalizedClause["anchor"]): FormalizedClause => ({ id, text: "t", trust: "SPEC_DERIVED", ...(anchor ? { anchor } : {}) });
+    const mk = (id: string, anchor?: FormalizedClause["anchor"]): FormalizedClause => ({ id, text: "line three follows line two", trust: "SPEC_DERIVED", ...(anchor ? { anchor } : {}) });
     const [ok, ...rest] = validateFormalizedClauses([
       mk("ok", { spec_file: "spec.md", start_line: 2, end_line: 3, expected_slice_sha256: sliceHash }), mk("none"),
       mk("bad-hash", { spec_file: "spec.md", start_line: 2, end_line: 3, expected_slice_sha256: sha256Hex("x") }),

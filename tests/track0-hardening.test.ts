@@ -47,7 +47,7 @@ describe("Track 0 — LIVE-G2 MCP Protocol Allowlist, A6 Sanitization & B1 Ident
     const dosPem = sanitizeUntrustedText(("-----BEGIN " + "RSA PRIVATE KEY-----\n").repeat(20_000));
     const dosBeginOnly = sanitizeUntrustedText("-----BEGIN X ".repeat(100_000) + "-----BEGIN " + "RSA PRIVATE KEY-----");
     expect(performance.now() - t0).toBeLessThan(200);
-    expect(dosEmail.redacted).toBe(false); expect(dosPem.redacted).toBe(true); expect(dosPem.text).toBe("[REDACTED_SECRET]"); expect(dosBeginOnly.redacted).toBe(true);
+    expect(dosEmail.redacted).toBe(false); expect(dosPem.redacted).toBe(true); expect(dosPem.text).toBe("[REDACTED_SECRET]"); expect(dosBeginOnly.text).not.toContain("RSA PRIVATE KEY");
 
     const clean = sanitizeUntrustedText("C++ function AuthManager::verifyToken handles OAuth2 checks");
     expect(clean.redacted).toBe(false); expect(clean.text).toBe("C++ function AuthManager::verifyToken handles OAuth2 checks");

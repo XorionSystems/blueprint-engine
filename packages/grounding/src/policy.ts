@@ -38,15 +38,38 @@ function cmpSemver(a: ParsedSemver, b: ParsedSemver): number {
   return a.prerelease === null ? 1 : b.prerelease === null ? -1 : cmpPrerelease(a.prerelease, b.prerelease);
 }
 
+// Non-semver fallback: CalVer (`2026.01.15`), 2-6 part numeric (`1.2`, `1.2.3.4`) and PEP-440 pre/post (`1.2.3rc1`, `1.2.3post1`).
+const PEP_RANK: Record<string, number> = { dev: -4, a: -3, alpha: -3, b: -2, beta: -2, c: -1, rc: -1, post: 1 };
+const LOOSE_RE = /^v?(\d+(?:\.\d+){0,5})(?:[-.]?(dev|alpha|beta|post|rc|a|b|c)\.?(\d*))?$/i;
+interface LooseVersion { nums: number[]; pre: number; preN: number; }
+function parseLoose(raw: string): LooseVersion {
+  const m = LOOSE_RE.exec(raw.trim()), segs = m?.[1]!.split(".") ?? [];
+  const calver = /^(?:19|20)\d\d$/.test(segs[0] ?? "");
+  if (!m || segs.some((x) => x.length > 1 && x.startsWith("0") && !(calver && x !== segs[0])) || (segs[0]!.length > 1 && segs[0]!.startsWith("0"))) throw new Error(`INVALID_SEMVER: ${raw}`);
+  return { nums: segs.map(Number), pre: m[2] ? PEP_RANK[m[2].toLowerCase()]! : 0, preN: Number(m[3] || 0) };
+}
+function cmpLoose(a: LooseVersion, b: LooseVersion): number {
+  for (let i = 0; i < Math.max(a.nums.length, b.nums.length); i++) { const d = (a.nums[i] ?? 0) - (b.nums[i] ?? 0); if (d) return d; }
+  return a.pre - b.pre || a.preN - b.preN;
+}
+
 export function resolveMaxOfMinFixes(currentVersion: string, fixedVersions: ReadonlyArray<string>): { targetVersion: string; breakingUpgrade: boolean } | null {
   if (fixedVersions.length === 0) return null;
-  const cur = parseSemverStrict(currentVersion);
-  let bestRaw = fixedVersions[0]!.trim(), best = parseSemverStrict(bestRaw);
-  for (let i = 1; i < fixedVersions.length; i++) {
-    const raw = fixedVersions[i]!.trim(), cand = parseSemverStrict(raw);
-    if (cmpSemver(cand, best) > 0) { best = cand; bestRaw = raw; }
+  try {
+    const cur = parseSemverStrict(currentVersion);
+    let bestRaw = fixedVersions[0]!.trim(), best = parseSemverStrict(bestRaw);
+    for (let i = 1; i < fixedVersions.length; i++) {
+      const raw = fixedVersions[i]!.trim(), cand = parseSemverStrict(raw);
+      if (cmpSemver(cand, best) > 0) { best = cand; bestRaw = raw; }
+    }
+    return { targetVersion: bestRaw, breakingUpgrade: best.major > cur.major };
+  } catch (e) {
+    if (!(e instanceof Error) || !e.message.startsWith("INVALID_SEMVER")) throw e;
+    const cur = parseLoose(currentVersion);
+    let bestRaw = fixedVersions[0]!.trim(), best = parseLoose(bestRaw);
+    for (const f of fixedVersions.slice(1)) { const cand = parseLoose(f); if (cmpLoose(cand, best) > 0) { best = cand; bestRaw = f.trim(); } }
+    return { targetVersion: bestRaw, breakingUpgrade: best.nums[0]! > cur.nums[0]! };
   }
-  return { targetVersion: bestRaw, breakingUpgrade: best.major > cur.major };
 }
 
 export interface R0DigestBumpCheck { oldSourceSha: string; newSourceSha: string; toolchainDigestMatch: boolean; lockfileDigestMatch: boolean; baseImageDigestMatch: boolean; provenanceAttested: boolean; }
