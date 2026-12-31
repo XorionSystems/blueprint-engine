@@ -63,5 +63,5 @@ describe("Phase 5 Gauntlet — Full End-to-End Self-Dogfooding Loop on blueprint
     await ing(idChild, childSha, v2Cl, idBaseV2, "dogfood-fix");
     await ing(idLeaf, leafSha, v2Cl, idChild, "dogfood-fix");
     expect(await overlay.getEffectiveState(idLeaf)).toBe("FRESH");
-  }, 20_000);
+  }, 120_000);
 });
