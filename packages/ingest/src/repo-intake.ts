@@ -21,7 +21,7 @@ export interface RepoFileEntry { path: string; blob_sha: string; size: number; }
 export interface ExcludedFile { path: string; reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE" | "SYMLINK" | "LFS_POINTER" | "BIDI_PATH" | "CASE_COLLISION" | "UNSAFE_PATH"; size: number; }
 export interface LockfileEntry { path: string; kind: string; sha256: string; size: number; }
 export interface IngestedRepo {
-  repo_id: string; commit_sha: string; tree_sha: string; max_file_bytes: number;
+  repo_id: string; /** how file bodies are re-read after LRU eviction */ source_kind: "git" | "fs"; commit_sha: string; tree_sha: string; max_file_bytes: number;
   files: RepoFileEntry[]; excluded: ExcludedFile[]; lockfiles: LockfileEntry[];
   lockfile_manifest_sha256: string; repo_sha256: string; warnings: string[];
 }
@@ -89,7 +89,7 @@ export function getRepoFileContent(repoRoot: string, repo: IngestedRepo, path: s
   if (!f || !lru) return undefined;
   let body: Buffer | undefined;
   try {
-    if (repo.repo_id.startsWith("fs:")) body = readFileSync(join(repoRoot, path));
+    if (repo.source_kind === "fs") body = readFileSync(join(repoRoot, path));
     else { const r = Bun.spawnSync(["git", "cat-file", "blob", f.blob_sha], { cwd: repoRoot }); if (r.exitCode === 0) body = Buffer.from(r.stdout); }
   } catch { body = undefined; }
   if (!body) return undefined;
@@ -97,11 +97,15 @@ export function getRepoFileContent(repoRoot: string, repo: IngestedRepo, path: s
   return body.toString("utf8");
 }
 
-function finalizeRepo(repo_id: string, commit_sha: string, tree_sha: string, maxFileBytes: number, files: RepoFileEntry[], excluded: ExcludedFile[], lockfiles: LockfileEntry[], cache: Map<string, Buffer>, warnings: string[] = []): IngestedRepo {
+const REPO_ID_RE = /^[a-zA-Z0-9._:/-]{1,128}$/;
+function assertRepoId(id: string): string { if (!REPO_ID_RE.test(id)) throw new Error("INVALID_REPO_ID: must match ^[a-zA-Z0-9._:/-]{1,128}$"); return id; }
+
+function finalizeRepo(source_kind: "git" | "fs", repo_id: string, commit_sha: string, tree_sha: string, maxFileBytes: number, files: RepoFileEntry[], excluded: ExcludedFile[], lockfiles: LockfileEntry[], cache: Map<string, Buffer>, warnings: string[] = []): IngestedRepo {
   excluded.sort((a, b) => cmpCodeUnit(a.path, b.path));
   const lockfile_manifest_sha256 = sha256Hex(canonicalJson(lockfiles));
+  assertRepoId(repo_id);
   const repo_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-repo/1", repo_id, commit_sha, tree_sha, max_file_bytes: maxFileBytes, files, excluded, lockfiles }));
-  const result: IngestedRepo = { repo_id, commit_sha, tree_sha, max_file_bytes: maxFileBytes, files, excluded, lockfiles, lockfile_manifest_sha256, repo_sha256, warnings };
+  const result: IngestedRepo = { repo_id, source_kind, commit_sha, tree_sha, max_file_bytes: maxFileBytes, files, excluded, lockfiles, lockfile_manifest_sha256, repo_sha256, warnings };
   const lru = new ByteLru(MAX_CACHE_BYTES); for (const [k, v] of cache) lru.set(k, v);
   contentCache.set(result, lru);
   return result;
@@ -144,7 +148,7 @@ function ingestDirectoryTree(repoRoot: string, maxFileBytes: number, strictCase 
     }
   }
   const tree_sha = sha256Hex(canonicalJson(files.map((f) => [f.path, f.blob_sha]))).slice(0, 40);
-  return finalizeRepo(repoIdOpt ?? `fs:${tree_sha}`, tree_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache, warnings);
+  return finalizeRepo("fs", repoIdOpt ?? `fs:${tree_sha}`, tree_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache, warnings);
 }
 
 export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): Promise<IngestedRepo> {
@@ -197,5 +201,5 @@ export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = 
     const kind = LOCKFILE_KINDS[c.path.split("/").pop()!];
     if (kind) lockfiles.push({ path: c.path, kind, sha256: sha256Hex(body), size: c.size });
   }
-  return finalizeRepo(repo_id, commit_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache, warnings);
+  return finalizeRepo("git", repo_id, commit_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache, warnings);
 }

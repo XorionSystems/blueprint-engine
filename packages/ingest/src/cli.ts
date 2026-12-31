@@ -42,7 +42,7 @@ const SQLITE_SAFETY_HINTS: Record<string, [string, string]> = {
   UNSAFE_SQLITE_WAL_FILESYSTEM: ["SQLite WAL mode detected on an unsafe network/shared filesystem", "Move the SQLite database to a local POSIX filesystem or switch `PRAGMA journal_mode = DELETE`."],
 };
 /** Block code families whose scope is a single language/frontend, not the whole repo. */
-const SCOPED_NON_REPO_WIDE = new Set(["FRONTEND_MISSING", "FRONTEND_FAILED", "FRONTEND_TIMEOUT", "SCIP_DECODE_FAILED", "GRAPH_TRUNCATED", "CASE_COLLISION_PORTABILITY", "MULTIPLE_ROOT_COMMITS"]);
+const SCOPED_NON_REPO_WIDE = new Set(["FRONTEND_MISSING", "FRONTEND_FAILED", "FRONTEND_TIMEOUT", "SCIP_DECODE_FAILED", "CASE_COLLISION_PORTABILITY", "MULTIPLE_ROOT_COMMITS"]);
 const HIGH_SEVERITY_BLOCKS = new Set(["UNSAFE_REPO_PATH", "SEAM_COVERAGE_INCOMPLETE", "MIGRATION_DUPLICATE_PREFIX", "MIGRATION_SYMLINK_REJECTED", "SQLITE_FK_ORPHANS_FOUND", "UNSAFE_SQLITE_WAL_FILESYSTEM"]);
 
 export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundle> {
@@ -104,7 +104,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
     try {
       const closureComplete = !codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED"), nodeId = `repo:${repo.repo_id}`, depClosureSha = codebase.closure.closure_hash ?? `sha256:${bundle_sha256}`, srcTime = new Date().toISOString();
       const nonOmit = codes.includes("MIGRATION_DUPLICATE_PREFIX") ? (["schema_drop"] as const) : [], driftFlags = codes.slice(0, 8), taintFlags = blocks.length > 0 ? ["INGEST_BLOCKS_PRESENT"] : [];
-      const dbGraph = buildDbSchemaGraph(repo.repo_id, { pg: databases.find((d): d is PgSchema => d.kind === "postgres" && !("error" in d)), sqlite: databases.find((d): d is SqliteSchema => d.kind === "sqlite" && !("error" in d)), migrations: migrations[0] });
+      const dbGraph = buildDbSchemaGraph(repo.repo_id, { pg: databases.filter((d): d is PgSchema => d.kind === "postgres" && !("error" in d)), sqlite: databases.filter((d): d is SqliteSchema => d.kind === "sqlite" && !("error" in d)), migrations });
       const dbNodes = dbGraph.nodes, dbEdges = dbGraph.edges;
       const verified = codebase.graph.nodes.filter((n) => n.precision_tier === "COMPILER_EXACT" || n.precision_tier === "SCHEMA_VERIFIED");
       const verifiedIds = new Set(verified.map((n) => n.logical_node_id)), verifiedById = new Map(verified.map((n) => [n.logical_node_id, n]));
@@ -123,11 +123,20 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
       for (const n of verified) visitV(n.logical_node_id);
       // Scope each block to the files/nodes it affects; only repo-wide blocks taint every contract.
       const blockFile = (b: IngestBlock): string | null => b.scope.startsWith("repo:") ? b.scope.slice(5) : null;
-      const fileBlocks = new Map<string, string[]>(), repoWide: IngestBlock[] = [];
-      for (const b of blocks) { const f = blockFile(b); if (f) (fileBlocks.get(f) ?? fileBlocks.set(f, []).get(f)!).push(b.code); else if (!SCOPED_NON_REPO_WIDE.has(b.code.split(":")[0]!)) repoWide.push(b); }
+      const fileBlocks = new Map<string, string[]>(), famBlocks = new Map<string, string[]>(), repoWide: IngestBlock[] = [];
+      const FAM_OF_SCOPE: Record<string, string> = { typescript: "ts", go: "go", cpp: "cpp", rust: "rs", python: "py" };
+      const FAM_OF_FILE = (p: string): string => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(p) ? "ts" : /\.go$/i.test(p) ? "go" : CPP_RE.test(p) ? "cpp" : /\.rs$/i.test(p) ? "rs" : /\.py$/i.test(p) ? "py" : "";
+      for (const b of blocks) {
+        const f = blockFile(b); if (f) { (fileBlocks.get(f) ?? fileBlocks.set(f, []).get(f)!).push(b.code); continue; }
+        if (!SCOPED_NON_REPO_WIDE.has(b.code)) { repoWide.push(b); continue; }
+        const fam = FAM_OF_SCOPE[b.scope.split(":")[0]!];
+        if (fam) (famBlocks.get(fam) ?? famBlocks.set(fam, []).get(fam)!).push(b.code);
+        else if (b.code === "CASE_COLLISION_PORTABILITY" || b.code === "MULTIPLE_ROOT_COMMITS") continue;
+        else repoWide.push(b); // unknown-language frontend/SCIP failure: fail closed, taint everything
+      }
       const baseCommon = { repo_id: repo.repo_id, git_commit_sha: repo.commit_sha, dep_closure_sha: depClosureSha, ir_schema_version: "1.0.0", source_time: srcTime, closure_complete: closureComplete, non_omittable_risks: nonOmit };
       const repoWideCodes = [...new Set(repoWide.map((b) => b.code))].sort();
-      const commonFor = (filePath: string | null) => { const local = filePath ? fileBlocks.get(filePath) ?? [] : []; const clean = repoWide.length === 0 && local.length === 0 && (filePath !== null || blocks.length === 0); return { ...baseCommon, is_confirmed: clean, drift_flags: [...new Set([...repoWideCodes, ...local])].sort().slice(0, 8), taint_flags: clean ? [] : ["INGEST_BLOCKS_PRESENT"] }; };
+      const commonFor = (filePath: string | null) => { const local = filePath ? [...(fileBlocks.get(filePath) ?? []), ...(famBlocks.get(FAM_OF_FILE(filePath)) ?? [])] : []; const clean = repoWide.length === 0 && local.length === 0 && (filePath !== null || blocks.length === 0); return { ...baseCommon, is_confirmed: clean, drift_flags: [...new Set([...repoWideCodes, ...local])].sort().slice(0, 8), taint_flags: clean ? [] : ["INGEST_BLOCKS_PRESENT"] }; };
       const batchNodes = [
         ...orderedVerified.map((n) => ({ ...commonFor(n.file_path), logical_node_id: n.logical_node_id, canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, deps: depsByFrom.get(n.logical_node_id) ?? [] })),
         ...dbNodes.map((n) => ({ ...commonFor(null), is_confirmed: repoWide.length === 0, logical_node_id: n.logical_node_id, canonical_sha256: `sha256:${sha256Hex(canonicalJson(n))}`, deps: [] })),
@@ -215,10 +224,11 @@ async function autoDetect(args: ReturnType<typeof parseArgs>, cb: IngestCodebase
   const langs = new Set(paths.map((p) => /\.(ts|tsx)$/.test(p) ? "typescript" : /\.go$/.test(p) ? "go" : /\.py$/.test(p) ? "python" : /\.rs$/.test(p) ? "rust" : CPP_RE.test(p) ? "cpp" : "").filter(Boolean));
   const scips = paths.filter((p) => p.endsWith(".scip")), sqlite = paths.filter((p) => /\.(sqlite3?|db)$/.test(p));
   const migDirs = [...new Set(paths.filter((p) => /(^|\/)migrations\/[^/]+\.sql$/.test(p)).map((p) => p.slice(0, p.lastIndexOf("/"))))].sort();
-  args.scip.push(...scips.filter((p) => !args.scip.includes(p))); if (args.scip.length) cb.scipPaths = args.scip;
+  // tracked *.scip files are untrusted repo content: never ingested as COMPILER_EXACT; only caller-passed --scip paths are.
+  if (args.scip.length) cb.scipPaths = args.scip;
   for (const d of migDirs) if (!args.migrations.includes(d)) args.migrations.push(d);
   for (const d of sqlite) if (!args.sqlite.includes(resolve(args.repo, d))) args.sqlite.push(resolve(args.repo, d));
-  console.error(`bp-ingest --auto: languages=[${[...langs].sort()}] scip=${scips.length} sqlite=${sqlite.length} migration_dirs=${migDirs.length}`);
+  console.error(`bp-ingest --auto: languages=[${[...langs].sort()}] scip_tracked_ignored=${scips.length} sqlite=${sqlite.length} migration_dirs=${migDirs.length}`);
 }
 
 export async function main(argv: string[]): Promise<number> {

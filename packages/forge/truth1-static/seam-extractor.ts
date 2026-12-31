@@ -55,14 +55,14 @@ const UNIVERSAL_SEAMS: ReadonlyArray<readonly [SeamKind, RegExp, RegExp?, number
   ["HTTP_ROUTE", /@(?:Get|Post|Put|Delete|Patch)Mapping\s*\(\s*"([^"]*)"|@(?:app|router|bp)\.(?:route|get|post|put|delete)\s*\(\s*["']([^"']+)["']|\bhttp\.HandleFunc\s*\(\s*"([^"]+)"|\b(?:r|mux|e|g)\.(?:GET|POST|PUT|DELETE|PATCH)\s*\(\s*"([^"]+)"/, undefined, 1],
   ["GRPC_TRPC", /\b(?:grpc\.(?:Server|NewServer)|NewServer\s*\(\s*grpc|initTRPC|createTRPCRouter|trpc\.router|Register\w+Server)\b/],
   ["QUEUE_KAFKA_SQS", /\b(?:new\s+Kafka|kafkajs|KafkaProducer|KafkaConsumer|SendMessageCommand|ReceiveMessageCommand|SQSClient|sarama\.New\w+|amqplib|channel\.(?:publish|consume|sendToQueue))\b/],
-  ["WORKFLOW_TEMPORAL", /\b(?:@temporalio\/\w+|proxyActivities|workflow\.ExecuteActivity|defineSignal|temporalio\.(?:workflow|activity)|@workflow\.defn|@activity\.defn)\b/],
+  ["WORKFLOW_TEMPORAL", /(?:@temporalio\/\w+|\bproxyActivities\b|\bworkflow\.ExecuteActivity\b|\bdefineSignal\b|\btemporalio\.(?:workflow|activity)\b|@workflow\.defn\b|@activity\.defn\b)/],
   ["REDIS_CACHE_KEY", /\b(?:redis|cache|client|ioredis)\s*\.\s*(?:get|set|setex|del|hget|hset|incr|expire)\s*\(\s*["'`]([^"'`]+)["'`]/i, undefined, 1],
   ["ORM_PRISMA_DRIZZLE", /\b(?:new\s+PrismaClient|prisma\.\w+\.(?:find\w+|create\w*|update\w*|delete\w*)|pgTable|sqliteTable|mysqlTable|drizzle)\s*[(\w]/],
   ["ORM_PRISMA_DRIZZLE", /^\s*(?:model|datasource|generator)\s+(\w+)\s*\{/, /\.prisma$/i, 1],
   ["K8S_MANIFEST", /^\s*kind\s*:\s*(Deployment|Service|StatefulSet|DaemonSet|Ingress|ConfigMap|CronJob|Job|NetworkPolicy)\b/, /\.ya?ml$/i, 1],
   ["SQL_MIGRATION", /\b(?:CREATE|ALTER|DROP)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?([\w."]+)/i, /(?:^|\/)(?:migrations?|db\/migrate|alembic\/versions|prisma\/migrations)\/.*\.(?:sql|py|ts|js)$/i, 1],
 ];
-for (const [kind, re, paths, name] of UNIVERSAL_SEAMS) RULES.push({ kind, re, ...(paths ? { paths } : {}), ...(name ? { name } : {}), tier: paths ? "SCHEMA_VERIFIED" : "LEXICAL_CANDIDATE" });
+for (const [kind, re, paths, name] of UNIVERSAL_SEAMS) RULES.push({ kind, re, ...(paths ? { paths } : {}), ...(name ? { name } : {}), tier: "LEXICAL_CANDIDATE" }); // regex-only: never inflated to SCHEMA_VERIFIED
 
 /** Parse `.blueprint/seams.json` (`{"patterns":[{"name":"x","regex":"..."}]}`) into rules; rejects long / nested-quantifier (ReDoS-prone) patterns. */
 export function compileCustomSeams(json: string): { rules: Rule[]; rejected: string[] } {

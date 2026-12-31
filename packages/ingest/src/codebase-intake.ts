@@ -174,9 +174,9 @@ function writeTuCache(dir: string, key: string, ex: ClangExtraction, deps: reado
 }
 
 export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts: IngestCodebaseOptions = {}): Promise<CodebaseIntake> {
-  const extraNodes: ExtractedSymbolNode[] = [], extraEdges: ExtractedGraphEdge[] = []; let tsFiles: Set<string> | null = null, scipTruncated = false, clangFilesCapHit = false;
+  const extraNodes: ExtractedSymbolNode[] = [], extraEdges: ExtractedGraphEdge[] = []; let scipTruncated = false, clangFilesCapHit = false;
   const mergeScip = (buf: Uint8Array, scope: string, blocksOut: IngestBlock[]) => {
-    try { const g = parseScipIndex(buf, repo.repo_id, { maxNodes: opts.maxGraphNodes ?? DEFAULT_MAX_GRAPH_NODES, maxEdges: opts.maxGraphEdges ?? DEFAULT_MAX_GRAPH_EDGES }); extraNodes.push(...g.nodes); extraEdges.push(...g.edges); scipTruncated ||= g.truncated; }
+    try { const g = parseScipIndex(buf, repo.repo_id, { maxNodes: opts.maxGraphNodes ?? DEFAULT_MAX_GRAPH_NODES, maxEdges: opts.maxGraphEdges ?? DEFAULT_MAX_GRAPH_EDGES }); const known = new Set(repo.files.map((f) => f.path)); const bad = g.nodes.find((n) => !known.has(n.file_path)); if (bad) throw new Error(`SCIP_DECODE_ERROR: relative_path not in ingested repo files: ${bad.file_path}`); extraNodes.push(...g.nodes); extraEdges.push(...g.edges); scipTruncated ||= g.truncated; }
     catch (e) { blocksOut.push(mkBlock("SCIP_DECODE_FAILED", scope, stripControlAndBidi((e as Error).message).slice(0, 160), "Regenerate the SCIP index with the language indexer and re-run `bp-ingest`.")); }
   };
   const maxClangFiles = opts.maxClangFiles !== undefined && Number.isFinite(opts.maxClangFiles) && opts.maxClangFiles >= 0 ? Math.floor(opts.maxClangFiles) : DEFAULT_MAX_CLANG_FILES;
@@ -306,7 +306,6 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
       const prefix = repoRoot.replace(/\/+$/, "") + "/";
       const rel = r.stdout.split("\n").map((l: string) => l.trim()).filter((l: string) => l.startsWith(prefix) && !l.includes("/node_modules/")).map((l: string) => l.slice(prefix.length)).sort(cmpCodeUnit);
       const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : rel.length > 0 ? "OK" : "FAILED";
-      if (status === "OK") tsFiles = new Set(rel);
       frontends.push({ language: "typescript", tool: "tsc", status, facts: { project_files: rel.length, project_files_sha256: sha256Hex(canonicalJson(rel)) } });
       if (status !== "OK") blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "typescript", `tsc --listFilesOnly ${r.timedOut ? "exceeded 15s" : "listed no project files"}.`, "Run `tsc --noEmit --listFilesOnly` in the repo root, fix tsconfig.json include/exclude, and re-run `bp-ingest`."));
     }
@@ -320,18 +319,20 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     blocks.push(mkBlock("FRONTEND_MISSING", "go", "go toolchain not found though go.mod is present.", "Install Go (`brew install go`) and ensure `go` is on PATH."));
   } else {
     const r = await run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, frontendTimeoutMs, { GOPROXY: "off", GOTOOLCHAIN: "local", CGO_ENABLED: "0" });
-    const goObjs: Array<{ ImportPath?: string; Dir?: string; GoFiles?: string[]; Imports?: string[] }> = [];
+    const goObjs: Array<{ ImportPath?: string; Dir?: string; GoFiles?: string[]; Imports?: string[]; Error?: unknown; Incomplete?: boolean; DepsErrors?: unknown[] }> = [];
     for (const chunk of r.stdout.split(/^}\s*$/m)) { const t = chunk.trim(); if (!t.startsWith("{")) continue; try { goObjs.push(JSON.parse(t + "}")); } catch { /* fail closed: ignore malformed chunk */ } }
+    const goFailed = !r.ok || r.timedOut || goObjs.some((o) => o.Error || o.Incomplete || (o.DepsErrors?.length ?? 0) > 0); // go list exits 0 on unresolved imports; errors live in the JSON
     const pkgs = goObjs.map((o) => o.ImportPath).filter((x): x is string => typeof x === "string").sort();
     const pkgSet = new Set(pkgs), gid = (ip: string) => `gopkg:${repo.repo_id}:${ip}`;
     for (const o of goObjs) {
+      if (goFailed) break; // failed/timed-out/incomplete `go list`: never emit COMPILER_EXACT facts
       if (!o.ImportPath) continue;
       const dir = o.Dir ? relative(realpathSync(repoRoot), o.Dir).replace(/\\/g, "/") || "." : ".";
       if (dir.startsWith("..")) continue;
       extraNodes.push({ logical_node_id: gid(o.ImportPath), file_path: dir === "." ? (o.GoFiles?.[0] ?? "go.mod") : `${dir}/${o.GoFiles?.[0] ?? ""}`.replace(/\/$/, ""), symbol_name: o.ImportPath, kind: "file_module", line: null, precision_tier: "COMPILER_EXACT", summary_text: `Go package ${o.ImportPath} (${o.GoFiles?.length ?? 0} files)` });
       for (const imp of o.Imports ?? []) if (pkgSet.has(imp) && imp !== o.ImportPath) extraEdges.push({ from_node_id: gid(o.ImportPath), to_node_id: gid(imp), edge_kind: "IMPORTS", precision_tier: "COMPILER_EXACT" });
     }
-    const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : r.ok ? "OK" : "FAILED";
+    const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : !goFailed ? "OK" : "FAILED";
     frontends.push({ language: "go", tool: "go", status, facts: { packages: pkgs.length, packages_sha256: sha256Hex(canonicalJson(pkgs)) } });
     if (status !== "OK") blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "go", "`go list -json ./...` did not complete.", "Run `go mod download && go list ./...` in the repo root, fix the reported module errors, then re-run `bp-ingest`."));
   }
@@ -352,7 +353,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
   }
   const ex = extractSeams(srcFiles);
   const seams = { count: ex.seams.length, dynamic_count: ex.dynamic.length, kinds: [...ex.kinds_found].sort(), receipt_state: ex.receipt_state, seams_sha256: sha256Hex(canonicalJson({ seams: ex.seams, dynamic: ex.dynamic })) };
-  if (ex.receipt_state === "SEAM_COVERAGE_INCOMPLETE") blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", "seams", `${ex.dynamic.length} dynamic/unextractable seam(s) (computed routes, dlopen, env keys or macro-built bindings).`, "Replace each dynamic seam listed by extractSeams (dynamic[].file:line) with a static literal route/env key/symbol, or declare it in an explicit seam manifest."));
+  if (ex.receipt_state === "SEAM_COVERAGE_INCOMPLETE") for (const file of [...new Set(ex.dynamic.map((d) => d.file))].sort(cmpCodeUnit)) blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", `repo:${file}`, `${ex.dynamic.filter((d) => d.file === file).length} dynamic/unextractable seam(s) in "${file}" (computed routes, dlopen, env keys or macro-built bindings).`, "Replace each dynamic seam in this file with a static literal route/env key/symbol, or declare it in an explicit seam manifest."));
 
   for (const sp of opts.scipPaths ?? []) {
     try { mergeScip(readFileSync(resolve(repoRoot, sp)), `scip:${basename(sp)}`, blocks); }
@@ -363,17 +364,17 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
   if (base.truncated) cap_hit.push("graph");
   if (scipTruncated) cap_hit.push("scip");
   if (clangFilesCapHit) cap_hit.push("clang_files");
-  const verifiedTs = tsFiles as Set<string> | null, idFile = new Map(base.nodes.map((n) => [n.logical_node_id, n]));
   const nodeMap = new Map<string, ExtractedSymbolNode>(); for (const n of [...base.nodes, ...extraNodes]) if (!nodeMap.has(n.logical_node_id)) nodeMap.set(n.logical_node_id, n);
   const edgeMap = new Map<string, ExtractedGraphEdge>();
-  for (const e of [...base.edges, ...extraEdges]) {
-    const f = idFile.get(e.from_node_id), t = idFile.get(e.to_node_id);
-    const promote = verifiedTs && e.edge_kind === "IMPORTS" && e.precision_tier !== "COMPILER_EXACT" && f?.kind === "ts_module" && t?.kind === "ts_module" && verifiedTs.has(f.file_path) && verifiedTs.has(t.file_path);
-    const ee = promote ? { ...e, precision_tier: "COMPILER_EXACT" as const } : e;
-    edgeMap.set(`${ee.from_node_id}\0${ee.to_node_id}\0${ee.edge_kind}\0${ee.precision_tier}`, ee);
-  }
-  const mn = [...nodeMap.values()].sort((a, b) => cmpCodeUnit(a.logical_node_id, b.logical_node_id)), me = [...edgeMap.values()].sort((a, b) => cmpCodeUnit(`${a.from_node_id}\0${a.to_node_id}\0${a.edge_kind}`, `${b.from_node_id}\0${b.to_node_id}\0${b.edge_kind}`));
-  const graph: CodeGraphExtraction = extraNodes.length === 0 && extraEdges.length === 0 && !verifiedTs ? base : { nodes: mn, edges: me, truncated: base.truncated || scipTruncated, graph_sha256: sha256Hex(canonicalJson({ v: "bp-code-graph/1", nodes: mn, edges: me, truncated: base.truncated || scipTruncated })) };
+  for (const e of [...base.edges, ...extraEdges]) edgeMap.set(`${e.from_node_id}\0${e.to_node_id}\0${e.edge_kind}\0${e.precision_tier}`, e); // tsc --listFilesOnly proves membership only: regex TS edges stay LEXICAL_CANDIDATE
+  const maxN = opts.maxGraphNodes ?? DEFAULT_MAX_GRAPH_NODES, maxE = opts.maxGraphEdges ?? DEFAULT_MAX_GRAPH_EDGES;
+  let mn = [...nodeMap.values()].sort((a, b) => cmpCodeUnit(a.logical_node_id, b.logical_node_id)), me = [...edgeMap.values()].sort((a, b) => cmpCodeUnit(`${a.from_node_id}\0${a.to_node_id}\0${a.edge_kind}`, `${b.from_node_id}\0${b.to_node_id}\0${b.edge_kind}`));
+  let mergedTrunc = false;
+  if (mn.length > maxN) { mn = mn.slice(0, maxN); const keep = new Set(mn.map((n) => n.logical_node_id)); me = me.filter((e) => keep.has(e.from_node_id) && keep.has(e.to_node_id)); mergedTrunc = true; }
+  if (me.length > maxE) { me = me.slice(0, maxE); mergedTrunc = true; }
+  if (mergedTrunc && !cap_hit.includes("graph")) cap_hit.push("graph");
+  const truncated = base.truncated || scipTruncated || mergedTrunc;
+  const graph: CodeGraphExtraction = extraNodes.length === 0 && extraEdges.length === 0 ? base : { nodes: mn, edges: me, truncated, graph_sha256: sha256Hex(canonicalJson({ v: "bp-code-graph/1", nodes: mn, edges: me, truncated })) };
   if (graph.truncated) blocks.push(mkBlock("GRAPH_TRUNCATED", "graph", `Code graph truncated to ${graph.nodes.length} node(s) / ${graph.edges.length} edge(s).`, "Raise --max-graph-nodes / --max-graph-edges or narrow repository scope so no dependency edges are dropped."));
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
   return { frontends, seams, closure, graph, blocks, cap_hit, /* cache counters differ cold vs warm; the digest must not */ codebase_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends: frontends.map((f) => ({ ...f, facts: { ...f.facts, clang_cache_hits: undefined, clang_cache_misses: undefined } })), seams, closure, graph_sha256: graph.graph_sha256, blocks })) };

@@ -3,8 +3,8 @@
  * and Cross-Branch Semantic OCC merge gate (`check-merge`, W3E-12).
  * Uses env `BP_OVERLAY_URL` (or `--overlay-url`) to keep credentials out of process argv where possible.
  */
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog, type OtelSpanInput } from "../../forge/truth2-traces/adapters.ts";
 import { detectContractDrift, type DeclaredStaticEdge } from "../../forge/truth2-traces/drift-detector.ts";
 import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type SanitizedTraceEdge, type TraceEdgeKind } from "../../forge/truth2-traces/sanitizer.ts";
@@ -27,13 +27,13 @@ function readJsonArg(pathOrDash: string): unknown {
 }
 
 /** Allowlisted polyglot test runners: strict argv arrays, never a shell. */
-export function resolveTestRunner(tests: readonly string[]): { cmd: string; args: string[] } | null {
+export function resolveTestRunner(tests: readonly string[]): { cmd: string; args: string[]; env?: Record<string, string>; needsFile?: string } | null {
   if (tests.length === 0 || tests.some((t) => !/^[\w./@+-]+$/.test(t) || t.startsWith("-"))) return null;
   if (tests.every((t) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(t))) return { cmd: "bun", args: ["test", "--", ...tests.map((t) => `./${t}`)] };
   if (tests.every((t) => /\.py$/i.test(t))) return { cmd: "pytest", args: ["-q", "--", ...tests] };
-  if (tests.every((t) => /_test\.go$/i.test(t))) return { cmd: "go", args: ["test", ...[...new Set(tests.map((t) => `./${t.includes("/") ? t.slice(0, t.lastIndexOf("/")) : "."}`))]] };
-  if (tests.every((t) => /\.rs$/i.test(t))) return { cmd: "cargo", args: ["test"] };
-  if (tests.every((t) => /\.(c|cc|cpp|cxx)$/i.test(t))) return { cmd: "ctest", args: ["--output-on-failure"] };
+  if (tests.every((t) => /_test\.go$/i.test(t))) return { cmd: "go", env: { GOPROXY: "off", GOFLAGS: "-mod=readonly" }, args: ["test", ...[...new Set(tests.map((t) => `./${t.includes("/") ? t.slice(0, t.lastIndexOf("/")) : "."}`))]] };
+  if (tests.every((t) => /\.rs$/i.test(t))) return { cmd: "cargo", args: ["test", "--offline"] };
+  if (tests.every((t) => /\.(c|cc|cpp|cxx)$/i.test(t))) return { cmd: "ctest", args: ["--no-tests=error", "--output-on-failure"], needsFile: "CTestTestfile.cmake" };
   return null;
 }
 const inRoot = (root: string, target: string) => { const r = relative(root, target); return Boolean(r) && !r.startsWith("..") && !isAbsolute(r); };
@@ -95,7 +95,8 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
     if (!confinedTests.ok) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "PATH_CONFINEMENT_VIOLATION", detail: confinedTests.detail, ...base, exit_code: 1 })}` };
     const testEnv: Record<string, string> = {};
     for (const k of ["PATH", "HOME", "TMPDIR", "TERM", "CI", "NO_COLOR", "TZ", "LC_ALL"]) if (process.env[k]) testEnv[k] = process.env[k]!;
-    const r = await spawnIsolatedGroup(runner.cmd, resolveTestRunner(confinedTests.paths)!.args, { cwd: repoRoot, timeoutMs: 120_000, maxOutputBytes: 4 * 1024 * 1024, env: testEnv });
+    if (runner.needsFile && !existsSync(join(repoRoot, runner.needsFile))) return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "TEST_BUILD_DIR_MISSING", detail: `${runner.needsFile} not found in repo root; ctest would run no tests`, ...base, exit_code: 1 })}` };
+    const r = await spawnIsolatedGroup(runner.cmd, resolveTestRunner(confinedTests.paths)!.args, { cwd: repoRoot, timeoutMs: 120_000, maxOutputBytes: 4 * 1024 * 1024, env: { ...testEnv, ...(runner.env ?? {}) } });
     const exit_code = r.timedOut || r.errorCode ? 1 : (r.exitCode ?? 1), ok = exit_code === 0 && !r.timedOut && !r.errorCode;
     return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${JSON.stringify({ ok, ...base, exit_code, timed_out: r.timedOut })}` };
   } catch (e) {

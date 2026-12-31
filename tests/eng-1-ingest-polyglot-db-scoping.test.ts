@@ -7,7 +7,7 @@ import { resolveTestRunner } from "../packages/governance/src/bp-gate-cli.ts";
 import { extractSeams, compileCustomSeams } from "../packages/forge/truth1-static/seam-extractor.ts";
 import { buildDbSchemaGraph, ingestMigrationDir, ingestSqliteSchema } from "../packages/ingest/src/db-intake.ts";
 import { checkRuntimeEnv, crossRepoPin, probeSaas, runtimeEnvDigest, snapshotSaas, type SaasSnapshot } from "../packages/ingest/src/external-surface.ts";
-import { DEFAULT_MAX_CLANG_FILES } from "../packages/ingest/src/codebase-intake.ts";
+import { DEFAULT_MAX_CLANG_FILES, ingestCodebase } from "../packages/ingest/src/codebase-intake.ts";
 import { DEFAULT_MAX_FILE_BYTES, MAX_CACHE_BYTES, getRepoFileContent, ingestGitRepo, repoCacheBytes } from "../packages/ingest/src/repo-intake.ts";
 import { ScipDecodeError, parseScipIndex } from "../packages/ingest/src/scip-parser.ts";
 import { DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES, type CodeGraphExtraction } from "../packages/ingest/src/symbol-graph.ts";
@@ -150,11 +150,75 @@ describe("ENG-1 5B external surface, seams, runners", () => {
   test("polyglot runner resolver: allowlisted argv, no shell metachar", () => {
     expect(resolveTestRunner(["tests/a.test.ts"])).toEqual({ cmd: "bun", args: ["test", "--", "./tests/a.test.ts"] });
     expect(resolveTestRunner(["t/test_a.py"])?.cmd).toBe("pytest");
-    expect(resolveTestRunner(["pkg/a_test.go"])).toEqual({ cmd: "go", args: ["test", "./pkg"] });
+    expect(resolveTestRunner(["pkg/a_test.go"])).toEqual({ cmd: "go", env: { GOPROXY: "off", GOFLAGS: "-mod=readonly" }, args: ["test", "./pkg"] });
     expect(resolveTestRunner(["x.rs"])?.cmd).toBe("cargo");
     expect(resolveTestRunner(["t.cpp"])?.cmd).toBe("ctest");
     expect(resolveTestRunner(["a.test.ts; echo pwned"])).toBeNull();
     expect(resolveTestRunner(["--evil.py"])).toBeNull();
     expect(resolveTestRunner(["a.test.ts", "b.py"])).toBeNull();
+  });
+});
+
+describe("ENG-1-b blind-critic P1 regressions", () => {
+  const mkRepo = async (files: Record<string, string>) => { const d = mkTmp(); gitCommitRepo(d, files); return { d, repo: await ingestGitRepo(d) }; };
+  test("P1-1 dynamic seam block scopes to the emitting file only", async () => {
+    const { d, repo } = await mkRepo({ "src/dyn.ts": "const k = process.env[name];\n", "src/clean.ts": "export const a = 1;\n" });
+    const cb = await ingestCodebase(d, repo, {});
+    const seam = cb.blocks.filter((b) => b.code === "SEAM_COVERAGE_INCOMPLETE");
+    expect(seam.map((b) => b.scope)).toEqual(["repo:src/dyn.ts"]);
+  });
+  test("P1-2/3 failed go list emits 0 COMPILER_EXACT nodes; TS regex edges stay LEXICAL_CANDIDATE under tsc", async () => {
+    const { d, repo } = await mkRepo({ "go.mod": "module ex\n\ngo 1.21\n", "a/a.go": "package a\nimport \"nonexistent.invalid/zzz\"\n", "tsconfig.json": '{"compilerOptions":{"noEmit":true},"include":["src"]}', "src/a.ts": "import { b } from './b';\nexport const a = b;\n", "src/b.ts": "export const b = 1;\n" });
+    const cb = await ingestCodebase(d, repo, {});
+    expect(cb.graph.nodes.filter((n) => n.logical_node_id.startsWith("gopkg:") && n.precision_tier === "COMPILER_EXACT").length).toBe(0);
+    expect(cb.blocks.some((b) => b.scope === "go" && /^FRONTEND_(FAILED|MISSING|TIMEOUT)$/.test(b.code))).toBe(true);
+    expect(cb.graph.edges.filter((e) => e.edge_kind === "IMPORTS" && e.precision_tier === "COMPILER_EXACT").length).toBe(0);
+  }, 60_000);
+  test("P1-4 SCIP relative_path unknown to repo.files is rejected (fail closed)", async () => {
+    const { d, repo } = await mkRepo({ "src/a.go": "package a\n", "config/secrets.json": "{}\n" });
+    for (const bad of ["not/in/repo.go", "config/secrets.json"]) {
+      writeFileSync(join(d, "x.scip"), new Uint8Array(doc(bad, [occ(SYM, 1, 1)])));
+      const cb = await ingestCodebase(d, repo, { scipPaths: ["x.scip"] });
+      expect(cb.blocks.some((b) => b.code === "SCIP_DECODE_FAILED")).toBe(true);
+      expect(cb.graph.nodes.some((n) => n.file_path === bad)).toBe(false);
+    }
+    writeFileSync(join(d, "x.scip"), new Uint8Array(doc("src/a.go", [occ(SYM, 1, 1)])));
+    expect((await ingestCodebase(d, repo, { scipPaths: ["x.scip"] })).graph.nodes.some((n) => n.file_path === "src/a.go" && n.precision_tier === "COMPILER_EXACT")).toBe(true);
+  });
+  test("P1-5 excluded oversized intermediate code file forces the full suite", async () => {
+    const { repo } = await mkRepo({ "src/a.ts": "export const a = 1;\n", "src/mid.ts": "x".repeat(5 * 1024 * 1024), "tests/a.test.ts": 'import "../src/a";\n' });
+    expect(repo.excluded.some((e) => e.path === "src/mid.ts")).toBe(true);
+    const g = { nodes: [], edges: [], truncated: false, graph_sha256: "x" } as unknown as CodeGraphExtraction;
+    expect(planImpactedTests(["src/a.ts"], g, { repo }).fallback_reasons).toContain("SEAM_COVERAGE_INCOMPLETE");
+  }, 30_000);
+  test("P1-6 ctest is fail-closed on zero tests; go/cargo run offline", () => {
+    expect(resolveTestRunner(["t.cpp"])?.args).toEqual(["--no-tests=error", "--output-on-failure"]);
+    expect(resolveTestRunner(["t.cpp"])?.needsFile).toBe("CTestTestfile.cmake");
+    expect(resolveTestRunner(["a_test.go"])?.env?.GOPROXY).toBe("off");
+    expect(resolveTestRunner(["x.rs"])?.args).toContain("--offline");
+  });
+  test("P1-7 multi migration dirs, block comments, quoted schema.table, TEMP/UNLOGGED and columns", () => {
+    const d = mkTmp(); mkdirSync(join(d, "m1")); mkdirSync(join(d, "m2"));
+    writeFileSync(join(d, "m1", "001.sql"), '/* create table ghost(id int); */\nCREATE UNLOGGED TABLE "app"."orders"(id int, uid int REFERENCES "app"."users"(id), PRIMARY KEY (id));\n');
+    writeFileSync(join(d, "m2", "001.sql"), "CREATE TEMP TABLE scratch(n int, label varchar(10) not null);\n");
+    const g = buildDbSchemaGraph("r1", { migrations: [ingestMigrationDir(join(d, "m1")), ingestMigrationDir(join(d, "m2"))] });
+    const ids = new Set(g.nodes.map((n) => n.logical_node_id));
+    for (const id of ["db:r1:table:orders", "db:r1:table:users", "db:r1:table:scratch", "db:r1:column:orders.id", "db:r1:column:orders.uid", "db:r1:column:scratch.label"]) expect(ids.has(id)).toBe(true);
+    expect(ids.has("db:r1:table:ghost")).toBe(false);
+    expect(ids.has("db:r1:column:orders.PRIMARY")).toBe(false);
+  });
+  test("P1-8 non-git dir with custom repo-id re-reads evicted files from the filesystem; bad ids rejected", async () => {
+    const d = mkTmp();
+    for (let i = 0; i < 12; i++) writeFileSync(join(d, `f${i}.txt`), String(i % 10).repeat(3 * 1024 * 1024));
+    const repo = await ingestGitRepo(d, { repoId: "custom-id" });
+    expect(repo.source_kind).toBe("fs");
+    for (let i = 0; i < 12; i++) expect(getRepoFileContent(d, repo, `f${i}.txt`)?.length).toBe(3 * 1024 * 1024);
+    await expect(ingestGitRepo(d, { repoId: "bad id;rm" })).rejects.toThrow(/INVALID_REPO_ID/);
+    await expect(ingestGitRepo(d, { repoId: "a".repeat(129) })).rejects.toThrow(/INVALID_REPO_ID/);
+  }, 60_000);
+  test("P2 regex-only universal seams stay LEXICAL_CANDIDATE; @temporalio / @workflow.defn match", () => {
+    const r = extractSeams([{ path: "deploy/app.yaml", content: "kind: Deployment\n" }, { path: "w.py", content: "@workflow.defn\nclass W: pass\n" }, { path: "w.ts", content: 'import { x } from "@temporalio/workflow";\n' }]);
+    expect(r.seams.filter((x) => x.kind === "K8S_MANIFEST").every((x) => x.precision_tier === "LEXICAL_CANDIDATE")).toBe(true);
+    expect(r.seams.filter((x) => x.kind === "WORKFLOW_TEMPORAL").map((x) => x.file).sort()).toEqual(["w.py", "w.ts"]);
   });
 });
