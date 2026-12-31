@@ -71,7 +71,7 @@ function clientLeak(f: PackFile): string | null {
   const bare = /\bimport\s*["']((?:node:)?fs)["']/.exec(t); if (bare) return w(bare[0]);
   for (const x of t.matchAll(/\bimport\s+(?!type\b)(\*\s+as\s+\w+|\w+(?:\s*,\s*\{[^{}]*\})?|\{[^{}]*\})\s*from\s*["']([^"']+)["']/g)) {
     const spec = x[1]!, from = x[2]!;
-    if (!SERVER_MOD.test(from) && !/(?:^|\/)server\//.test(from)) continue;
+    if (!SERVER_MOD.test(from) && !/(?:^|\/)server(?:\/|\.[cm]?[jt]sx?$|$)|\.server(?:\.[cm]?[jt]sx?)?$|(?:^|\/)server[-_](?:db|auth|utils?|lib|client|config|session|env|store|repo|pool|queries|secrets?)(?:\.[cm]?[jt]sx?)?$/i.test(from)) continue;
     if (spec.startsWith("{") && spec.slice(1, -1).split(",").every((p) => !p.trim() || /^type\s/.test(p.trim()))) continue;
     return w(x[0]);
   }
@@ -86,7 +86,7 @@ const PG_ADV = /\bpg_(?:try_)?advisory_lock\s*\(/i;
 const pgSessionState = (f: PackFile) => { const t = code(f), x = /\.sql$/i.test(f.path) ? PG_SQL.exec(t) : PG_CODE.exec(t) ?? PG_ADV.exec(t); return x ? `${f.path}: session state breaks PgBouncer transaction pooling (${x[0].slice(0, 40)})` : null; };
 export const PACK_REGISTRY: Pack[] = [
   { id: "pg-pgbouncer-tx", version: "1.0.0", rules: [{ rule: "no-session-state", test: pgSessionState }] },
-  { id: "sqlite-wal-fk", version: "1.0.0", rules: [{ rule: "fk-pragma", test: lack(/sqlite|new Database\(/i, /foreign_keys\s*=\s*(ON|1)/i, "SQLite opened without PRAGMA foreign_keys=ON") }, { rule: "wal", test: lack(/new Database\(/, /journal_mode\s*=\s*WAL/i, "SQLite without WAL") }] },
+  { id: "sqlite-wal-fk", version: "1.0.0", rules: [{ rule: "fk-pragma", test: lack(/\bnew\s+Database(?:Sync)?\s*\(|\b(?:bun|node):sqlite\b|\bbetter-sqlite3\b|\bsqlite3\.(?:Database|connect)\b|\b(?:require\(\s*["']sqlite3?["']|from\s+["']sqlite3?["'])|^[ \t]*(?:import|from)[ \t]+(?:sqlite3|aiosqlite)\b|\baiosqlite\.connect\s*\(|\bsql\.Open\(\s*["']sqlite3?["']|\b(?:SQLite|window)\.openDatabase(?:Sync|Async)?\s*\(/im, /foreign_keys\s*=\s*(ON|1)/i, "SQLite opened without PRAGMA foreign_keys=ON") }, { rule: "wal", test: lack(/new Database\(/, /journal_mode\s*=\s*WAL/i, "SQLite without WAL") }] },
   { id: "stripe-webhook-idempotency", version: "1.0.0", rules: [{ rule: "verify-signature", test: stripeRule((t) => !/\b(?:constructEvent|verifyHeader)(?:Async)?\b/.test(t), "webhook without signature verification") }, { rule: "dedupe-event-id", test: stripeRule((t) => !(/\bprocessed_events\b|\bwebhook_events\b|idempotenc|\bON\s+CONFLICT\b/i.test(t) || (/\b(?:event|evt|ev|webhookEvent)\.id\b/.test(t) && /\b(?:seen|processed|dedupe|processedEvents)\b/i.test(t))), "webhook handler without event.id dedupe") }] },
   { id: "aws-iam-ddb-eb", version: "1.0.0", rules: [{ rule: "iam-wildcard", test: m(/["']?(?:Action|Resource)["']?\s*:[\s\[]*["'](?:\*|[a-z0-9-]+:\*)["']/i, "IAM wildcard") }, { rule: "putevents-failed", test: (f) => { const t = code(f); return /\b(?:PutEvents|putEvents|PutEventsCommand)\b/.test(t) && !/\bFailedEntryCount\b/.test(t) ? `${f.path}: EventBridge PutEvents without FailedEntryCount check` : null; } }] },
   { id: "react-next-boundary", version: "1.0.0", rules: [{ rule: "client-server-leak", test: clientLeak }] },
