@@ -340,3 +340,20 @@ describe("ENG-5-c R2 P1-B/D/E", () => {
     expect(hasLeadingUseClient("// c\n/* d */ 'use client'")).toBe(true);
   });
 });
+
+describe("ENG-5-d residual P1s", () => {
+  const h = (f: Field, g: Field, dir: "request" | "response") => isCompatible(spec("http", { x: { ...f, direction: dir } }), spec("http", { x: { ...g, direction: dir } }), reader({ x: {} }));
+  test("P1-D': undefined->required (request) and required->undefined (response) are breaking", () => {
+    expect(h({ type: "string" }, { type: "string", required: true }, "request").ok).toBe(false);
+    expect(h({ type: "string", required: true }, { type: "string" }, "response").ok).toBe(false);
+  });
+  test("P1-F: typo keys / wrong types fail closed", () => {
+    const pair = { old: spec("sql", {}), new: spec("sql", {}), consumer: reader({}) };
+    const v = (p: unknown) => rolloutFromSpecs({ dbNew_appLive: p }).verdict;
+    expect(v({ ...pair, new: { ...pair.new, migrations: ["DROP TABLE x"] } })).toBe("UNKNOWN");
+    expect(v({ ...pair, new: spec("sql", { a: { type: "text", nulable: true } as unknown as Field }) })).toBe("UNKNOWN");
+    expect(v({ ...pair, new: spec("sql", { a: { nullable: true } as unknown as Field }) })).toBe("UNKNOWN");
+    expect(v({ ...pair, consumer: reader({ x: { nullable: "false" } as never }) })).toBe("UNKNOWN");
+    expect(v({ ...pair, consumer: reader({ x: { nulable: true } as never }) })).toBe("UNKNOWN");
+  });
+});

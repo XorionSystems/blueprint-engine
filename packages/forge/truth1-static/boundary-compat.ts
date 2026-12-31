@@ -111,8 +111,8 @@ function diff(kind: BoundaryKind, id: string, o: Record<string, Field>, n: Recor
       continue;
     }
     const dir = dirOf(nf) ?? dirOf(of);
-    if (dir === "request" && of.required === false && nf.required === true) fail("BREAKING_CUTOVER", `${c.reader} writes ${id}.${name}; request field optional -> required`);
-    if (dir === "response" && of.required === true && nf.required === false) fail("BREAKING_CUTOVER", `${c.reader} reads ${id}.${name}; response field may now be omitted`);
+    if (dir === "request" && of.required !== true && nf.required === true) fail("BREAKING_CUTOVER", `${c.reader} writes ${id}.${name}; request field optional -> required`);
+    if (dir === "response" && of.required === true && nf.required !== true) fail("BREAKING_CUTOVER", `${c.reader} reads ${id}.${name}; response field may now be omitted`);
     if (!reads[name] && !of.sem && dir !== "request") continue;
     if (narrows(of.type, nf.type) || (base(of.type) !== base(nf.type) && !narrows(nf.type, of.type))) fail("BREAKING", `${rd(name)}; type ${of.type} -> ${nf.type}`);
     else if (dir !== "request" && !!nf.nullable && !of.nullable && !reads[name]?.nullable) fail("BREAKING", `${rd(name)}; migration drops NOT NULL (now nullable)`);
@@ -233,11 +233,18 @@ export function formatCheckRolloutMcpResult(r: RolloutResult) {
 
 export type RolloutSpecs = Partial<Record<(typeof PAIRS)[number], { old: BoundarySpec; new: BoundarySpec; consumer: ConsumerContract }>>;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isField = (f: unknown): boolean => isObj(f) && (f.nullable === undefined || typeof f.nullable === "boolean") && (f.required === undefined || typeof f.required === "boolean")
+const closed = (o: Record<string, unknown>, allow: ReadonlySet<string>) => Object.keys(o).every((k) => allow.has(k));
+const FIELD_KEYS: ReadonlySet<string> = new Set(["type", "nullable", "default", "enum", "sem", "renamed_from", "direction", "role", "required", "tag"]);
+const SPEC_KEYS: ReadonlySet<string> = new Set(["id", "kind", "fields", "migration"]);
+const CONSUMER_KEYS: ReadonlySet<string> = new Set(["reader", "reads", "new_reads"]);
+const READ_KEYS: ReadonlySet<string> = new Set(["type", "nullable", "exhaustive_enum", "dual_read"]);
+const isField = (f: unknown): boolean => isObj(f) && closed(f, FIELD_KEYS) && typeof f.type === "string" && (f.nullable === undefined || typeof f.nullable === "boolean") && (f.required === undefined || typeof f.required === "boolean")
   && (f.direction === undefined || f.direction === "request" || f.direction === "response") && (f.role === undefined || f.role === "input" || f.role === "output");
-const isSpec = (v: unknown): v is BoundarySpec => isObj(v) && typeof v.id === "string" && isObj(v.fields) && (BOUNDARY_KINDS as readonly unknown[]).includes(v.kind)
+const isSpec = (v: unknown): v is BoundarySpec => isObj(v) && closed(v, SPEC_KEYS) && typeof v.id === "string" && isObj(v.fields) && (BOUNDARY_KINDS as readonly unknown[]).includes(v.kind)
   && (v.migration === undefined || (Array.isArray(v.migration) && v.migration.every((x) => typeof x === "string"))) && Object.values(v.fields).every(isField);
-const isConsumer = (v: unknown): v is ConsumerContract => isObj(v) && typeof v.reader === "string" && isObj(v.reads);
+const isReads = (r: unknown): boolean => isObj(r) && Object.values(r).every((x) => isObj(x) && closed(x, READ_KEYS) && (x.type === undefined || typeof x.type === "string")
+  && (x.nullable === undefined || typeof x.nullable === "boolean") && (x.exhaustive_enum === undefined || typeof x.exhaustive_enum === "boolean") && (x.dual_read === undefined || typeof x.dual_read === "string"));
+const isConsumer = (v: unknown): v is ConsumerContract => isObj(v) && closed(v, CONSUMER_KEYS) && typeof v.reader === "string" && isReads(v.reads) && (v.new_reads === undefined || isReads(v.new_reads));
 /** Fails closed (verdict UNKNOWN) on non-objects, empty input, unknown pair keys, unknown kinds or malformed specs. */
 export function rolloutFromSpecs(s: unknown): RolloutResult {
   if (!isObj(s)) return unknownRollout("rollout specs must be a JSON object");
