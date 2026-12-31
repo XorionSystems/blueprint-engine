@@ -4,7 +4,7 @@
   "private": false,
   "description": "4-Truth Blueprint Contract Platform (v5) \u2014 ACID Postgres 16 Overlay Plane, rebuildable Git-anchored Fact Index, and prefix-safe MCP/HTTP Query Plane.",
   "type": "module",
-  "license": "AGPL-3.0-only",
+  "license": "Apache-2.0",
   "keywords": [
     "blueprint",
     "contracts",

@@ -1,6 +1,6 @@
 # blueprint-engine — Agent Instructions
 
-Standalone core engine for the **Xorion Blueprint 4-Truth Verification Platform** (GNU AGPL-3.0-only with optional commercial license).
+Standalone core engine for the **Xorion Blueprint 4-Truth Verification Platform** (Apache-2.0 with optional commercial license).
 
 ## Scope & Hard Rules
 - **Standalone repo:** Keep this repository self-contained with zero runtime npm dependencies and zero references to private or host-specific infrastructure.
