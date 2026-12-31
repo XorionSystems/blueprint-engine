@@ -39,7 +39,7 @@ const csv = (raw: string | undefined) => (raw ?? "").split(",").map((x) => x.tri
 export function resolveRemoteAccess(bindHost: string, allowedRaw: string | undefined, tokensRaw: string | undefined): { allowedHosts: string[]; bearerTokens: string[] } {
   const allowedHosts = csv(allowedRaw), bearerTokens = csv(tokensRaw);
   if (allowedHosts.some((h) => h.includes("*"))) throw new Error("INVALID_BP_ALLOWED_HOSTS: wildcards are not allowed");
-  if (bearerTokens.some((t) => t.length < 16)) throw new Error("INVALID_BP_AUTH_BEARER_TOKENS: tokens must be >= 16 characters");
+  if (bearerTokens.some((t) => t.length < 16 || /^CHANGE_?ME/i.test(t))) throw new Error("INVALID_BP_AUTH_BEARER_TOKENS: tokens must be >= 16 characters and not a CHANGE_ME placeholder");
   if (!LOOPBACK_BINDS.has(bindHost) && (allowedHosts.length === 0 || bearerTokens.length === 0)) throw new Error(`REFUSING_NON_LOOPBACK_BIND: ${bindHost} requires BOTH BP_ALLOWED_HOSTS and BP_AUTH_BEARER_TOKENS`);
   return { allowedHosts, bearerTokens };
 }

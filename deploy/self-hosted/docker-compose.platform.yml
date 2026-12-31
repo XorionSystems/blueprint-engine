@@ -1,0 +1,240 @@
+# Xorion Blueprint Platform: one-command local/self-hosted stack.
+#   cd deploy/self-hosted && cp .env.example .env   # fill every empty value; compose refuses empty secrets (never commit .env)
+#   docker compose -f docker-compose.platform.yml up --build
+# Sibling repos (blueprint-vault, blueprint-planner, mcpshield-proxy, blueprint-forge-cloud-m4-duet, bp-cli) are resolved
+# from BP_WORKSPACE_ROOT (default ../../.. = the directory that contains this repo checkout) as NAMED build contexts,
+# so the whole workspace is never uploaded as a build context.
+# Hardening on EVERY service: cap_drop ALL, no-new-privileges, read-only rootfs (+ bounded tmpfs), non-root user,
+# explicit healthcheck, pinned image digests, host ports bound to 127.0.0.1 only. No secret is baked into any image or file.
+name: bp-platform
+
+# Pinned private subnet: pg_hba.platform.conf allows ONLY this range (no RFC1918 wildcards). Change both together if it collides.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.77.0/24
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 512
+
+x-companion-contexts: &companion-contexts
+  vault_src: ${BP_WORKSPACE_ROOT:-../../..}/blueprint-vault
+  planner_src: ${BP_WORKSPACE_ROOT:-../../..}/blueprint-planner
+  shield_src: ${BP_WORKSPACE_ROOT:-../../..}/mcpshield-proxy
+  cloud_src: ${BP_WORKSPACE_ROOT:-../../..}/blueprint-forge-cloud-m4-duet
+  cli_src: ${BP_WORKSPACE_ROOT:-../../..}/bp-cli
+
+services:
+  postgres:
+    <<: *hardening
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    # Non-root: the alpine image's postgres account (uid 70) owns the data volume; the 10001 uid is used by every app service.
+    user: "70:70"
+    environment:
+      POSTGRES_USER: ${BP_PG_USER:-bpforge}
+      POSTGRES_PASSWORD: ${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}
+      BP_ENGINE_DB_PASSWORD: ${BP_ENGINE_DB_PASSWORD:?set BP_ENGINE_DB_PASSWORD in .env}
+      BP_VAULT_DB_PASSWORD: ${BP_VAULT_DB_PASSWORD:?set BP_VAULT_DB_PASSWORD in .env}
+      BP_CLOUD_DB_PASSWORD: ${BP_CLOUD_DB_PASSWORD:?set BP_CLOUD_DB_PASSWORD in .env}
+      POSTGRES_DB: bp_overlay
+      POSTGRES_INITDB_ARGS: "--data-checksums --auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf", "-c", "password_encryption=scram-sha-256"]
+    ports:
+      - "127.0.0.1:${BP_PG_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./pg_hba.platform.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run/postgresql:uid=70,gid=70,mode=0755,size=8m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${BP_PG_USER:-bpforge} -d bp_overlay"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  bp-engine:
+    <<: *hardening
+    build:
+      context: ../..
+      dockerfile: deploy/self-hosted/Dockerfile
+    image: bp-platform/bp-engine:local
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      BP_PORT: "4319"
+      BP_BIND_HOST: 0.0.0.0
+      BP_ALLOWED_HOSTS: bp-engine:4319,127.0.0.1:4319,localhost:4319,127.0.0.1:${BP_ENGINE_PORT:-4319},localhost:${BP_ENGINE_PORT:-4319}
+      BP_AUTH_BEARER_TOKENS: ${BP_ENGINE_TOKEN:?set BP_ENGINE_TOKEN (>=16 chars) in .env}
+      BP_ADMIN_URL: postgres://bp_engine_app:${BP_ENGINE_DB_PASSWORD:?set BP_ENGINE_DB_PASSWORD in .env}@postgres:5432/bp_overlay
+      BP_OVERLAY_URL: postgres://bp_engine_app:${BP_ENGINE_DB_PASSWORD}@postgres:5432/bp_overlay
+      BP_FACT_URL: postgres://bp_engine_app:${BP_ENGINE_DB_PASSWORD}@postgres:5432/bp_fact_index
+      BP_AUTO_MIGRATE: ${BP_AUTO_MIGRATE:-true}
+      BP_REQUIRE_CHECKSUMS: ${BP_REQUIRE_CHECKSUMS:-true}
+      BP_PG_POOL_MAX: ${BP_PG_POOL_MAX:-4}
+      BP_SESSION_SECRET: ${BP_ENGINE_SESSION_SECRET:-}
+      BP_OVERRIDE_KEY_ID: ${BP_OVERRIDE_KEY_ID:-}
+      BP_OVERRIDE_KEY_SECRET: ${BP_OVERRIDE_KEY_SECRET:-}
+    ports:
+      - "127.0.0.1:${BP_ENGINE_PORT:-4319}:4319"
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:4319/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  bp-vault:
+    <<: *hardening
+    build:
+      context: ../..
+      dockerfile: deploy/self-hosted/Dockerfile.companion
+      target: vault
+      additional_contexts: *companion-contexts
+    image: bp-platform/bp-vault:local
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      BP_VAULT_PORT: "4321"
+      BP_COMPANION_ALLOWED_HOSTS: bp-vault:4321,127.0.0.1:${BP_VAULT_PORT:-4321},localhost:${BP_VAULT_PORT:-4321}
+      BP_VAULT_ADMIN_URL: postgres://bp_vault_app:${BP_VAULT_DB_PASSWORD:?set BP_VAULT_DB_PASSWORD in .env}@postgres:5432/bp_vault
+      BP_VAULT_HUB_PASSWORD: ${BP_VAULT_HUB_PASSWORD:?set BP_VAULT_HUB_PASSWORD in .env}
+      BP_VAULT_READER_PASSWORD: ${BP_VAULT_READER_PASSWORD:?set BP_VAULT_READER_PASSWORD in .env}
+      BP_VAULT_ACK_KEY_HEX: ${BP_VAULT_ACK_KEY_HEX:?set BP_VAULT_ACK_KEY_HEX (64 hex) in .env}
+    ports:
+      - "127.0.0.1:${BP_VAULT_PORT:-4321}:4321"
+    volumes:
+      - vaultdata:/data
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+      - /run/bp-vault:uid=10001,gid=10001,mode=0700,size=8m
+    healthcheck:
+      test: ["CMD", "bun", "/opt/companion/entry.ts", "health", "4321"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 25s
+
+  bp-planner:
+    <<: *hardening
+    build:
+      context: ../..
+      dockerfile: deploy/self-hosted/Dockerfile.companion
+      target: planner
+      additional_contexts: *companion-contexts
+    image: bp-platform/bp-planner:local
+    environment:
+      BP_PLANNER_PORT: "4322"
+      BP_COMPANION_ALLOWED_HOSTS: bp-planner:4322,127.0.0.1:${BP_PLANNER_PORT:-4322},localhost:${BP_PLANNER_PORT:-4322}
+      BP_PLANNER_TOKEN: ${BP_PLANNER_TOKEN:-}
+    ports:
+      - "127.0.0.1:${BP_PLANNER_PORT:-4322}:4322"
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    healthcheck:
+      test: ["CMD", "bun", "/opt/companion/entry.ts", "health", "4322"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 10s
+
+  mcpshield-proxy:
+    <<: *hardening
+    build:
+      context: ../..
+      dockerfile: deploy/self-hosted/Dockerfile.companion
+      target: mcpshield
+      additional_contexts: *companion-contexts
+    image: bp-platform/mcpshield-proxy:local
+    depends_on:
+      bp-engine: { condition: service_healthy }
+    environment:
+      BP_SHIELD_PORT: "4323"
+      BP_COMPANION_ALLOWED_HOSTS: mcpshield-proxy:4323,127.0.0.1:${BP_SHIELD_PORT:-4323},localhost:${BP_SHIELD_PORT:-4323}
+      BP_SHIELD_TOKEN: ${BP_SHIELD_TOKEN:?set BP_SHIELD_TOKEN (>=32 hex chars) in .env}
+      BP_SHIELD_UPSTREAM_URL: http://bp-engine:4319/mcp
+      BP_SHIELD_UPSTREAM_TOKEN: ${BP_ENGINE_TOKEN:?set BP_ENGINE_TOKEN in .env}
+    ports:
+      - "127.0.0.1:${BP_SHIELD_PORT:-4323}:4323"
+    volumes:
+      - shielddata:/data
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    healthcheck:
+      test: ["CMD", "bun", "/opt/companion/entry.ts", "health", "4323"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 10s
+
+  bp-cloud:
+    <<: *hardening
+    build:
+      context: ../..
+      dockerfile: deploy/self-hosted/Dockerfile.companion
+      target: cloud
+      additional_contexts: *companion-contexts
+    image: bp-platform/bp-cloud:local
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      HOST: 0.0.0.0
+      PORT: "4320"
+      BP_PUBLIC_URL: http://127.0.0.1:${BP_CLOUD_PORT:-4320}
+      BP_APP_URL: http://127.0.0.1:${BP_CLOUD_PORT:-4320}
+      BP_MCP_URL: http://127.0.0.1:${BP_CLOUD_PORT:-4320}
+      BP_CONTROL_DB_URL: postgres://bp_cloud_app:${BP_CLOUD_DB_PASSWORD:?set BP_CLOUD_DB_PASSWORD in .env}@postgres:5432/bp_control
+      BP_TENANT_ADMIN_DB_URL: postgres://bp_cloud_app:${BP_CLOUD_DB_PASSWORD}@postgres:5432/postgres
+      BP_MASTER_KEK_HEX: ${BP_CLOUD_MASTER_KEK_HEX:?set BP_CLOUD_MASTER_KEK_HEX (64 hex) in .env}
+      BP_SESSION_SECRET: ${BP_CLOUD_SESSION_SECRET:?set BP_CLOUD_SESSION_SECRET in .env}
+      BP_WORKER_ENABLED: "0"
+    ports:
+      - "127.0.0.1:${BP_CLOUD_PORT:-4320}:4320"
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "bun", "/opt/companion/entry.ts", "health", "4320"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 25s
+
+  # Optional BYO-compute bridge enrollment (bp-cli `bp join`): docker compose --profile bridge up bp-bridge
+  bp-bridge:
+    <<: *hardening
+    restart: "no"
+    profiles: ["bridge"]
+    build:
+      context: ../..
+      dockerfile: deploy/self-hosted/Dockerfile.companion
+      target: bridge
+      additional_contexts: *companion-contexts
+    image: bp-platform/bp-bridge:local
+    command: ["bun", "/app/cli/bin/bp.ts", "join", "${BP_BRIDGE_HUB_URL:-https://hub.invalid}", "--workspace", "/data", "--json"]
+    environment:
+      BP_JOIN_TOKEN: ${BP_JOIN_TOKEN:-}
+    volumes:
+      - bridgedata:/data
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    healthcheck:
+      # real liveness: PID 1 must still be the `bp join` process (the container exits when enrollment ends)
+      test: ["CMD", "bun", "-e", "process.exit(require('node:fs').readFileSync('/proc/1/cmdline','utf8').includes('/app/cli/bin/bp.ts') ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  pgdata:
+  vaultdata:
+  shielddata:
+  bridgedata:

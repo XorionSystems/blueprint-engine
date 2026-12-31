@@ -1,0 +1,98 @@
+# Blueprint platform companions: vault | planner | mcpshield | cloud | bridge  (one file, one `target:` per compose service).
+# Build context = this engine repo (deploy/self-hosted/../..). Sibling repos arrive as NAMED build contexts
+# (compose `additional_contexts`, rooted at BP_WORKSPACE_ROOT, default ../../..) so ~/dev is never uploaded wholesale:
+#   vault_src planner_src shield_src cloud_src cli_src
+# Every runtime target: uid/gid 10001 (bpforge), pinned base digest, no secrets, writable only /data (volume) + tmpfs.
+ARG BUN_IMAGE=oven/bun:1-debian@sha256:5093ee12bc622d7a9bff71ead39a6f248e68d4161646ed6a208daa9464464709
+
+FROM ${BUN_IMAGE} AS base
+ENV NODE_ENV=production
+RUN groupadd --gid 10001 bpforge \
+  && useradd --uid 10001 --gid 10001 --home-dir /home/bpforge --create-home --shell /usr/sbin/nologin bpforge \
+  && install -d -o 10001 -g 10001 -m 0700 /data \
+  && install -d -o 10001 -g 10001 -m 0755 /opt/companion
+COPY --chown=10001:10001 deploy/self-hosted/companion/entry.ts /opt/companion/entry.ts
+
+# ---- vault: blueprint-vault hub + health wrapper (needs engine overlay migrations: vault shares the overlay epoch) ----
+FROM base AS vault
+COPY --chown=10001:10001 migrations/overlay /opt/engine/migrations/overlay
+COPY --from=vault_src --chown=10001:10001 /package.json /app/vault/package.json
+COPY --from=vault_src --chown=10001:10001 /tsconfig.json /app/vault/tsconfig.json
+COPY --from=vault_src --chown=10001:10001 /src /app/vault/src
+COPY --from=vault_src --chown=10001:10001 /migrations /app/vault/migrations
+COPY --from=vault_src --chown=10001:10001 /bin /app/vault/bin
+ENV BP_VAULT_PORT=4321
+USER bpforge
+WORKDIR /app/vault
+EXPOSE 4321
+HEALTHCHECK --interval=10s --timeout=6s --start-period=20s --retries=6 CMD ["bun", "/opt/companion/entry.ts", "health", "4321"]
+CMD ["bun", "/opt/companion/entry.ts", "vault"]
+
+# ---- planner: blueprint-planner `bp-plan mcp` (stdio) behind a health/HTTP wrapper ----
+FROM base AS planner
+COPY --from=planner_src --chown=10001:10001 /package.json /app/planner/package.json
+COPY --from=planner_src --chown=10001:10001 /tsconfig.json /app/planner/tsconfig.json
+COPY --from=planner_src --chown=10001:10001 /src /app/planner/src
+COPY --from=planner_src --chown=10001:10001 /schemas /app/planner/schemas
+COPY --from=planner_src --chown=10001:10001 /bin /app/planner/bin
+ENV BP_PLANNER_PORT=4322
+USER bpforge
+WORKDIR /app/planner
+EXPOSE 4322
+HEALTHCHECK --interval=10s --timeout=6s --start-period=10s --retries=6 CMD ["bun", "/opt/companion/entry.ts", "health", "4322"]
+CMD ["bun", "/opt/companion/entry.ts", "planner"]
+
+# ---- mcpshield: fail-closed MCP firewall (loopback core + health/forward wrapper) ----
+FROM base AS mcpshield
+COPY --from=shield_src --chown=10001:10001 /package.json /app/shield/package.json
+COPY --from=shield_src --chown=10001:10001 /tsconfig.json /app/shield/tsconfig.json
+COPY --from=shield_src --chown=10001:10001 /src /app/shield/src
+COPY --from=shield_src --chown=10001:10001 /bin /app/shield/bin
+ENV BP_SHIELD_PORT=4323
+USER bpforge
+WORKDIR /app/shield
+EXPOSE 4323
+HEALTHCHECK --interval=10s --timeout=6s --start-period=10s --retries=6 CMD ["bun", "/opt/companion/entry.ts", "health", "4323"]
+CMD ["bun", "/opt/companion/entry.ts", "shield"]
+
+# ---- cloud web: compile the unified web UI (Dashboard / Duet OS / Platform Builder / Marketplace / Audit) ----
+FROM base AS cloud-web
+USER bpforge
+WORKDIR /app/cloud
+COPY --from=cloud_src --chown=10001:10001 /package.json /tsconfig.json ./
+COPY --from=cloud_src --chown=10001:10001 /scripts ./scripts
+COPY --from=cloud_src --chown=10001:10001 /src ./src
+COPY --from=cloud_src --chown=10001:10001 /schemas ./schemas
+COPY --from=cloud_src --chown=10001:10001 /web ./web
+COPY --from=cloud_src --chown=10001:10001 /deploy/cloudflare ./deploy/cloudflare
+RUN bun run build:web \
+  && test -f web/dist/app/duet.html && test -f web/dist/app/index.html && test -f web/dist/marketplace/index.html
+
+# ---- cloud: blueprint-forge-cloud API gateway (+ static web). Sandbox worker disabled: no docker.sock is ever mounted. ----
+FROM base AS cloud
+COPY --chown=10001:10001 migrations/overlay /opt/engine/migrations/overlay
+COPY --chown=10001:10001 migrations/fact-index /opt/engine/migrations/fact-index
+COPY --from=cloud_src --chown=10001:10001 /package.json /tsconfig.json /app/cloud/
+COPY --from=cloud_src --chown=10001:10001 /src /app/cloud/src
+COPY --from=cloud_src --chown=10001:10001 /migrations /app/cloud/migrations
+COPY --from=cloud_src --chown=10001:10001 /scripts /app/cloud/scripts
+COPY --from=cloud_src --chown=10001:10001 /schemas /app/cloud/schemas
+COPY --from=cloud_src --chown=10001:10001 /web/audit/seed-audits.json /app/cloud/web/audit/seed-audits.json
+COPY --from=cloud-web --chown=10001:10001 /app/cloud/web/dist /app/cloud/web/dist
+ENV HOST=0.0.0.0 PORT=4320 BP_ENGINE_ROOT=/opt/engine BP_WORKER_ENABLED=0
+USER bpforge
+WORKDIR /app/cloud
+EXPOSE 4320
+HEALTHCHECK --interval=10s --timeout=6s --start-period=20s --retries=6 CMD ["bun", "/opt/companion/entry.ts", "health", "4320"]
+CMD ["bun", "run", "src/index.ts"]
+
+# ---- bridge: bp-cli BYO-compute enrollment worker (compose profile `bridge`; one-shot `bp join`, hub URL must be https/loopback) ----
+FROM base AS bridge
+COPY --from=cli_src --chown=10001:10001 /package.json /tsconfig.json /app/cli/
+COPY --from=cli_src --chown=10001:10001 /src /app/cli/src
+COPY --from=cli_src --chown=10001:10001 /bin /app/cli/bin
+COPY --from=cli_src --chown=10001:10001 /schemas /app/cli/schemas
+USER bpforge
+WORKDIR /data
+ENV BP_WORKSPACE=/data
+CMD ["bun", "/app/cli/bin/bp.ts", "join", "--workspace", "/data", "--json"]

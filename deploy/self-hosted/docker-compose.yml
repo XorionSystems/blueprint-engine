@@ -1,7 +1,15 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     restart: unless-stopped
+    user: "70:70"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run/postgresql:uid=70,gid=70,mode=0755,size=8m
     environment:
       POSTGRES_USER: ${BP_PG_USER:-bpforge}
       POSTGRES_PASSWORD: ${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}
@@ -35,6 +43,9 @@ services:
         condition: service_healthy
     environment:
       BP_PORT: "4319"
+      BP_BIND_HOST: 0.0.0.0
+      BP_ALLOWED_HOSTS: bp-server:4319,127.0.0.1:4319,localhost:4319,127.0.0.1:${BP_PORT:-4319},localhost:${BP_PORT:-4319}
+      BP_AUTH_BEARER_TOKENS: ${BP_ENGINE_TOKEN:?set BP_ENGINE_TOKEN (>=16 chars)}
       BP_ADMIN_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_overlay
       BP_OVERLAY_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_overlay
       BP_FACT_URL: postgres://${BP_PG_USER:-bpforge}:${BP_PG_PASSWORD:?set BP_PG_PASSWORD in .env}@postgres:5432/bp_fact_index
@@ -47,6 +58,7 @@ services:
     ports:
       - "127.0.0.1:${BP_PORT:-4319}:4319"
     read_only: true
+    cap_drop: [ALL]
     tmpfs:
       - /tmp
     security_opt:
