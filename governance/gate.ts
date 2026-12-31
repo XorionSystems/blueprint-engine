@@ -5,15 +5,16 @@
  * Parses authoritative Bun JUnit XML for pass/fail/skip counts (immune to stdout console.log forgery).
  * Zero external dependencies.
  */
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { checkVocabDrift } from "./check-vocab-drift.ts";
 
 export interface RatchetConfig {
-  complexity_budget: { max_product_loc: number; max_runtime_dependencies: number; max_total_sql_tables: number; max_instruction_bytes: number };
+  complexity_budget: { max_product_loc: number; max_runtime_dependencies: number; max_total_sql_tables: number; max_sql_views?: number; max_instruction_bytes: number };
   profiles: Record<string, { min_pass: number; max_skip: number; max_todo: number; min_expect: number; requires_tools: string[] }>;
   migrations_head?: Record<string, string>;
 }
@@ -73,43 +74,158 @@ export function checkMigrationsIntegrity(subjectRoot: string, baseDir: string = 
   return errs;
 }
 
-const stripSqlComments = (sql: string): string => sql.replace(/'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|--[^\n]*/g, (m) => (m.startsWith("'") ? "''" : " "));
+/** Live catalog count over main + temp: tables (regular + virtual; FTS5 shadow tables excluded, so one vtable counts once) and views, reported separately. `substr` not `LIKE`, since `_` is a LIKE wildcard that would hide `sqliteX_*`. */
+export const countCatalogObjects = (db: Database): { tables: number; views: number } => db.query("SELECT coalesce(sum(type IN ('table','virtual')), 0) AS tables, coalesce(sum(type = 'view'), 0) AS views FROM pragma_table_list WHERE schema IN ('main','temp') AND substr(name, 1, 7) <> 'sqlite_'").get() as { tables: number; views: number };
+/** Live PG catalog query over EVERY non-system relation: tables = regular + partitioned + foreign (r,p,f); views = views + matviews (v,m). */
+export const PG_CATALOG_SQL = "SELECT (count(*) FILTER (WHERE c.relkind IN ('r','p','f')))::int AS tables, (count(*) FILTER (WHERE c.relkind IN ('v','m')))::int AS views FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid >= 16384 AND n.nspname <> 'pg_catalog' AND left(n.nspname, 8) <> 'pg_toast'";
+export const countPgCatalogObjects = async (run: (sql: string) => Promise<ReadonlyArray<{ tables: number; views: number }>>): Promise<{ tables: number; views: number }> => (await run(PG_CATALOG_SQL))[0]!;
+/** Redacts the PG URL, its parsed password (raw + percent-decoded) and, as a fallback for unparsable URLs, any `://user:pw@` credential. */
+export const redactPg = (msg: string, pgUrl: string): string => {
+  let out = msg.replaceAll(pgUrl, "<url>"), pw = "";
+  try { pw = new URL(pgUrl).password; } catch { /* unparsable: regex fallback below */ }
+  for (const v of pw ? [pw, (() => { try { return decodeURIComponent(pw); } catch { return pw; } })()] : []) out = out.replaceAll(v, "<pw>");
+  return out.replace(/(:\/\/[^:/\s]*):\S*@/g, "$1:<redacted>@");
+};
+/** Live PG enforcement (zero deps: Bun's built-in SQL in an isolated child so runGate stays synchronous); any connect/query error fails closed. */
+export function checkLivePgCatalog(pgUrl: string, maxTables: number, maxViews = 1): { errs: string[]; tables: number; views: number } {
+  try {
+    const r = spawnSync(process.execPath, ["-e", 'const { SQL } = await import("bun"); const s = new SQL({ url: process.env.BP_PG_URL, max: 1 }); try { console.log(JSON.stringify((await s.unsafe(process.env.BP_PG_SQL))[0])); } finally { await s.close(); }'], { encoding: "utf8", timeout: 30_000, env: { PATH: process.env.PATH ?? "", BP_PG_URL: pgUrl, BP_PG_SQL: PG_CATALOG_SQL } });
+    if (r.status !== 0) throw new Error(`pg child exit=${r.status} ${redactPg(`${String(r.stderr)} ${r.error?.message ?? ""}`, pgUrl).slice(0, 120)}`);
+    const { tables, views } = JSON.parse(r.stdout.trim().split("\n").pop()!) as { tables: number; views: number };
+    if (!Number.isInteger(tables) || !Number.isInteger(views)) throw new Error("bad catalog row");
+    const errs: string[] = [];
+    if (tables > maxTables) errs.push(`SQL_PG_CATALOG_TABLES_EXCEEDED: ${tables} > ${maxTables}`);
+    if (views > maxViews) errs.push(`SQL_PG_CATALOG_VIEWS_EXCEEDED: ${views} > ${maxViews}`);
+    return { errs, tables, views };
+  } catch (e) { return { errs: [`SQL_PG_CATALOG_UNAVAILABLE: ${redactPg((e as Error).message, pgUrl)}`], tables: Number.NaN, views: Number.NaN }; }
+}
+/** Child-only program: product modules run in an isolated process on FILE-backed stores in a parent-owned dir; it prints only temp-schema DDL + attached schema names. The parent re-opens the files itself. */
+const STORE_DDL_CHILD = `const m = await import(process.env.BP_GATE_STORE), d = process.env.BP_GATE_DIR; const ss = [new m.SqliteFactIndex(d + "/fact.db"), new m.SqliteOverlayStore(d + "/overlay.db")]; console.log(JSON.stringify(ss.map((s) => ({ ddl: s.db.query("SELECT sql FROM sqlite_temp_master WHERE sql IS NOT NULL AND substr(name, 1, 7) <> 'sqlite_' AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'temp' AND type = 'shadow')").all().map((r) => r.sql), dbs: s.db.query("SELECT name, file FROM pragma_database_list").all() })))); for (const s of ss) s.db.close();`;
+/** Measures the SUBJECT tree `root` (never this file's own checkout): runs its embedded stores in an isolated minimal-env child, re-opens the DB files itself, replays child temp DDL + extraDdl in scratch, forbids ATTACHed schemas, counts the real catalog; fails closed. */
+export function checkLiveSqlCatalog(root: string, maxTables: number, maxViews = 1, extraDdl: readonly string[] = []): { errs: string[]; tables: number; views: number } {
+  const dbs: Database[] = []; let tmp = "";
+  try {
+    tmp = mkdtempSync(join(tmpdir(), "bp-gate-cat-"));
+    const storePath = join(root, "packages", "fact-index", "src", "sqlite-store.ts");
+    if (!existsSync(storePath)) throw new Error(`subject store missing: ${storePath}`);
+    const r = spawnSync(process.execPath, ["-e", STORE_DDL_CHILD], { encoding: "utf8", timeout: 30_000, env: { PATH: process.env.PATH ?? "", BP_GATE_STORE: storePath, BP_GATE_DIR: tmp } });
+    if (r.status !== 0) throw new Error(`store DDL child exit=${r.status} ${String(r.stderr).slice(0, 200)}`);
+    const reps = JSON.parse(r.stdout.trim().split("\n").pop()!) as Array<{ ddl: string[]; dbs: Array<{ name: string; file: string }> }>;
+    if (!Array.isArray(reps) || reps.length !== 2) throw new Error("store child returned no report");
+    const files = ["fact.db", "overlay.db"], realTmp = realpathSync(tmp);
+    reps.forEach((rep, i) => {
+      if (rep.dbs.some((d) => d.name !== "main" && d.name !== "temp")) throw new Error(`SQL_CATALOG_ATTACH_FORBIDDEN: ${rep.dbs.map((d) => d.name).join(",")}`);
+      if (rep.dbs.find((d) => d.name === "main")?.file !== join(realTmp, files[i]!)) throw new Error(`store ignored path: ${files[i]}`); // :memory: or redirected store
+    });
+    const allowed = new Set(files.flatMap((f) => [f, `${f}-wal`, `${f}-shm`, `${f}-journal`])), extra = readdirSync(tmp).filter((f) => !allowed.has(f));
+    if (extra.length) throw new Error(`SQL_CATALOG_ATTACH_FORBIDDEN: unexpected store files ${extra.join(",")}`);
+    for (const f of files) { const d = new Database(join(tmp, f), { readonly: true, create: false }); dbs.push(d); if (countCatalogObjects(d).tables === 0) throw new Error(`store ${f} created no tables`); } // non-creating read-only reopen: the file itself is the evidence
+    for (const ddl of [...reps.map((x) => x.ddl), extraDdl]) { const scratch = new Database(":memory:"); dbs.push(scratch); for (const stmt of ddl) scratch.run(stmt); } // one scratch per connection (temp names are per-connection)
+    let tables = 0, views = 0;
+    for (const d of dbs) { const c = countCatalogObjects(d); tables += c.tables; views += c.views; }
+    const errs: string[] = [];
+    if (tables > maxTables) errs.push(`SQL_CATALOG_TABLES_EXCEEDED: ${tables} > ${maxTables}`);
+    if (views > maxViews) errs.push(`SQL_CATALOG_VIEWS_EXCEEDED: ${views} > ${maxViews}`);
+    return { errs, tables, views };
+  } catch (e) { const m = (e as Error).message; return { errs: [m.startsWith("SQL_CATALOG_ATTACH_FORBIDDEN") ? m : `SQL_CATALOG_UNAVAILABLE: ${m}`], tables: Number.NaN, views: Number.NaN }; } finally { for (const d of dbs) d.close(); if (tmp) rmSync(tmp, { recursive: true, force: true }); }
+}
 
-export function checkComplexityBudget(root: string, budget: RatchetConfig["complexity_budget"]): { errs: string[]; productLoc: number; runtimeDeps: number; totalSqlTables: number; instructionBytes: number } {
+/** One left-to-right scan (leftmost token wins): comments (`--` ends at \r or \n like PG) -> space (nested `/*` flagged), "ident" -> ` _I_ `, $tag$..$tag$ (unicode tags) -> ` _S_ ` (flagged), 'str' -> ` _S_ `. `[..]` and backticks are NOT quotes in PG and are left untouched. Any `'`/`"` left in the output is an unclosed quote. */
+const scanSql = (sql: string): { sql: string; dollar: boolean; nested: boolean } => {
+  let dollar = false, nested = false;
+  const out = sql.replace(/--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|(\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$)[\s\S]*?\1|'(?:''|[^'])*'/gu, (m) => {
+    if (m.startsWith("--")) return " ";
+    if (m.startsWith("/*")) { if (m.indexOf("/*", 2) !== -1) nested = true; return " "; }
+    if (m.startsWith('"')) return " _I_ ";
+    if (m.startsWith("$")) dollar = true;
+    return " _S_ ";
+  });
+  if (out.includes("/*")) nested = true; // unclosed block comment
+  return { sql: out, dollar: dollar || out.includes("$"), nested };
+};
+
+/** Closed statement-verb ALLOWLIST for unreleased migrations: only plain DDL/DML heads below may appear; everything else (SELECT, DO, SET, CALL, COPY, LOAD, WITH, CREATE FUNCTION/EXTENSION/RULE/TRIGGER, ALTER SYSTEM/DATABASE/ROLE, ...) is rejected by construction. */
+const MIGRATION_STATEMENT_ALLOW: readonly RegExp[] = [
+  /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP(?:ORARY)?|UNLOGGED|VIRTUAL|FOREIGN)\s+)?TABLE\b/i,
+  /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?\s+)?(?:(?:MATERIALIZED|RECURSIVE)\s+)?VIEW\b/i,
+  /^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i, /^CREATE\s+(?:SEQUENCE|TYPE)\b/i,
+  /^ALTER\s+(?:TABLE|INDEX|VIEW|MATERIALIZED\s+VIEW|SEQUENCE|TYPE)\b/i,
+  /^DROP\s+(?:TABLE|VIEW|MATERIALIZED\s+VIEW|INDEX|SEQUENCE|TYPE)\b/i,
+  /^COMMENT\s+ON\b/i, /^INSERT\s+INTO\b/i,
+];
+/** Closed call-site allowlist: after structural DDL headers are blanked, every `name(` in an unreleased statement must be one of these type/constraint/pure-builtin heads. */
+const SAFE_CALL_HEADS: ReadonlySet<string> = new Set(["values", "check", "primary", "unique", "key", "foreign", "references", "using", "in", "not", "and", "or", "as", "conflict", "constraint", "default", "generated", "varchar", "numeric", "decimal", "char", "character", "timestamptz", "timestamp", "time", "interval", "bit", "varbit", "now", "coalesce", "lower", "upper", "length", "char_length", "octet_length", "btrim", "trim", "nullif", "cast", "jsonb_typeof", "array_length", "greatest", "least", "abs"]);
+const REL = String.raw`(?:(?:[\p{L}_][\p{L}\p{N}_$]*)\s*\.\s*)?[\p{L}_][\p{L}\p{N}_$]*`;
+const HEADER_RE = new RegExp(String.raw`\b(?:TABLE|VIEW|INTO|REFERENCES)\s+(?:IF\s+NOT\s+EXISTS\s+)?${REL}\s*\(`, "giu");
+const INDEX_HEADER_RE = new RegExp(String.raw`\bON\s+(?:ONLY\s+)?${REL}\s*(?:USING\s+[\p{L}_]\w*\s*)?\(`, "giu");
+const callSmuggles = (st: string): boolean => {
+  let t = st.replace(HEADER_RE, " ");
+  if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(st)) t = t.replace(INDEX_HEADER_RE, " "); // `ON` only blanked for CREATE INDEX (never a JOIN ... ON call)
+  if (/\bCREATE\b[\s\S]*\bAS\s+SELECT\b/i.test(t)) return true;
+  for (const m of t.matchAll(/(\.\s*)?([\p{L}_][\p{L}\p{N}_$]*)\s*\(/gu)) if (m[1] || !SAFE_CALL_HEADS.has(m[2]!.toLowerCase())) return true;
+  return false;
+};
+/** True when an UNRELEASED migration must be rejected: lexical hygiene first (no backslash, bare CR, dollar sign, block-comment delimiters, square brackets, backtick, `U&` escapes, psql `:var`, unclosed quotes), then every `;`-statement must start with an allowlisted verb and `INTO` may appear only as the single `INSERT INTO`. */
+const migrationSmuggles = (raw: string, sql: string, dollar: boolean, nested: boolean): boolean => {
+  if (/\b(?:pg_\w+|sqlite_\w+|information_schema)\b/i.test(raw)) return true; // unstripped raw: neither quotes nor '--' inside literals can hide a catalog reference
+  if (dollar || nested || /[\\$[\]`]|\/\*|\*\/|\r(?!\n)/.test(raw) || /\bU&["']/i.test(raw) || /(?<![\p{L}\p{N}_$])E'/iu.test(raw)) return true;
+  if (/(?<!:):(?:\s*_[SI]_|['"]?[\p{L}_])/u.test(sql) || sql.includes("'") || sql.includes('"')) return true;
+  return sql.split(";").map((st) => st.trim()).filter(Boolean).some((st) => !MIGRATION_STATEMENT_ALLOW.some((re) => re.test(st)) || (st.match(/\bINTO\b/gi)?.length ?? 0) !== (/^INSERT\b/i.test(st) ? 1 : 0) || callSmuggles(st));
+};
+
+/** Static migration SQL counts (comments/strings stripped). Released migrations (SHA-256 pinned in `migrations/RELEASED` by `checkVocabDrift`) are exempt; any migration NOT in `baseReleased` must pass strict lexical hygiene AND the closed statement-verb allowlist (`migrationSmuggles`), else `SQL_MIGRATION_SMUGGLE_FORBIDDEN`. */
+export function countMigrationSqlObjects(root: string, baseReleased: ReadonlyMap<string, string> = new Map()): { tables: number; views: number; errs: string[] } {
+  const out = { tables: 0, views: 0, errs: [] as string[] }, mig = join(root, "migrations");
+  try { if (lstatSync(mig).isSymbolicLink()) { out.errs.push("SQL_MIGRATION_SYMLINK_FORBIDDEN: migrations"); return out; } } catch { return out; }
+  if (!existsSync(mig)) return out;
+  const all = (readdirSync(mig, { recursive: true }) as string[]).map((x) => x.split(sep).join("/")).filter((x) => { const l = lstatSync(join(mig, x)); if (l.isSymbolicLink()) { out.errs.push(`SQL_MIGRATION_SYMLINK_FORBIDDEN: migrations/${x}`); return false; } return !l.isDirectory(); });
+  for (const f of all.filter((x) => x !== "RELEASED" && !x.endsWith(".sql")).sort()) out.errs.push(`SQL_MIGRATION_UNKNOWN_FILE: migrations/${f}`);
+  for (const f of all.filter((x) => x.endsWith(".sql")).sort()) {
+    const raw = readFileSync(join(mig, f), "utf8"), { sql, dollar, nested } = scanSql(raw);
+    out.tables += sql.match(/\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP(?:ORARY)?|UNLOGGED|VIRTUAL|FOREIGN)\s+)?TABLE\b/gi)?.length ?? 0;
+    out.views += sql.match(/\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?\s+)?(?:(?:MATERIALIZED|RECURSIVE)\s+)?VIEW\b/gi)?.length ?? 0;
+    if (baseReleased.get(`migrations/${f}`) !== createHash("sha256").update(raw).digest("hex") && migrationSmuggles(raw, sql, dollar, nested)) out.errs.push(`SQL_MIGRATION_SMUGGLE_FORBIDDEN: migrations/${f}`);
+  }
+  return out;
+}
+
+export function checkComplexityBudget(root: string, budget: RatchetConfig["complexity_budget"], baseReleased: ReadonlyMap<string, string> = parseReleasedLedger(join(root, "migrations/RELEASED"))): { errs: string[]; productLoc: number; runtimeDeps: number; totalSqlTables: number; totalSqlViews: number; instructionBytes: number } {
   const errs: string[] = [];
-  let runtimeDeps = 0, productLoc = 0, totalSqlTables = 0, instructionBytes = 0;
+  let runtimeDeps = 0, productLoc = 0, instructionBytes = 0;
   const countPkgDeps = (pkgPath: string) => {
     if (!existsSync(pkgPath)) return;
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
     runtimeDeps += Object.keys(pkg.dependencies ?? {}).length + Object.keys(pkg.optionalDependencies ?? {}).length + Object.keys(pkg.peerDependencies ?? {}).length;
   };
   countPkgDeps(join(root, "package.json"));
-  const walk = (d: string, inMigrations: boolean, inBin: boolean) => {
+  const walk = (d: string, inBin: boolean) => {
     if (!existsSync(d)) return;
     for (const entry of readdirSync(d, { withFileTypes: true })) {
       if (entry.name === "node_modules" || entry.name === ".git") continue;
       const full = join(d, entry.name);
-      if (entry.isDirectory()) { walk(full, inMigrations, inBin); continue; }
+      if (entry.isDirectory()) { walk(full, inBin); continue; }
       if (entry.name === "package.json") { countPkgDeps(full); continue; }
       if (!(/\.(ts|tsx|js|mjs|cjs|py|sh|sql)$/.test(entry.name) || (inBin && !entry.name.includes(".")))) continue;
       const text = readFileSync(full, "utf8");
       productLoc += text.split("\n").length;
-      if (inMigrations && entry.name.endsWith(".sql")) {
-        const matches = stripSqlComments(text).match(/\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP(?:ORARY)?|UNLOGGED|VIRTUAL|FOREIGN)\s+)?TABLE\b/gi);
-        totalSqlTables += matches ? matches.length : 0;
-      }
     }
   };
-  for (const dir of ["packages", "migrations", "governance", "bin", "scripts", "src"]) walk(join(root, dir), dir === "migrations", dir === "bin");
+  for (const dir of ["packages", "migrations", "governance", "bin", "scripts", "src"]) walk(join(root, dir), dir === "bin");
+  const { tables: totalSqlTables, views: totalSqlViews, errs: smuggle } = countMigrationSqlObjects(root, baseReleased);
+  errs.push(...smuggle);
   if (runtimeDeps > budget.max_runtime_dependencies) errs.push(`RUNTIME_DEPS_EXCEEDED: ${runtimeDeps} > ${budget.max_runtime_dependencies}`);
   if (productLoc > budget.max_product_loc) errs.push(`PRODUCT_LOC_EXCEEDED: ${productLoc} > ${budget.max_product_loc}`);
   if (totalSqlTables > budget.max_total_sql_tables) errs.push(`SQL_TABLES_EXCEEDED: ${totalSqlTables} > ${budget.max_total_sql_tables}`);
+  const maxViews = budget.max_sql_views ?? 1;
+  if (totalSqlViews > maxViews) errs.push(`SQL_VIEWS_EXCEEDED: ${totalSqlViews} > ${maxViews}`);
+  errs.push(...checkLiveSqlCatalog(root, budget.max_total_sql_tables, maxViews).errs);
+  if (process.env.BP_PG_URL) errs.push(...checkLivePgCatalog(process.env.BP_PG_URL, budget.max_total_sql_tables, maxViews).errs); // opt-in live PG enforcement (fails closed on any error)
   for (const instFile of ["AGENTS.md", "CLAUDE.md", ".cursorrules"]) {
     const p = join(root, instFile);
     if (existsSync(p)) instructionBytes += Buffer.byteLength(readFileSync(p, "utf8"), "utf8");
   }
   if (instructionBytes > budget.max_instruction_bytes) errs.push(`INSTRUCTION_BUDGET_EXCEEDED: ${instructionBytes}B > ${budget.max_instruction_bytes}B`);
-  return { errs, productLoc, runtimeDeps, totalSqlTables, instructionBytes };
+  return { errs, productLoc, runtimeDeps, totalSqlTables, totalSqlViews, instructionBytes };
 }
 
 /** Parse authoritative Bun JUnit XML root attributes (immune to console.log forgery inside tests). */
@@ -285,9 +401,9 @@ export function runGate(
   fails.push(...checkArchitectureDag(root));
   fails.push(...checkGlobalRegexStateLint(root));
   if (existsSync(join(trustedBase, "schemas/vocab.json"))) fails.push(...checkVocabDrift(root, trustedBase)); // registry in trusted base => subject must keep it (deletion fails closed)
-  const comp = checkComplexityBudget(root, ratchet.complexity_budget);
+  const comp = checkComplexityBudget(root, ratchet.complexity_budget, parseReleasedLedger(join(trustedBase, "migrations/RELEASED"))); // BASE ledger: PR-added migrations are "unreleased" and smuggle-checked
   fails.push(...comp.errs);
-  const { productLoc, runtimeDeps, totalSqlTables, instructionBytes } = comp;
+  const { productLoc, runtimeDeps, totalSqlTables, totalSqlViews, instructionBytes } = comp;
   const profile = ratchet.profiles[profileName];
   let testMetrics: Record<string, number> = {};
   if (!profile) fails.push(`UNKNOWN_PROFILE: ${profileName}`);
@@ -309,7 +425,7 @@ export function runGate(
   }
   const verdict = classifyVerdict(fails, skipTests);
   const { exit: _exit, ...pubMetrics } = testMetrics;
-  const observed = { verdict, profile: profileName, baseDir: trustedBase, productLoc, runtimeDeps, totalSqlTables, instructionBytes, ...pubMetrics };
+  const observed = { verdict, profile: profileName, baseDir: trustedBase, productLoc, runtimeDeps, totalSqlTables, totalSqlViews, instructionBytes, ...pubMetrics };
   return { ok: fails.length === 0 && (verdict === "CERTIFIED_PASS" || skipTests), verdict, fails, observed };
 }
 

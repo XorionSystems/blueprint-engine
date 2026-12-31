@@ -11,6 +11,8 @@ function fixture(name: string, testBody: string, profile: Partial<RatchetConfig[
   const root = join(scratch, name);
   for (const d of ["migrations", "governance", "tests"]) mkdirSync(join(root, d), { recursive: true });
   writeFileSync(join(root, "migrations/RELEASED"), "# empty\n");
+  mkdirSync(join(root, "packages/fact-index/src"), { recursive: true }); // the live SQL catalog guard measures THIS root's embedded stores and fails closed without them
+  writeFileSync(join(root, "packages/fact-index/src/sqlite-store.ts"), `import { Database } from "bun:sqlite";\nexport class SqliteFactIndex { db = new Database(":memory:"); constructor(p = ":memory:") { this.db = new Database(p); this.db.run("CREATE TABLE a (x INT)"); } }\nexport class SqliteOverlayStore { db = new Database(":memory:"); constructor(p = ":memory:") { this.db = new Database(p); this.db.run("CREATE TABLE b (x INT)"); } }\n`);
   writeFileSync(join(root, "governance/ratchet.json"), JSON.stringify({
     complexity_budget: { max_product_loc: 100_000, max_runtime_dependencies: 0, max_total_sql_tables: 15, max_instruction_bytes: 4000 },
     profiles: { p: { min_pass: 1, max_skip: 0, max_todo: 0, min_expect: 1, requires_tools: ["bun"], ...profile } },

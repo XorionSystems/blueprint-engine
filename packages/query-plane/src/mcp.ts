@@ -1,5 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { closeSync, constants as FS, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import { closeSync, constants as FS, existsSync, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { OverlayCursor, OverlayNode, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
@@ -354,6 +355,25 @@ const json = (status: number, obj: unknown, headers: Record<string, string> = {}
 const SECTIONS = ["summary", "full", "deps", "source"], TIERS = ["fast_inner", "strict_outer"], GEARS = ["gear1_inner", "gear2_pr", "gear3_risk"];
 const gearOf = (a: Args) => { const gear = GEARS.includes(a.gear as string) ? (a.gear as string) : a.tier === "fast_inner" ? "gear1_inner" : "gear2_pr"; return { gear, tier: gear === "gear1_inner" ? "fast_inner" : "strict_outer" }; };
 
+/** Test-only seam to simulate a swap between check and open; unset in production. */
+export const READ_SPAN_SEAM: { hook?: (stage: "pre-walk" | "pre-open" | "post-open") => void } = {};
+type OpenAt = (dirfd: number, path: Buffer, flags: number) => number;
+let OPENAT: OpenAt | undefined;
+const openatFn = (): OpenAt => (OPENAT ??= dlopen(process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 } }).symbols.openat as OpenAt); // non-variadic 3-arg form: no O_CREAT, so no mode argument
+/** RS-03b: kernel component-by-component walk. Every segment is opened relative to the previous dirfd with O_NOFOLLOW, so a symlink swapped in at ANY depth is refused atomically by the kernel (no check-then-open window). Returns the file fd. */
+function openUnderRoot(root: string, rel: string): number {
+  const at = openatFn(), segs = rel.split("/");
+  if (segs.some((s) => !s || s === "." || s === ".." || s.includes("\0"))) throw new Error("E_PATH_INVALID: bad path segment");
+  let cur = openSync(root, FS.O_RDONLY | FS.O_DIRECTORY | FS.O_NOFOLLOW);
+  try {
+    for (let i = 0; i < segs.length; i++) {
+      const last = i === segs.length - 1, next = at(cur, Buffer.from(`${segs[i]}\0`), last ? FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK : FS.O_RDONLY | FS.O_DIRECTORY | FS.O_NOFOLLOW);
+      if (next < 0) throw new Error(`E_SYMLINK_FORBIDDEN: path component ${i + 1}/${segs.length} is a symlink or was swapped (E_PATH_SWAPPED)`);
+      closeSync(cur); cur = next;
+    }
+    const fd = cur; cur = -1; return fd;
+  } finally { if (cur >= 0) closeSync(cur); }
+}
 async function opReadSpan(deps: QueryPlaneDeps, args: Args): Promise<OperationResult> {
   const p = args.path, bad = (d: string) => errorResult(deps, 403, "PATH_CONFINEMENT_VIOLATION", d), start = args.start_line ?? 1;
   if (typeof p !== "string" || !p || p.length > 1024 || typeof start !== "number" || !Number.isInteger(start) || start < 1 || (args.end_line !== undefined && (typeof args.end_line !== "number" || !Number.isInteger(args.end_line) || args.end_line < start))) return errorResult(deps, 400, "INVALID_ARGUMENT", "path and 1-based start_line<=end_line required");
@@ -372,10 +392,19 @@ async function opReadSpan(deps: QueryPlaneDeps, args: Args): Promise<OperationRe
   }
   let buf: Buffer;
   try {
-    if (!lstatSync(real).isFile()) return bad("not a regular file"); // before open: a FIFO must never block the event loop
-    const fd = openSync(real, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
-    try { const st = fstatSync(fd); if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap"); if (st.nlink !== 1) return bad("E_HARDLINK_DENIED: multi-linked files are refused (parity with bp-native)"); buf = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const n = readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; } buf = buf.subarray(0, off); } finally { closeSync(fd); }
-  } catch { return bad("path not readable as a regular file"); }
+    READ_SPAN_SEAM.hook?.("pre-walk");
+    const pre = lstatSync(real);
+    if (!pre.isFile() || pre.isSymbolicLink() || pre.nlink !== 1) return bad("not a plain single-link regular file"); // before open: a FIFO must never block the event loop
+    READ_SPAN_SEAM.hook?.("pre-open");
+    let fd: number;
+    try { fd = openUnderRoot(root, relative(root, real).split(sep).join("/")); } finally { READ_SPAN_SEAM.hook?.("post-open"); } // post-open hook = swap-back window: the kernel walk has already decided
+    try {
+      const st = fstatSync(fd); if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap"); if (st.nlink !== 1) return bad("E_HARDLINK_DENIED: multi-linked files are refused (parity with bp-native)");
+      if (st.dev !== pre.dev || st.ino !== pre.ino) return bad("E_PATH_SWAPPED: file identity changed during open");
+      if (process.platform === "linux" && readlinkSync(`/proc/self/fd/${fd}`) !== real) return bad("E_PATH_SWAPPED: fd does not resolve to the vetted path");
+      buf = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const n = readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; } buf = buf.subarray(0, off);
+    } finally { closeSync(fd); }
+  } catch (e) { const m = (e as Error).message; return bad(/^E_(SYMLINK_FORBIDDEN|PATH_INVALID)/.test(m) ? m : "path not readable as a regular file"); }
   if (buf.subarray(0, 8192).includes(0)) return bad("binary file refused");
   const lines = buf.toString("utf8").split("\n"), last = Math.min(args.end_line === undefined ? Infinity : (args.end_line as number), start + 199, lines.length);
   const scrubbedWin = scrubLiteral(lines.slice(start - 1, last).join("\n")); // scrub the FULL window BEFORE clipping so a secret can never straddle the clip
