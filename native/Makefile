@@ -5,7 +5,7 @@ CXX      ?= c++
 CC       ?= cc
 STD      := -std=c++23 -Wall -Wextra -Werror -fvisibility=hidden -fvisibility-inlines-hidden
 INC      := -Iinclude
-SRC      := $(wildcard src/*.cpp) tests/test_core_parity.cpp tests/test_sqlite_retriever.cpp
+SRC      := $(wildcard src/*.cpp) tests/test_core_parity.cpp tests/test_sqlite_retriever.cpp tests/test_mcp_stdio.cpp
 BUILD    := build
 BIN      := $(BUILD)/bp-native
 UNAME    := $(shell uname -s)
@@ -36,24 +36,24 @@ $(BIN): $(DEPS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(STD) $(INC) $(SQL_INC) -O1 -g $(SRC) $(SQL_LIBS) -o $@
 test: all
-	$(BIN) self-test && $(BIN) retriever-test
+	$(BIN) self-test && $(BIN) retriever-test && $(BIN) mcp-test
 asan: $(SQL_OBJ)
 	@mkdir -p $(BUILD)
 	$(CXX) $(STD) $(INC) $(SQL_INC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(SRC) $(SQL_LIBS) -o $(BUILD)/bp-native-asan
-	$(BUILD)/bp-native-asan self-test && $(BUILD)/bp-native-asan retriever-test
+	$(BUILD)/bp-native-asan self-test && $(BUILD)/bp-native-asan retriever-test && $(BUILD)/bp-native-asan mcp-test
 tsan: $(SQL_OBJ)
 	@mkdir -p $(BUILD)
 	$(CXX) $(STD) $(INC) $(SQL_INC) -O1 -g -fsanitize=thread -fno-omit-frame-pointer $(SRC) $(SQL_LIBS) -o $(BUILD)/bp-native-tsan
 ifeq ($(UNAME),Linux)
-	@if command -v setarch >/dev/null 2>&1; then setarch $(shell uname -m) -R env TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan retriever-test; else TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan retriever-test; fi
+	@if command -v setarch >/dev/null 2>&1; then setarch $(shell uname -m) -R env TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan retriever-test && setarch $(shell uname -m) -R env TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan mcp-test; else TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan retriever-test && TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan mcp-test; fi
 else
-	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan retriever-test
+	TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan retriever-test && TSAN_OPTIONS=halt_on_error=1 $(BUILD)/bp-native-tsan mcp-test
 endif
 release: $(SQL_OBJ)
 	@mkdir -p $(BUILD)
 	$(CXX) $(STD) $(INC) $(SQL_INC) -O2 -DNDEBUG -fstack-protector-strong $(SRC) $(SQL_LIBS) -o $(BIN)
 	$(STRIP) $(BIN)
 parity: release
-	cd .. && bun native/tests/diff_parity.ts && bun native/tests/diff_retriever_parity.ts
+	cd .. && bun native/tests/diff_parity.ts && bun native/tests/diff_retriever_parity.ts && bun native/tests/diff_mcp_parity.ts
 clean:
 	rm -rf $(BUILD)

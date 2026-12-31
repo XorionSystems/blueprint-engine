@@ -14,6 +14,7 @@
 
 #include "bp/canonical.hpp"
 #include "bp/envelope.hpp"
+#include "bp/mcp.hpp"
 #include "bp/redact.hpp"
 #include "bp/store.hpp"
 
@@ -61,6 +62,34 @@ int opt_int(int argc, char** argv, const char* name, int def, int lo, int hi, bo
   std::int64_t n = 0;
   if (!parse_i64(*v, n)) { std::fprintf(stderr, "bp-native: invalid value for %s\n", name); bad = true; return def; }
   return int(std::clamp<std::int64_t>(n, lo, hi));
+}
+/// `mcp --stdio --db <path> --repo <root> [--override-key <id>:<secret>]`; BP_OVERRIDE_KEY env keeps secrets off argv.
+int mcp_cmd(int argc, char** argv) {
+  bool stdio = false;
+  std::string db, repo;
+  std::vector<std::string> keyspecs;
+  if (const char* e = std::getenv("BP_OVERRIDE_KEY"); e && *e) keyspecs.push_back(e);
+  for (int i = 2; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--stdio") stdio = true;
+    else if (a == "--db" && i + 1 < argc) db = argv[++i];
+    else if (a == "--repo" && i + 1 < argc) repo = argv[++i];
+    else if (a == "--override-key" && i + 1 < argc) keyspecs.push_back(argv[++i]);
+    else { std::fprintf(stderr, "bp-native mcp: unknown or incomplete argument %s\n", a.c_str()); return 2; }
+  }
+  if (!stdio || db.empty() || repo.empty()) { std::fputs("usage: bp-native mcp --stdio --db <path> --repo <root> [--override-key <id>:<secret>]\n", stderr); return 2; }
+  bp::McpConfig cfg;
+  cfg.repo_root = repo;
+  for (auto& k : keyspecs) {
+    auto c = k.find(':');
+    if (c == std::string::npos || c == 0 || c + 1 >= k.size()) { std::fputs("bp-native mcp: override key must be <id>:<secret>\n", stderr); return 2; }
+    cfg.override_keys[k.substr(0, c)] = k.substr(c + 1);
+  }
+  std::string err;
+  auto st = bp::NativeGraphStore::open(db, err);
+  if (!st) { std::fprintf(stderr, "bp-native mcp: %s\n", err.c_str()); return 4; }
+  bp::McpServer srv(std::move(cfg), *st);
+  return srv.serve(stdin, stdout);
 }
 int store_cmd(const std::string& cmd, int argc, char** argv) {
   if (argc < 3) { std::fputs("bp-native: missing <db_path>\n", stderr); return 2; }
@@ -128,6 +157,8 @@ int main(int argc, char** argv) {
   }
   if (cmd == "self-test") return bp_run_self_tests(stdout);
   if (cmd == "retriever-test") return bp_run_retriever_tests(stdout);
+  if (cmd == "mcp-test") return bp_run_mcp_tests(stdout);
+  if (cmd == "mcp") return mcp_cmd(argc, argv);
   if (cmd == "index-apply" || cmd == "query" || cmd == "blast") return store_cmd(cmd, argc, argv);
   if (cmd == "jcs") {
     std::string in = read_stdin();
@@ -167,6 +198,6 @@ int main(int argc, char** argv) {
       std::printf("%s\n", bp::sha256_hex(*bp::canonical_json(*bp::parse_json(s))).c_str());
     return 0;
   }
-  std::fputs("usage: bp-native --version|jcs|validate-envelope|validate-profile|scrub|self-test|schema-sha|index-apply|query|blast|retriever-test\n", stderr);
+  std::fputs("usage: bp-native --version|jcs|validate-envelope|validate-profile|scrub|self-test|schema-sha|index-apply|query|blast|retriever-test|mcp-test|mcp\n", stderr);
   return 2;
 }
