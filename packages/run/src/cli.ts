@@ -10,16 +10,24 @@ import { runWireChecks, type WireInput } from "./wire-check.ts";
 
 export { initProjectProfile };
 /** Isolated git: no user/system config, hooks, fsmonitor, quoting or prompts. `-z` args split on NUL. */
+const GIT_ENV = { PATH: process.env.PATH ?? "", LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "-a"];
 const git = (root: string, args: string[]) => {
-  const r = spawnSync("git", ["-C", root, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" } });
+  const r = spawnSync("git", ["-C", root, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 << 20, env: GIT_ENV });
   return { ok: r.status === 0, raw: r.stdout ?? "", out: (r.stdout ?? "").split(args.includes("-z") ? "\0" : "\n").filter(Boolean) };
 };
 const gstate = (root: string) => { const h = git(root, ["rev-parse", "HEAD"]), t = git(root, ["write-tree"]); return { head: h.ok ? h.out[0] : "", tree: t.ok ? t.out[0] : "" }; };
+/** receiptKey: in production enforcement it is held ONLY by the out-of-process MCP server / PR-bot control plane, never in the gated agent's env; local unsigned mode is advisory dev-only. */
 const keyOf = (o: { receiptKey?: string }) => (o.receiptKey ?? process.env.BP_RECEIPT_KEY ?? "").trim();
-export interface StartOpts { receiptKey?: string; allowUnsignedLocal?: boolean; id?: string; now?: number; bins?: string[]; research?: Partial<ResearchInput> }
+/** Branch point: merge-base HEAD with baseRef / origin/main / main (when HEAD is elsewhere); HEAD only on main/single-branch checkouts. */
+const baseSha = (root: string, ref?: string) => {
+  for (const r of [ref, "refs/remotes/origin/main", "refs/heads/main"]) { if (!r) continue; const b = git(root, ["merge-base", "HEAD", r]); if (b.ok && b.out[0]) return b; }
+  return git(root, ["rev-parse", "HEAD"]);
+};
+export interface StartOpts { receiptKey?: string; allowUnsignedLocal?: boolean; baseRef?: string; id?: string; now?: number; bins?: string[]; research?: Partial<ResearchInput> }
 export function runStart(root: string, goal: string, files: string[] = [], o: StartOpts = {}): { manifest: RunManifest; packs: StackPack[] } {
   const key = keyOf(o); if (!key && !o.allowUnsignedLocal) throw new Error("RECEIPT_KEY_MISSING");
-  const now = o.now ?? Date.now(), base = git(root, ["rev-parse", "HEAD"]), packs = detectStackPacks(root, o.bins);
+  const now = o.now ?? Date.now(), base = baseSha(root, o.baseRef), packs = detectStackPacks(root, o.bins);
   const tier = maxTier(computeRiskTier(files.map((file) => ({ file }))), goalTier(goal, files)), { profiles, cells } = inferGoalProfiles(goal, files, TIER_RANK[tier] < 2);
   const r = compileResearchTruthPacket({ repoRoot: root, goal, files, now, ...o.research });
   const manifest: RunManifest = {
@@ -37,10 +45,10 @@ export interface CheckOpts { now?: number; currentHashes?: Record<string, string
 const liveDiff = (root: string, base?: string): { ok: boolean; files: { file: string; diff?: string }[] } => {
   const bad = { ok: false, files: [] }, top = git(root, ["rev-parse", "--show-toplevel"]);
   if (!top.ok || !top.out[0] || realpathSync(top.out[0]) !== realpathSync(root)) return base || existsSync(join(root, ".git")) ? bad : { ok: true, files: [] };
-  const tr = [...(base ? [git(root, ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`])] : []), git(root, ["diff", "--name-only", "--no-renames", "-z", "HEAD"])], un = git(root, ["ls-files", "-o", "--exclude-standard", "-z"]);
+  const tr = [...(base ? [git(root, [...DIFF, "--name-only", "--no-renames", "-z", `${base}...HEAD`])] : []), git(root, [...DIFF, "--name-only", "--no-renames", "-z", "HEAD"])], un = git(root, ["ls-files", "-o", "--exclude-standard", "-z"]);
   if ([...tr, un].some((r) => !r.ok)) return bad;
   const keep = (f: string) => !f.startsWith(".blueprint/runs/"), tracked = [...new Set(tr.flatMap((r) => r.out))].filter(keep), fresh = un.out.filter(keep).filter((f) => !tracked.includes(f)), files: { file: string; diff?: string }[] = [];
-  for (const file of tracked) { const d = git(root, ["diff", "-U0", "--no-renames", base ?? "HEAD", "--", file]); if (!d.ok) return bad; files.push({ file, diff: d.raw }); }
+  for (const file of tracked) { const d = git(root, [...DIFF, "-U0", "--no-renames", base ?? "HEAD", "--", file]); if (!d.ok) return bad; files.push({ file, diff: d.raw }); }
   for (const file of fresh) {
     try { const f = join(root, file), st = lstatSync(f); files.push({ file, diff: st.isFile() ? (st.size > 65536 ? "+boundary: oversized untracked file" : readFileSync(f, "utf8").split("\n").map((l) => "+" + l).join("\n")) : undefined }); } catch { return bad; }
   }
@@ -53,7 +61,7 @@ const claimSha = (root: string, ref: string, base?: string): string => {
   try { const f = join(root, ref); if (lstatSync(f).isSymbolicLink() || !lstatSync(f).isFile() || !realpathSync(f).startsWith(realpathSync(root) + sep)) return ""; return sha256(readFileSync(f, "utf8")); } catch { return ""; }
 };
 const SCHEMA_RE = /migrations?\/|\.sql$|(^|:)db:|schema/i, API_RE = /(^|:)http:|(^|\/)api\/|routes?\/|openapi|\.proto$|\.graphql$/i;
-export function runCheck(root: string, id: string, stage?: Stage | string, o: CheckOpts = {}): { ok: boolean; stage: Stage; failures: Failure[] } {
+export function runCheck(root: string, id: string, stage?: Stage | string, o: CheckOpts = {}): { ok: boolean; stage: Stage; certified?: boolean; unsigned_local_only?: boolean; failures: Failure[] } {
   let m = loadRun(root, id);
   const key = keyOf(o), m0 = m;
   const now = o.now ?? Date.now(), st = String(stage ?? m.stage).toUpperCase() as Stage;
@@ -76,12 +84,14 @@ export function runCheck(root: string, id: string, stage?: Stage | string, o: Ch
     const t = [...m.touched_files, ...m.touched_boundaries], w = (m.wire ?? {}) as WireInput;
     failures.push(...runWireChecks({ ...w, invariants: m.invariants, rollout_order: m.rollout_order, schemaChanged: t.some((x) => SCHEMA_RE.test(x)) || !!w.schemaChanged, apiChanged: t.some((x) => API_RE.test(x)) || !!w.apiChanged }).failures);
   } else if (st === "PROVE") { failures.push(...checkProve(me)); const l = loadReceipts(root, id).at(-1), g = gstate(root); if (l?.head_sha && (g.head !== l.head_sha || g.tree !== l.tree_sha)) failures.push({ code: "TREE_CHANGED_SINCE_BUILD", detail: `${l.head_sha.slice(0, 8)}/${(l.tree_sha ?? "").slice(0, 8)} -> ${g.head?.slice(0, 8)}/${g.tree?.slice(0, 8)}`, fix: "re-run WIRE after the tree changes" }); }
+  if (st === "PROVE") { const ds = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]), dirty = ds.out.filter((e) => !e.slice(3).startsWith(".blueprint/runs/")); if (ds.ok && dirty.length) failures.push({ code: "DIRTY_TREE_AT_PROVE", detail: dirty.slice(0, 5).join(","), fix: "commit all verified code so HEAD binds it" }); }
   const ok = !failures.length, idx = STAGES.indexOf(st);
   if (ok && m.stage === st) {
+    m = { ...m, risk_tier: me.risk_tier, profiles: me.profiles, required_cells: me.required_cells, failure_matrix: me.failure_matrix };
     if (idx < STAGES.length - 1 || loadReceipts(root, id).at(-1)?.stage !== "PROVE") sealReceipt(root, m, st, me.risk_tier, now, key, o.allowUnsignedLocal, gstate(root));
-    if (idx < STAGES.length - 1) saveRun(root, { ...m, stage: STAGES[idx + 1]! });
+    saveRun(root, idx < STAGES.length - 1 ? { ...m, stage: STAGES[idx + 1]! } : m);
   } else if (!ok) saveRun(root, { ...m0, metrics: { ...m0.metrics, rework_loops: m0.metrics.rework_loops + 1, first_try_green: false } });
-  return { ok, stage: st, failures: failures.map((f) => ({ ...f, fix: `${f.fix} (then: ${FIX[st]})` })) };
+  return { ok, stage: st, ...(st === "PROVE" ? { certified: ok && !!key, unsigned_local_only: !key } : {}), failures: failures.map((f) => ({ ...f, fix: `${f.fix} (then: ${FIX[st]})` })) };
 }
 const esc = (s: unknown): string => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 export function runStatus(root: string, id: string, fmt: "md" | "html" = "md"): string {

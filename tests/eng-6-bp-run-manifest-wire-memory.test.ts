@@ -369,5 +369,22 @@ describe("ENG-6 R2 critic fixes", () => {
     const c = R.runCheck(root, "e1", "RESEARCH"); expect(c.failures.find((f) => f.code === "RISK_DOWNGRADE_FORBIDDEN")?.detail).toContain("R3");
     expect([R.classifySemanticRiskTier("docs/conf.py"), R.classifySemanticRiskTier("requirements/prod.txt"), R.classifySemanticRiskTier("notes.txt")]).not.toContain("R0");
   });
+  test("ENG-6-e: per-stage subsets (BUILD edits OK, PREP edit tampered), git env/attrs, merge-base, dirty PROVE, future bound_at", () => {
+    const root = repo({ "package.json": "{}" }); R.runStart(root, "Add thing", ["src/a.ts"], { id: "s1" }); expect(R.runCheck(root, "s1", "RESEARCH").ok).toBe(true);
+    const m = R.loadRun(root, "s1"), prep = { ...m, failure_matrix: { ...m.failure_matrix }, behavioral_examples: ["a->b", "c->d", "e->f"], non_goals: ["n"], kill_criteria: ["k"], worst_downside_ack: "ack", invariants: [{ id: "I1", text: "t", spec_ref: "s", status: "PENDING" as const }] };
+    R.saveRun(root, prep); expect(R.runCheck(root, "s1", "PREP").ok).toBe(true);
+    R.saveRun(root, { ...R.loadRun(root, "s1"), rollout_order: ["x"], wire: { rollbackSafe: true }, proof: { class: "INTEGRATION", evidence: "e" }, invariants: [{ id: "I1", text: "t", spec_ref: "s", code_ref: "c", status: "PASS" as const }] });
+    expect(codes(R.runCheck(root, "s1", "BUILD", { currentHashes: {} }).failures)).not.toContain("MANIFEST_STAGE_TAMPERED");
+    R.saveRun(root, { ...R.loadRun(root, "s1"), non_goals: ["edited"] }); expect(codes(R.runCheck(root, "s1", "BUILD").failures)).toContain("MANIFEST_STAGE_TAMPERED");
+    const g = gitRepo({ "package.json": "{}", "src/lib/x.ts": "export const a = 1;\n", ".gitattributes": "*.ts -diff\n" }); R.runStart(g, "g", ["src/lib/x.ts"], { id: "a1" });
+    writeFileSync(join(g, "src/lib/x.ts"), 'export const a = 1;\ndb.exec("ALTER TABLE t ADD COLUMN x");\n');
+    expect(R.runCheck(g, "a1", "RESEARCH").failures.find((f) => f.code === "RISK_DOWNGRADE_FORBIDDEN")?.detail).toContain("R3");
+    const b = gitRepo({ "package.json": "{}" }); gx(b, "branch", "-M", "main"); const mainSha = spawnSync("git", ["-C", b, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+    gx(b, "checkout", "-qb", "feat"); mkdirSync(join(b, "migrations")); writeFileSync(join(b, "migrations/001.sql"), "ALTER TABLE t ADD COLUMN y;\n"); gx(b, "add", "-A"); gx(b, "commit", "-qm", "mig");
+    expect(R.runStart(b, "g", [], { id: "b1" }).manifest.base_commit_sha).toBe(mainSha);
+    expect(R.runCheck(b, "b1", "RESEARCH").failures.find((f) => f.code === "RISK_DOWNGRADE_FORBIDDEN")?.detail).toContain("R3");
+    const cl = { id: "c", text: "t", state: "PROVEN" as const, ref: "f", sha256: "h", ttl_ms: 1e9, bound_at: 5000 };
+    expect(R.demoteStale([cl], { f: "h" }, 1000)[0]!.state).toBe("STALE");
+  });
 });
 
