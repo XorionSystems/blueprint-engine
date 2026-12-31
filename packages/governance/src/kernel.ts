@@ -321,7 +321,7 @@ export class GovernanceLedger {
       const prevPayload = prevRows[0] ? (typeof prevRows[0].payload_json === "string" ? JSON.parse(prevRows[0].payload_json) : (prevRows[0].payload_json as Record<string, unknown>)) : null;
       const prevReasons = Array.isArray(prevPayload?.reasons) ? prevPayload.reasons.map(String) : [];
       const mergedReasons = [...new Set([...prevReasons, ...rec.reasons])].sort(cmpCodeUnit);
-      if (prevRows[0] && mergedReasons.length === new Set(prevReasons).size && mergedReasons.every((r) => prevReasons.includes(r))) return { session_id: rec.session_id, tainted_at_seq: Number(prevRows[0].overlay_seq ?? 0), overlay_epoch_uuid: prevRows[0].ep ?? rec.overlay_epoch_uuid, reasons: mergedReasons }; // dedupe: identical reasons add no ledger row
+      if (prevRows[0] && rec.tainted_at_seq <= Number(prevRows[0].overlay_seq ?? 0) && rec.overlay_epoch_uuid === prevRows[0].ep && mergedReasons.length === new Set(prevReasons).size && mergedReasons.every((r) => prevReasons.includes(r))) return { session_id: rec.session_id, tainted_at_seq: Number(prevRows[0].overlay_seq ?? 0), overlay_epoch_uuid: prevRows[0].ep ?? rec.overlay_epoch_uuid, reasons: mergedReasons }; // dedupe only when reasons AND seq/epoch are unchanged: an advanced seq re-taints (invalidates the old ack token)
       const nextSeq = Math.max(prevRows[0] ? Number(prevRows[0].overlay_seq ?? 0) : 0, rec.tainted_at_seq);
       await tx`SELECT pg_advisory_xact_lock(732003)`; // global lock only for the sequential ledger-chain append
       await this.appendTx(tx, {

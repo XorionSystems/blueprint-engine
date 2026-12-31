@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, resolve, sep } from "node:path";
+import { closeSync, constants as FS, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { OverlayCursor, OverlayNode, TrustState } from "../../overlay/src/types.ts";
 import { FAIL_CLOSED_STATES } from "../../overlay/src/types.ts";
 import { canonicalJson, sanitizeUntrustedText, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
@@ -214,9 +214,10 @@ async function gate(deps: QueryPlaneDeps, nodeId: string, pin: OverlayCursor | u
         let seen = FALLBACK_NONCES.get(deps);
         if (!seen) FALLBACK_NONCES.set(deps, (seen = new Map()));
         if (!NONCE_WARNED.has(deps)) { NONCE_WARNED.add(deps); console.warn("NONCE_STORE_PROCESS_LOCAL: override nonces are not durable; wire consumeOverrideNonce (PG) for multi-process replay protection"); }
-        for (const [k, exp] of seen) if (exp <= nowMs) seen.delete(k); // TTL sweep
-        if (seen.has(claims.nonce)) { seen.delete(claims.nonce); seen.set(claims.nonce, claims.expires_at_ms); consumed = "REPLAY"; }
-        else { while (seen.size >= (deps.fallbackNonceMax ?? 10_000)) seen.delete(seen.keys().next().value!); seen.set(claims.nonce, claims.expires_at_ms); consumed = "OK"; } // bounded LRU, never bricks
+        for (const [k, exp] of seen) if (exp <= nowMs) seen.delete(k); // sweep ONLY expired entries
+        if (seen.has(claims.nonce)) consumed = "REPLAY";
+        else if (seen.size >= (deps.fallbackNonceMax ?? 10_000)) return { done: await errorResult(deps, 503, "AUDIT_SINK_UNAVAILABLE", "override nonce cache full of live nonces; wire consumeOverrideNonce (PG)", snap.cursor), cursor: snap.cursor, taintReasons: ["AUDIT_SINK_UNAVAILABLE"] }; // fail closed: never evict a live nonce (replay)
+        else { seen.set(claims.nonce, claims.expires_at_ms); consumed = "OK"; }
       }
       if (consumed === "REPLAY") {
         await Promise.resolve(deps.audit?.({ ...ev, kind: "REJECTED" })).catch(() => {});
@@ -329,7 +330,7 @@ async function opBlastRadius(deps: QueryPlaneDeps, args: Args, ctx: RequestConte
   let state = g.node.state, header = g.header;
   if (depFailClosed && !FAIL_CLOSED_STATES.has(state)) { state = "TAINTED_PENDING_REVERIFY"; taint.add(state); header = header ?? `X-Blueprint-Trust: ${state}`; }
   const out = finish(200, envelope({ cursor: g.cursor, sha: g.node.canonical_sha256, ir: g.node.ir_schema_version, state, taint, risks, drift, omitted: res.dependents.length - listed.length + withheld, header, summary: lines.join("\n"), handles }), header);
-  if (args.include_lexical === true) out.meta = { ...out.meta, lexical_candidates: (res.lexical_candidates ?? []).slice(0, 50), warnings: ["LEXICAL_CANDIDATE_UNVERIFIED"] };
+  if (args.include_lexical === true) out.meta = { ...out.meta, lexical_candidates: (res.lexical_candidates ?? []).slice(0, 50).map((c: unknown) => typeof c === "string" ? safeId(c) : c && typeof c === "object" ? Object.fromEntries(Object.entries(c as Record<string, unknown>).map(([k, v]) => [k, typeof v === "string" ? safeId(v) : v])) : c), warnings: ["LEXICAL_CANDIDATE_UNVERIFIED"] };
   return applySessionTaintAfter(deps, ctx, out, g.cursor, [...g.taintReasons, ...(depFailClosed ? ["DEPENDENT_FAIL_CLOSED"] : [])]);
 }
 
@@ -352,15 +353,25 @@ async function opReadSpan(deps: QueryPlaneDeps, args: Args): Promise<OperationRe
   let real: string, root: string;
   try { root = realpathSync(deps.repoRoot); const abs = resolve(root, p); lstatSync(abs); real = realpathSync(abs); } catch { return bad("path missing or dangling symlink"); }
   if (real !== root && !real.startsWith(root + sep)) return bad("path resolves outside repo root");
-  const st = statSync(real);
-  if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap");
-  const buf = readFileSync(real);
+  const profSens: string[] = [];
+  try { const pf = join(root, ".blueprint", "profile.json"); if (existsSync(pf)) { const sp = (JSON.parse(readFileSync(pf, "utf8")) as { planner?: { sensitive_paths?: unknown } }).planner?.sensitive_paths; if (Array.isArray(sp)) for (const x of sp) if (typeof x === "string" && x) profSens.push(x.replace(/^\.\//, "").replace(/\/+$/, "")); } } catch { /* unreadable profile: built-in denylist still applies */ }
+  const SENS_NAMES = [".np" + "mrc", ".net" + "rc", "cred" + "entials.json", ".cred" + "entials.json"];
+  for (const rel of [relative(root, resolve(root, p)), relative(root, real)]) {
+    const norm = rel.split(sep).join("/"), segs = norm.split("/"), base = segs[segs.length - 1] ?? "";
+    if (segs.includes(".git") || segs.some((x) => x === ".env" || x.startsWith(".env.")) || segs.includes("secrets") || /\.(pem|key|p12|pfx)$/i.test(base) || /^id_(rsa|ed25519)/.test(base) || SENS_NAMES.includes(base) || profSens.some((sp) => norm === sp || norm.startsWith(sp + "/"))) return errorResult(deps, 403, "SENSITIVE_PATH_DENIED", "path is on the sensitive-file denylist");
+  }
+  let buf: Buffer;
+  try {
+    const fd = openSync(real, FS.O_RDONLY | FS.O_NOFOLLOW);
+    try { const st = fstatSync(fd); if (!st.isFile() || st.size > 2_000_000) return bad("not a regular file within size cap"); buf = Buffer.alloc(st.size); let off = 0; while (off < st.size) { const n = readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; } buf = buf.subarray(0, off); } finally { closeSync(fd); }
+  } catch { return bad("path not readable as a regular file"); }
   if (buf.subarray(0, 8192).includes(0)) return bad("binary file refused");
   const lines = buf.toString("utf8").split("\n"), last = Math.min(args.end_line === undefined ? Infinity : (args.end_line as number), start + 199, lines.length);
-  let text = lines.slice(start - 1, last).join("\n"), end = last;
+  const scrubbedWin = scrubLiteral(lines.slice(start - 1, last).join("\n")); // scrub the FULL window BEFORE clipping so a secret can never straddle the clip
+  let text = scrubbedWin.value, end = last;
   const clip = clipUtf8(text, 16384);
   if (clip.clipped) { text = clip.text.includes("\n") ? clip.text.slice(0, clip.text.lastIndexOf("\n")) : clip.text; end = start + text.split("\n").length - 1; }
-  const sc = scrubLiteral(text);
+  const sc = { scrubbed: scrubbedWin.scrubbed, value: text };
   return json(200, { path: safeId(p), start_line: start, end_line: end, next_start_line: end < lines.length ? end + 1 : null, total_lines: lines.length, scrubbed: sc.scrubbed, text: sc.value }, { "X-Blueprint-Trust": "UNVERIFIED_SOURCE" });
 }
 
@@ -399,29 +410,44 @@ const BOUNDARY_KIND = /^(db|http|event|rpc|gql|env|ext|seam):/;
 
 async function opPlanChange(deps: QueryPlaneDeps, args: Args, ctx: RequestContext): Promise<OperationResult> {
   if (!strList(args.targets, 8)) return errorResult(deps, 400, "INVALID_ARGUMENT", "targets must be 1..8 file or symbol names");
-  const kinds: Record<string, number> = {}, invariants = new Set<string>(), warnings = new Set<string>(), risks: Array<{ kind: string; detail: string }> = [], unresolved: string[] = [], touched: string[] = [];
+  const sBlk = await checkSessionTaintBefore(deps, ctx, await deps.retriever.overlay.getCursor());
+  if (sBlk) return sBlk;
+  const kinds: Record<string, number> = {}, invariants = new Set<string>(), warnings = new Set<string>(), risks: Array<{ kind: string; detail: string }> = [], unresolved: string[] = [], touched: string[] = [], unverified: Array<{ target: string; resolved_by: "search_unverified"; candidate: string }> = [];
   let dependents = 0, lexical = 0, blocked = 0;
+  const getNode = (i: string) => (deps.retriever.resolveOverlayNode ? deps.retriever.resolveOverlayNode(i) : deps.retriever.overlay.getNode(i));
   for (const t of args.targets) {
-    let id = (deps.retriever.resolveOverlayNode ? await deps.retriever.resolveOverlayNode(t) : await deps.retriever.overlay.getNode(t))?.logical_node_id;
-    if (!id) { const r = await deps.retriever.search(t, { limit: 1 }); id = "hits" in r ? r.hits[0]?.node_id : undefined; }
-    if (!id) { unresolved.push(safeId(t)); continue; }
-    const node = deps.retriever.resolveOverlayNode ? await deps.retriever.resolveOverlayNode(id) : await deps.retriever.overlay.getNode(id), blast = await deps.retriever.blastRadius(id, { maxDepth: ctx.tier === "fast_inner" ? 1 : 3, includeLexical: true });
-    if (!node || !("dependents" in blast)) { unresolved.push(safeId(t)); continue; }
+    const node = await getNode(t);
+    if (!node) { // fuzzy hits are NEVER counted as verified impact
+      const r = await deps.retriever.search(t, { limit: 1 });
+      const cand = "hits" in r ? r.hits[0]?.node_id : undefined;
+      if (cand) unverified.push({ target: safeId(t), resolved_by: "search_unverified", candidate: safeId(cand) });
+      unresolved.push(safeId(t)); continue;
+    }
+    const id = node.logical_node_id, blast = await deps.retriever.blastRadius(id, { maxDepth: ctx.tier === "fast_inner" ? 1 : 3, includeLexical: true });
+    if (!("dependents" in blast)) {
+      if (blast.code === "FACT_INDEX_SKEW" && !ctx.allow_stale) return errorResult(deps, 503, "FACT_INDEX_SKEW", blast.detail);
+      unresolved.push(safeId(t)); continue;
+    }
     touched.push(t);
     if (FAIL_CLOSED_STATES.has(node.state)) { blocked++; risks.push({ kind: "BLOCKED", detail: `${safeId(id)} is ${node.state}` }); }
     dependents += blast.dependents.length; lexical += blast.lexical_candidates?.length ?? blast.ignored_lexical_edges;
     for (const d of blast.dependents) { const k = BOUNDARY_KIND.exec(d.node_id)?.[1] ?? "code"; kinds[k] = (kinds[k] ?? 0) + 1; }
     for (const r of node.non_omittable_risks ?? []) { invariants.add(r); warnings.add(RISK_WARNINGS[r] ?? `${r} must stay true`); risks.push({ kind: r, detail: RISK_WARNINGS[r] ?? `${r} gate` }); }
-    for (const [k, n] of Object.entries(kinds)) if (k === "db" || k === "http") { warnings.add(`${n} ${k} dependents break on shape change`); }
   }
+  for (const [k, n] of Object.entries(kinds)) if (k === "db" || k === "http") warnings.add(`${k} dependents break on shape change (${n} across targets)`); // once per kind, after all targets
   const plan = deps.planTests ? deps.planTests(touched.filter((t) => /[./]/.test(t))) : null;
+  const uniqRisks = [...new Map(risks.map((r) => [`${r.kind}|${r.detail}`, r])).values()];
+  const first = formatVisceralRiskSummary(uniqRisks);
   const out: Record<string, unknown> = {
-    first_screen: formatVisceralRiskSummary(risks),
+    first_screen: unresolved.length > 0 ? [`bp: ${unresolved.length} unresolved target(s) — impact UNKNOWN`, ...(uniqRisks.length ? first.split("\n") : [])].join("\n") : first,
     blast_radius: { verified_dependents: dependents, by_kind: kinds, lexical_unverified: lexical, blocked_targets: blocked },
     min_invariants: [...invariants].sort(), smallest_test_set: plan ? { tests: plan.selected_tests.slice(0, 8), full_suite_required: plan.full_suite_required } : { tests: [], full_suite_required: true },
-    counterexample_warnings: [...warnings].sort(), unresolved,
+    counterexample_warnings: [...warnings].sort(), unresolved, ...(unverified.length ? { search_unverified: unverified } : {}),
   };
-  while (Buffer.byteLength(JSON.stringify(out), "utf8") > 1900 && (out.counterexample_warnings as string[]).length > 1) (out.counterexample_warnings as string[]).pop();
+  const bytes = () => Buffer.byteLength(JSON.stringify(out), "utf8");
+  for (const key of ["search_unverified", "counterexample_warnings", "min_invariants", "unresolved"]) { const arr = out[key] as unknown[] | undefined; while (arr && arr.length > 0 && bytes() > 2048) arr.pop(); }
+  const tests = (out.smallest_test_set as { tests: string[] }).tests; while (tests.length > 0 && bytes() > 2048) tests.pop();
+  if (bytes() > 2048) out.first_screen = clipUtf8(out.first_screen as string, 256).text;
   return json(200, out);
 }
 
@@ -487,7 +513,8 @@ async function runToolInner(deps: QueryPlaneDeps, name: string, rawArgs: unknown
 
 export async function runTool(deps: QueryPlaneDeps, name: string, rawArgs: unknown, ctx: RequestContext = {}): Promise<OperationResult> {
   const t0 = performance.now();
-  return postProcess(await runToolInner(deps, name, rawArgs, ctx), asArgs(rawArgs ?? {}) ?? {}, t0);
+  try { return postProcess(await runToolInner(deps, name, rawArgs, ctx), asArgs(rawArgs ?? {}) ?? {}, t0); }
+  catch { return errorResult(deps, 503, "ENVELOPE_TOO_LARGE", "response could not be fitted into the envelope cap; failing closed"); }
 }
 
 const SNAPSHOT_SCHEMA = { type: "object", properties: { overlay_epoch_uuid: { type: "string" }, logical_seq: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } }, required: ["overlay_epoch_uuid", "logical_seq"], additionalProperties: false } as const;
@@ -531,7 +558,8 @@ const rpcOk = (id: string | number | null, result: unknown): McpHttpResult => ({
 export const toolCallResult = (result: OperationResult) => {
   let base: Record<string, unknown> = {};
   try { const p = JSON.parse(result.body) as unknown; if (p && typeof p === "object" && !Array.isArray(p)) base = p as Record<string, unknown>; } catch { /* body is plain text */ }
-  return { content: [{ type: "text" as const, text: result.body }], structuredContent: { ...base, ...(result.meta ?? {}) }, isError: result.status >= 400, _meta: { http_status: result.status, headers: result.headers, untrusted_data: true as const } };
+  const m = result.meta ?? {}, extra = !result.env && (m.ack_token || m.fix_path) && !result.body.includes("FIX_PATH") ? [{ type: "text" as const, text: [m.ack_token ? `ACK_REQUIRED: ack_token=${String(m.ack_token)}` : "", m.fix_path ? `FIX_PATH: ${JSON.stringify(m.fix_path)}` : ""].filter(Boolean).join("\n") }] : [];
+  return { content: [{ type: "text" as const, text: result.body }, ...extra], structuredContent: { ...base, ...(result.meta ?? {}) }, isError: result.status >= 400, _meta: { http_status: result.status, headers: result.headers, untrusted_data: true as const } };
 };
 const PROMPTS = [
   { name: "impact-check", description: "Check the blast radius of changing a contract before editing.", arguments: [{ name: "node_id", required: true }] },

@@ -75,8 +75,8 @@ export async function startSelfHostedServer(): Promise<void> {
   const autoMigrate = (process.env.BP_AUTO_MIGRATE ?? "true").toLowerCase() !== "false";
   const requireChecksums = (process.env.BP_REQUIRE_CHECKSUMS ?? "true").toLowerCase() !== "false";
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`INVALID_BP_PORT: ${process.env.BP_PORT}`);
-  const remote = resolveRemoteAccess(bindHost, process.env.BP_ALLOWED_HOSTS, process.env.BP_AUTH_BEARER_TOKENS);
-  const argv = process.argv.slice(2), sqliteIdx = argv.indexOf("--sqlite");
+  const argv = process.argv.slice(2), stdioMode = argv.includes("--stdio"), sqliteIdx = argv.indexOf("--sqlite");
+  const remote = stdioMode ? { allowedHosts: [] as string[], bearerTokens: [] as string[] } : resolveRemoteAccess(bindHost, process.env.BP_ALLOWED_HOSTS, process.env.BP_AUTH_BEARER_TOKENS);
   if (sqliteIdx >= 0) throw new Error("SQLITE_QUERY_PLANE_NOT_IMPLEMENTED: SqliteFactIndex/SqliteOverlayStore have no QueryRetrieverPort adapter yet; refusing to serve a different backend than requested");
   const keyId = process.env.BP_OVERRIDE_KEY_ID?.trim() || undefined;
   const keySecret = validateOptionalSecret("BP_OVERRIDE_KEY_SECRET", process.env.BP_OVERRIDE_KEY_SECRET);

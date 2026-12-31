@@ -168,12 +168,16 @@ describe("ENG-4 sessions, ack, fix_path, tiers", () => {
     expect((await call(deps, "bp_search_contracts", { query: "q", query_vector: ["x"] }))._meta.http_status).toBe(400);
   });
   test("FALLBACK_NONCES: TTL sweep + bounded LRU never bricks with 503; replay still caught", async () => {
-    const now = 1_000_000, key = "k".repeat(32), warns: string[] = [], origWarn = console.warn; console.warn = (m: string) => { warns.push(m); };
+    let now = 1_000_000; const key = "k".repeat(32), warns: string[] = [], origWarn = console.warn; console.warn = (m: string) => { warns.push(m); };
     try {
       const { deps } = mkDeps({ overrideKeys: { k1: key }, audit: () => {}, nowMs: () => now, fallbackNonceMax: 3 }, (f) => f.nodes.set("held", mkNode("held", { state: "DISPUTED" })));
       const ov = (n: string) => { const o = { actor_id: "a", reason_code: "r", expires_at_ms: now + 60_000 }; return { ...o, token: signOverrideToken(key, { key_id: "k1", actor_id: "a", method: "MCP", path: "/mcp", node_id: "held", overlay_epoch_uuid: EPOCH, reason_code: "r", expires_at_ms: o.expires_at_ms, nonce: n }) }; };
-      for (let i = 0; i < 8; i++) expect((await call(deps, "bp_get_contract", { node_id: "held", override: ov(`n${i}`) }))._meta.http_status).toBe(200);
-      expect((await call(deps, "bp_get_contract", { node_id: "held", override: ov("n7") }))._meta.http_status).toBe(409);
+      for (let i = 0; i < 3; i++) expect((await call(deps, "bp_get_contract", { node_id: "held", override: ov(`n${i}`) }))._meta.http_status).toBe(200);
+      expect((await call(deps, "bp_get_contract", { node_id: "held", override: ov("n3") }))._meta.http_status).toBe(503); // full of LIVE nonces: fail closed, never evict
+      expect((await call(deps, "bp_get_contract", { node_id: "held", override: ov("n0") }))._meta.http_status).toBe(409); // oldest live nonce still replay-rejected
+      now += 61_000; // all expired: sweep makes room
+      const ov2 = (n: string) => { const e = now + 60_000; return { actor_id: "a", reason_code: "r", expires_at_ms: e, token: signOverrideToken(key, { key_id: "k1", actor_id: "a", method: "MCP", path: "/mcp", node_id: "held", overlay_epoch_uuid: EPOCH, reason_code: "r", expires_at_ms: e, nonce: n }) }; };
+      expect((await call(deps, "bp_get_contract", { node_id: "held", override: ov2("n9") }))._meta.http_status).toBe(200);
       expect(warns.filter((w) => w.startsWith("NONCE_STORE_PROCESS_LOCAL")).length).toBe(1);
     } finally { console.warn = origWarn; }
   });
@@ -240,6 +244,17 @@ describe("ENG-4 source drill-down + governance tools", () => {
     expect(sec.structuredContent.text).not.toContain("hunter2"); expect(sec.structuredContent.scrubbed).toBeGreaterThan(0);
     expect((await runTool({ ...deps, repoRoot: undefined } as QueryPlaneDeps, "bp_read_span", { path: "a.ts" })).status).toBe(503);
   });
+  test("bp_read_span denies sensitive files and scrubs before clipping", async () => {
+    mkdirSync(join(root, ".git")); mkdirSync(join(root, "secrets"));
+    writeFileSync(join(root, ".git", "config"), "[remote] url = x"); writeFileSync(join(root, ".env"), "A=1"); writeFileSync(join(root, "secrets", "api.txt"), "k");
+    writeFileSync(join(root, "id_rsa.pub"), "k"); mkdirSync(join(root, ".blueprint")); writeFileSync(join(root, ".blueprint", "profile.json"), JSON.stringify({ planner: { sensitive_paths: ["vault"] } })); mkdirSync(join(root, "vault")); writeFileSync(join(root, "vault", "x.txt"), "k");
+    symlinkSync(join(root, ".env"), join(root, "innocent.txt"));
+    for (const p of [".git/config", ".env", "secrets/api.txt", "id_rsa.pub", "vault/x.txt", "innocent.txt"]) { const r = await call(deps, "bp_read_span", { path: p }); expect(r._meta.http_status).toBe(403); expect(r.content[0].text).toContain(p === "innocent.txt" ? "SENSITIVE_PATH_DENIED" : "SENSITIVE_PATH_DENIED"); }
+    const secret = "password = \"" + "Zq9".repeat(12) + "\"";
+    writeFileSync(join(root, "long.ts"), "a".repeat(16384 - 20) + secret + "\nnext");
+    const r = await call(deps, "bp_read_span", { path: "long.ts" });
+    expect(r.content[0].text).not.toContain("Zq9"); expect(r.structuredContent.text.length).toBeGreaterThan(0);
+  });
   test("bp_get_handle sections + byte paging keep _prefix first", async () => {
     const { deps: d } = mkDeps({}, (f) => { f.text = "é".repeat(3000); f.handles = { source: "bp://handle/source/a.ts" }; });
     const h = "bp://handle/contract/root";
@@ -275,6 +290,17 @@ describe("ENG-4 source drill-down + governance tools", () => {
     expect(body.min_invariants).toContain("schema_drop"); expect(body.counterexample_warnings.join(" ")).toContain("column rename breaks dependent queries/webhooks");
     expect(body.smallest_test_set).toHaveProperty("tests"); expect(body.first_screen).toContain("risks found"); expect(body.unresolved).toEqual(["ghost-target"]);
     expect(toolCallResult({ status: 200, headers: {}, body: text }).structuredContent.blast_radius).toBeTruthy();
+    expect(body.first_screen).toContain("1 unresolved target(s) — impact UNKNOWN");
+  });
+  test("bp_plan_change: taint-gated, skew fails closed, no false green, fuzzy hits stay unverified", async () => {
+    const t = memTaint(), { deps: d, f } = mkDeps({ sessionSecret: "s".repeat(32), sessionTaintStore: t.store }, (f) => { f.nodes.set("risky", mkNode("risky", { non_omittable_risks: ["auth"] })); f.hitCount = 1; });
+    const a = await call(d, "bp_get_contract", { node_id: "risky", session_id: "sp" });
+    expect((await call(d, "bp_plan_change", { targets: ["root"], session_id: "sp" }))._meta.http_status).toBe(409);
+    expect((await call(d, "bp_plan_change", { targets: ["root"], session_id: "sp", ack_token: a.structuredContent.ack_token }))._meta.http_status).toBe(200);
+    const fz = JSON.parse((await call(d, "bp_plan_change", { targets: ["fuzzy-name"] })).content[0].text);
+    expect(fz.blast_radius.verified_dependents).toBe(0); expect(fz.search_unverified[0].resolved_by).toBe("search_unverified"); expect(fz.first_screen).not.toContain("0 risks found"); expect(fz.first_screen).toContain("impact UNKNOWN");
+    f.blastRadius = (async () => ({ ok: false, code: "FACT_INDEX_SKEW", detail: "lag" })) as never;
+    expect((await call(d, "bp_plan_change", { targets: ["root"] }))._meta.http_status).toBe(503);
   });
 });
 
@@ -301,10 +327,13 @@ describe("ENG-4 kernel recordTaint dedupe (live PG)", () => {
       const rec = { session_id: sid, tainted_at_seq: 3, overlay_epoch_uuid: "11111111-1111-4111-8111-111111111111", reasons: ["B", "A"] };
       const first = await ledger.recordTaint(rec);
       expect(await count()).toBe(1);
-      const again = await ledger.recordTaint({ ...rec, tainted_at_seq: 9, reasons: ["A", "B", "A"] });
+      const again = await ledger.recordTaint({ ...rec, reasons: ["A", "B", "A"] });
       expect(await count()).toBe(1); expect(again).toEqual(first);
       const grown = await ledger.recordTaint({ ...rec, reasons: ["C"] });
       expect(await count()).toBe(2); expect(grown.reasons).toEqual(["A", "B", "C"]);
+      // reopen: same reasons at an advanced seq (after an ack of the old seq) must append a fresh row, invalidating the old ack token
+      const reopened = await ledger.recordTaint({ ...rec, tainted_at_seq: 9, reasons: ["A"] });
+      expect(await count()).toBe(3); expect(reopened.tainted_at_seq).toBe(9);
     } finally { await admin.close(); await ledger.close(); }
   });
 });
