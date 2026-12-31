@@ -77,11 +77,11 @@ export function detectContractDrift(
   let coldPreserved = 0, transientSuppressed = 0;
 
   // 1. Preserve every declared static edge (never delete cold paths). Boundary ids join canonical ids; legacy edges join on the exact shape key.
-  const matchedKeys = new Set<string>();
+  const matchedKeys = new Set<string>(), matchedDecl = new Map<string, DeclaredStaticEdge>();
   for (const [k, s] of staticMap) {
     const hits = s.boundary_id ? [...dynamicAgg].filter(([, d]) => d.boundary_ids?.some((id) => covers(s.boundary_id!, id))) : dynamicAgg.has(k) ? [[k, dynamicAgg.get(k)!] as const] : [];
     const dyn = hits[0]?.[1];
-    for (const [hk] of hits) matchedKeys.add(hk);
+    for (const [hk] of hits) { matchedKeys.add(hk); if (!matchedDecl.has(hk) || s.source_component === dynamicAgg.get(hk)!.source_component) matchedDecl.set(hk, s); }
     const rec = { edge_kind: s.edge_kind, source_component: s.source_component, target_shape: s.target_shape, ...(s.boundary_id ? { boundary_id: s.boundary_id } : {}) };
     if (dyn) {
       const count = hits.reduce((n, [, h]) => n + h.observation_count, 0);
@@ -99,7 +99,7 @@ export function detectContractDrift(
   for (const k of new Set([...matchedKeys, ...[...dynamicAgg.keys()].filter((x) => staticMap.has(x))])) {
     const d = dynamicAgg.get(k)!;
     if (d.edge_kind === "SANITIZER_FINDING") continue;
-    const declaredIds = [...staticMap.values()].filter((s) => s.boundary_id && (s.source_component === d.source_component || (d.boundary_ids ?? []).some((i) => covers(s.boundary_id!, i)))).map((s) => s.boundary_id!);
+    const declaredIds = [matchedDecl.get(k)?.boundary_id ?? staticMap.get(k)?.boundary_id, ...[...staticMap.values()].filter((s) => s.source_component === d.source_component).map((s) => s.boundary_id)].filter((x): x is string => !!x);
     for (const id of d.boundary_ids ?? []) {
       if (declaredIds.some((decl) => covers(decl, id))) continue;
       union_edges.push({ edge_kind: d.edge_kind, source_component: d.source_component, target_shape: d.target_shape, observation_count: d.observation_count, boundary_id: id, status: "RUNTIME_ONLY" });

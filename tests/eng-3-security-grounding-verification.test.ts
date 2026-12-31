@@ -313,7 +313,10 @@ describe("ENG-3 R1 critic regressions", () => {
     expect(JSON.stringify(inferObservedFields({ otp: { value: "ALPHA_BETA" } }))).not.toContain("ALPHA_BETA");
     const ev = JSON.stringify({ id: "OSV-2", affected: [{ package: { ecosystem: "npm", name: "p" }, ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "1.2.3" }] }] }] });
     expect(() => parseOsv(JSON.stringify({ vulns: [JSON.parse(ev)], next_page_token: "t" }))).toThrow("next_page_token");
-    for (const s of ["basic Configuration", "bp_profile_loader_config"]) expect(sanitizeUntrustedText(s).text).toBe(s);
+    expect(sanitizeUntrustedText("Authorization: Basic YWRtaW46YWRtaW4=").text).not.toContain("YWRtaW46YWRtaW4");
+    const dd = detectContractDrift([{ edge_kind: "SQL_QUERY", source_component: "A", target_shape: "a", boundary_id: "db:core/public.users" }, { edge_kind: "SQL_QUERY", source_component: "B", target_shape: "b", boundary_id: "db:core/public.invoices" }], [{ ...o, source_component: "B", target_shape: "b" }]);
+    expect(dd.drift_events.some((e) => e.kind === "RUNTIME_ONLY_SQL_SEAM" && e.source_component === "B" && e.detail.includes("db:core/public.users"))).toBe(true);
+    for (const s of ["basic Configuration", "basic misunderstanding", "bp_profile_loader_config"]) expect(sanitizeUntrustedText(s).text).toBe(s);
   });
   test("drift: partial boundary coverage + http prefix + windowMs", () => {
     const obs = { edge_kind: "SQL_QUERY" as const, source_component: "svc", target_shape: "q", operation: "SELECT", status_class: "OK" as const, observation_count: 3, precision_tier: "RUNTIME_TRACE_VERIFIED" as const, metadata_shape: {}, boundary_ids: ["db:core/public.invoices", "db:core/public.users"] };
@@ -330,6 +333,7 @@ describe("ENG-3 R1 critic regressions", () => {
     const paged = JSON.stringify({ vulns: [JSON.parse(ev)], next_page_token: "abc" });
     const res = await scanAdvisoriesFailClosed({ fetchUpstream: async () => ({ status: 200, body: paged }), format: "OSV", currentVersion: "1.0.0" });
     expect(res.ok).toBe(false);
+    expect(JSON.stringify(res)).toContain("PAGINATED_INCOMPLETE");
   });
   test("trace fields never retain TOTP / secret-ish enum values", async () => {
     const { inferObservedFields } = await import("../packages/forge/truth2-traces/sanitizer.ts");
