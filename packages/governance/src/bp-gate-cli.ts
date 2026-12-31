@@ -19,6 +19,8 @@ import { planImpactedTests } from "../../ingest/src/test-impact.ts";
 import { PgOverlayStore } from "../../overlay/src/pg-store.ts";
 import { stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
+import { rolloutFromSpecs, type RolloutSpecs } from "../../forge/truth1-static/boundary-compat.ts";
+import { evaluateContractPacks, formatPrContractDiff, listContractPacks, selectSpeedGear, type PrFinding } from "./contract-packs.ts";
 import { GovernanceLedger, type ActuationReceipt } from "./kernel.ts";
 
 function readJsonArg(pathOrDash: string): unknown {
@@ -208,13 +210,32 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
   } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
 }
 
-const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
+const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run] | check-rollout --input FILE|- | packs --list|--check FILE... | pr-diff --input FILE|- | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
+
+const fail = (code: string, e: unknown) => ({ exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code, detail: cleanDetail((e as Error)?.message ?? String(e)) })}` });
 
 async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output: string }> {
   const cmd = argv[0];
   if (cmd === "--help" || cmd === "-h") return { exitCode: 0, output: BP_GATE_USAGE };
   if (cmd === "test-impact") return runTestImpact(argv);
   if (cmd === "check-truth") return runCheckTruth(argv);
+  if (cmd === "check-rollout" || cmd === "pr-diff") {
+    if (argv[1] !== "--input" || !argv[2]) return { exitCode: 2, output: `FAIL observed: ${cmd} requires --input FILE|-` };
+    try {
+      const j = readJsonArg(argv[2]);
+      if (cmd === "pr-diff") return { exitCode: 0, output: formatPrContractDiff(j as PrFinding[]).join("\n") || "PASS observed: no contract findings" };
+      const r = rolloutFromSpecs(j as RolloutSpecs), bad = r.verdict === "ROLLBACK_UNSAFE" || r.verdict === "EXPAND_CONTRACT_REQUIRED";
+      return { exitCode: bad ? 1 : 0, output: `${bad ? "FAIL" : "PASS"} observed: ${stripControlAndBidi(JSON.stringify(r))}` };
+    } catch (e) { return fail("INVALID_INPUT_JSON", e); }
+  }
+  if (cmd === "packs") {
+    if (argv[1] === "--list") return { exitCode: 0, output: JSON.stringify(listContractPacks()) };
+    if (argv[1] !== "--check" || argv.length < 3) return { exitCode: 2, output: "FAIL observed: packs requires --list or --check FILE..." };
+    try {
+      const files = argv.slice(2).map((path) => ({ path, text: readFileSync(path, "utf8") })), f = evaluateContractPacks(files);
+      return { exitCode: f.length ? 1 : 0, output: `${f.length ? "FAIL" : "PASS"} observed: gear=${selectSpeedGear(argv.slice(2))} findings=${cleanDetail(JSON.stringify(f.slice(0, 6)))}` };
+    } catch (e) { return fail("PACKS_READ_ERROR", e); }
+  }
   if (cmd !== "verify-receipt" && cmd !== "check-merge") return { exitCode: 2, output: `FAIL observed: ${BP_GATE_USAGE}` };
   let overlayUrl = process.env.BP_OVERLAY_URL ?? "", fileArg = "";
   const fileFlag = cmd === "verify-receipt" ? "--receipt" : "--plan";

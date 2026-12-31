@@ -17,10 +17,10 @@ bun test --randomize
 ```
 
 ## Developer Certificate of Origin & Dual-Licensing Terms
-`XorionSystems/blueprint-engine` is licensed under **GNU AGPL-3.0-only**, and **Xorion Systems LLC** also offers commercial licensing and hosted **Xorion Blueprint Cloud** (`https://xorionsystems.cloud/pricing/`).
+`XorionSystems/blueprint-engine` is licensed under **Apache-2.0**, and **Xorion Systems LLC** also offers commercial licensing and hosted **Xorion Blueprint Cloud** (`https://xorionsystems.cloud/pricing/`).
 
 By submitting a pull request, you agree that:
 1. You certify the [Developer Certificate of Origin (DCO 1.1)](https://developercertificate.org/) (`git commit -s`), confirming you have the right to submit the contribution.
-2. You grant **Xorion Systems LLC** a perpetual, worldwide, non-exclusive, royalty-free, irrevocable copyright and patent license to reproduce, modify, distribute, and sublicense your contribution under both `AGPL-3.0-only` and commercial license terms.
+2. You grant **Xorion Systems LLC** a perpetual, worldwide, non-exclusive, royalty-free, irrevocable copyright and patent license to reproduce, modify, distribute, and sublicense your contribution under both `Apache-2.0` and commercial license terms.
 
 If you cannot grant dual-licensing rights for a proposed change, please open an issue to discuss it before submitting code.

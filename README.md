@@ -124,6 +124,6 @@ On Linux hosts without macOS Xcode clang, set `BP_HOST_PROFILE=spark` when runni
 
 ## License
 
-Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](LICENSE) for the full text.
+Licensed under the **Apache License, Version 2.0 (`Apache-2.0`)**. See [LICENSE](LICENSE) for the full text.
 
 **Commercial License:** Teams and organizations that require non-copyleft commercial terms can use hosted **Xorion Blueprint (Hosted)** or request a commercial license from **Xorion Systems LLC** ([https://xorionsystems.cloud/pricing/](https://xorionsystems.cloud/pricing/) · `contact@xorionsystems.com`).
