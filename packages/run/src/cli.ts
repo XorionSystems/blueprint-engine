@@ -14,13 +14,16 @@ const GIT_ENV = { PATH: process.env.PATH ?? "", LANG: "C", GIT_CONFIG_NOSYSTEM: 
 /** Repo-local filter drivers / info/attributes can run arbitrary commands or hide diffs: fail closed before any diff/status. */
 const gitGuard = (root: string): Failure | null => {
   const top = git(root, ["rev-parse", "--show-toplevel"]); if (!top.ok) return null;
-  const c = git(root, ["config", "--local", "--get-regexp", "^filter\\."]);
-  if (c.ok && c.out.length) return { code: "GIT_UNSAFE_FILTER_CONFIG", detail: (c.out[0] ?? "").split(" ")[0]!, fix: "remove repo-local filter.* git config" };
-  const gp = git(root, ["rev-parse", "--git-path", "info/attributes"]);
-  try { if (gp.ok && gp.out[0] && readFileSync(resolve(root, gp.out[0]), "utf8").split("\n").some((l) => l.trim() && !l.trim().startsWith("#"))) return { code: "GIT_UNSAFE_ATTRIBUTES", detail: ".git/info/attributes", fix: "empty .git/info/attributes" }; } catch { /* absent */ }
+  const c = git(root, ["config", "--includes", "--list", "-z"]);
+  if (!c.ok) return { code: "GIT_DIFF_FAILED", detail: "git config --list failed", fix: "repair git config; check fails closed" };
+  for (const e of c.raw.split("\0").filter(Boolean)) { const k = e.split("\n")[0]!.toLowerCase(); if (k.startsWith("filter.") || k.startsWith("include.") || k.startsWith("includeif.") || k === "extensions.worktreeconfig") return { code: "GIT_UNSAFE_FILTER_CONFIG", detail: k, fix: "remove repo-local filter.*/include*/worktreeConfig git config" }; }
+  for (const name of ["info/attributes", "info/exclude"]) {
+    const gp = git(root, ["rev-parse", "--git-path", name]);
+    try { if (gp.ok && gp.out[0] && readFileSync(resolve(root, gp.out[0]), "utf8").split("\n").some((l) => l.trim() && !l.trim().startsWith("#"))) return { code: "GIT_UNSAFE_ATTRIBUTES", detail: `.git/${name}`, fix: `empty .git/${name}` }; } catch { /* absent */ }
+  }
   return null;
 };
-const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "-a"];
+const DIFF = ["diff", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "-a"];
 const git = (root: string, args: string[]) => {
   const r = spawnSync("git", ["-C", root, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 << 20, env: GIT_ENV });
   return { ok: r.status === 0, raw: r.stdout ?? "", out: (r.stdout ?? "").split(args.includes("-z") ? "\0" : "\n").filter(Boolean) };
@@ -76,7 +79,8 @@ export function runCheck(root: string, id: string, stage?: Stage | string, o: Ch
   const now = o.now ?? Date.now(), st = String(stage ?? m.stage).toUpperCase() as Stage;
   if (!STAGES.includes(st)) return { ok: false, stage: m.stage, failures: [{ code: "INVALID_STAGE", detail: String(stage), fix: `use one of ${STAGES.join("|")}` }] };
   const unsafe = gitGuard(root), isGit = !!m.base_commit_sha || existsSync(join(root, ".git"));
-  const ld = unsafe ? { ok: true, files: [] } : o.gitDiffs || o.gitDiffFiles ? { ok: true, files: [] } : liveDiff(root, m.base_commit_sha);
+  if (unsafe) return { ok: false, stage: st, failures: [{ ...unsafe, fix: `${unsafe.fix} (then: ${FIX[st]})` }] };
+  const ld = o.gitDiffs || o.gitDiffFiles ? { ok: true, files: [] } : liveDiff(root, m.base_commit_sha);
   if (!key && !o.allowUnsignedLocal) return { ok: false, stage: st, failures: [{ code: "RECEIPT_KEY_MISSING", detail: "BP_RECEIPT_KEY unset/empty", fix: "set BP_RECEIPT_KEY (control-plane key)" }] };
   const changes = o.gitDiffs ?? (o.gitDiffFiles ? o.gitDiffFiles.map((file) => ({ file })) : ld.files);
   const list = [...m.touched_files.filter((f) => !changes.some((c) => c.file === f)).map((file) => ({ file })), ...changes];
@@ -87,19 +91,21 @@ export function runCheck(root: string, id: string, stage?: Stage | string, o: Ch
   const touched = new Set(list.map((c) => c.file)), tainted = m.truth_packet.filter((c) => c.state === "PROVEN" && c.ref && (c.source_kind === "REPO_FILE" || c.source_kind === "S1_LOCKFILE_ADVISORY") && touched.has(c.ref));
   const hashes = o.claimHashes ?? Object.fromEntries(m.truth_packet.filter((c) => c.state === "PROVEN" && c.ref).map((c) => [c.ref!, c.source_kind === "REPO_FILE" || c.source_kind === "S1_LOCKFILE_ADVISORY" ? (touched.has(c.ref!) ? "" : claimSha(root, c.ref!, m.base_commit_sha)) : o.provenanceMap?.[c.ref!] ?? ""]));
   const claims = demoteStale(m.truth_packet, hashes, now);
-  let failures: Failure[] = [...(unsafe ? [unsafe] : []), ...(ld.ok ? [] : [{ code: "GIT_DIFF_FAILED", detail: "git diff/ls-files failed", fix: "repair git state; check fails closed" }]), ...verifyReceipts(m0, loadReceipts(root, id), key, o.allowUnsignedLocal), ...tainted.map((c) => ({ code: "PROVEN_CLAIM_UNVERIFIED_MODIFIED", detail: c.id, fix: "REPO_FILE/lockfile claims cannot cite files modified since base_commit_sha" })), ...checkRisk(m, computed), ...(rec.ok ? [] : [{ code: rec.code, detail: rec.extra.join(","), fix: "update touched_files/boundaries (DELTA_UPDATE_REQUIRED)" }]), ...checkClaims(m).filter((f) => f.code === "S2_LAUNDERING_FORBIDDEN"), ...checkClaims({ ...m, truth_packet: claims })];
+  let failures: Failure[] = [...(ld.ok ? [] : [{ code: "GIT_DIFF_FAILED", detail: "git diff/ls-files failed", fix: "repair git state; check fails closed" }]), ...verifyReceipts(m0, loadReceipts(root, id), key, o.allowUnsignedLocal), ...tainted.map((c) => ({ code: "PROVEN_CLAIM_UNVERIFIED_MODIFIED", detail: c.id, fix: "REPO_FILE/lockfile claims cannot cite files modified since base_commit_sha" })), ...checkRisk(m, computed), ...(rec.ok ? [] : [{ code: rec.code, detail: rec.extra.join(","), fix: "update touched_files/boundaries (DELTA_UPDATE_REQUIRED)" }]), ...checkClaims(m).filter((f) => f.code === "S2_LAUNDERING_FORBIDDEN"), ...checkClaims({ ...m, truth_packet: claims })];
+  if (st === "BUILD" || st === "WIRE" || st === "PROVE") {
+    const pr = loadReceipts(root, id).filter((r) => r.stage === "PREP").at(-1);
+    if (pr && TIER_RANK[me.risk_tier] > TIER_RANK[pr.risk_tier]) failures.push({ code: "ESCALATED_REQUIRES_AMEND_PREP", detail: `PREP sealed ${pr.risk_tier}, now ${me.risk_tier}`, fix: `bp run amend ${id} --to PREP` });
+  }
   if (st === "PREP") failures.push(...checkPrep(me, now));
   else if (st === "BUILD") {
     failures.push(...checkBuild(me, o.currentHashes ?? {}));
-    const pr = loadReceipts(root, id).filter((r) => r.stage === "PREP").at(-1);
-    if (TIER_RANK[me.risk_tier] >= 2 && pr && TIER_RANK[pr.risk_tier] < 2) failures.push({ code: "ESCALATED_REQUIRES_AMEND_PREP", detail: `PREP sealed ${pr.risk_tier}, now ${me.risk_tier}`, fix: `bp run amend ${id} --to PREP` });
   }
   else if (st === "WIRE") {
     const t = [...m.touched_files, ...m.touched_boundaries], w = (m.wire ?? {}) as WireInput;
     failures.push(...runWireChecks({ ...w, invariants: m.invariants, rollout_order: m.rollout_order, schemaChanged: t.some((x) => SCHEMA_RE.test(x)) || !!w.schemaChanged, apiChanged: t.some((x) => API_RE.test(x)) || !!w.apiChanged }).failures);
   } else if (st === "PROVE") { failures.push(...checkProve(me)); const l = loadReceipts(root, id).at(-1), g = gstate(root); if (l?.head_sha && (g.head !== l.head_sha || g.tree !== l.tree_sha)) failures.push({ code: "TREE_CHANGED_SINCE_BUILD", detail: `${l.head_sha.slice(0, 8)}/${(l.tree_sha ?? "").slice(0, 8)} -> ${g.head?.slice(0, 8)}/${g.tree?.slice(0, 8)}`, fix: "re-run WIRE after the tree changes" }); }
-  if ((st === "WIRE" || st === "PROVE") && !unsafe) {
-    const ds = git(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]), dirty = ds.out.filter((e) => !e.slice(3).startsWith(".blueprint/runs/"));
+  if (st === "WIRE" || st === "PROVE") {
+    const ds = git(root, ["status", "--ignore-submodules=all", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]), dirty = ds.out.filter((e) => !e.slice(3).startsWith(".blueprint/runs/"));
     if (!ds.ok && isGit) failures.push({ code: "GIT_DIFF_FAILED", detail: "git status failed", fix: "repair git state; check fails closed" });
     else if (dirty.length) failures.push({ code: `DIRTY_TREE_AT_${st}`, detail: dirty.slice(0, 5).join(","), fix: "commit all code before WIRE so HEAD/tree bind it" });
   }
@@ -119,7 +125,7 @@ export function runAmend(root: string, id: string, to: "PREP" | "WIRE", o: Check
   if (f.length) return { ok: false, failures: f };
   if (STAGES.indexOf(m.stage) < STAGES.indexOf(to)) return { ok: false, failures: [{ code: "AMEND_FORWARD_FORBIDDEN", detail: `${m.stage} -> ${to}`, fix: "amend only rewinds" }] };
   const n = { ...m, stage: to as Stage, metrics: { ...m.metrics, rework_loops: m.metrics.rework_loops + 1 } };
-  saveRun(root, n); sealReceipt(root, n, "AMEND", n.risk_tier, now, key, o.allowUnsignedLocal, gstate(root), to);
+  sealReceipt(root, n, "AMEND", n.risk_tier, now, key, o.allowUnsignedLocal, gstate(root), to); saveRun(root, n);
   return { ok: true, stage: to, failures: [] };
 }
 const esc = (s: unknown): string => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);

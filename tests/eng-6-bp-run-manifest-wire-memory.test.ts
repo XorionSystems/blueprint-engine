@@ -336,7 +336,7 @@ describe("ENG-6 R2 critic fixes", () => {
       expect(() => R.runStart(root, "g", ["src/a.ts"], { id: "n2", receiptKey: "  " })).toThrow("RECEIPT_KEY_MISSING");
       R.runStart(root, "g", ["src/a.ts"], { id: "n1", receiptKey: K });
       expect(codes(R.runCheck(root, "n1", "RESEARCH", { receiptKey: "" }).failures)).toEqual(["RECEIPT_KEY_MISSING"]);
-    } finally { process.env.BP_RECEIPT_KEY = saved; }
+    } finally { if (saved === undefined) delete process.env.BP_RECEIPT_KEY; else process.env.BP_RECEIPT_KEY = saved; }
     R.runStart(root, "Add billing", ["src/api/b.ts"], { id: "h1" });
     expect(R.runCheck(root, "h1", "RESEARCH").ok).toBe(true);
     const m = R.loadRun(root, "h1"); expect(m.base_commit_sha).toBeTruthy();
@@ -397,6 +397,26 @@ describe("ENG-6 R5 critic fixes (ENG-6-f)", () => {
     gx(g, "config", "--local", "filter.hide.clean", "cat");
     expect(codes(R.runCheck(g, "f1", "RESEARCH").failures)).toContain("GIT_UNSAFE_FILTER_CONFIG");
   });
+  test("R6 P1-A: [include] config, info/attributes and info/exclude fail closed before any git diff/status", () => {
+    const g = gitRepo({ "package.json": "{}", "src/a.ts": "export const a = 1;\n" }); R.runStart(g, "Add thing", ["src/a.ts"], { id: "i1" });
+    writeFileSync(join(g, "inc.cfg"), "[filter \"x\"]\n\tclean = cat\n"); gx(g, "config", "--local", "include.path", join(g, "inc.cfg"));
+    expect(codes(R.runCheck(g, "i1", "RESEARCH").failures)).toContain("GIT_UNSAFE_FILTER_CONFIG");
+    gx(g, "config", "--local", "--unset", "include.path");
+    expect(codes(R.runCheck(g, "i1", "RESEARCH").failures)).not.toContain("GIT_UNSAFE_FILTER_CONFIG");
+    for (const f of ["attributes", "exclude"]) {
+      mkdirSync(join(g, ".git/info"), { recursive: true }); writeFileSync(join(g, ".git/info", f), "*.ts -diff\n");
+      expect(codes(R.runCheck(g, "i1", "RESEARCH").failures)).toContain("GIT_UNSAFE_ATTRIBUTES");
+      writeFileSync(join(g, ".git/info", f), "# none\n");
+    }
+  });
+  test("R6 P1-B: R1->R3 escalation caught at WIRE (not only BUILD)", () => {
+    const g = gitRepo({ "package.json": "{}", "src/a.ts": "export const a = 1;\n" }); const id = "w1";
+    R.runStart(g, "Add thing", ["src/a.ts"], { id }); expect(R.runCheck(g, id, "RESEARCH").ok).toBe(true);
+    R.saveRun(g, { ...R.loadRun(g, id), behavioral_examples: ["a->b", "c->d", "e->f"], non_goals: ["n"], kill_criteria: ["k"], worst_downside_ack: "ack", invariants: [{ id: "I1", text: "t", spec_ref: "s", status: "PENDING" as const }] });
+    expect(R.runCheck(g, id, "PREP").ok).toBe(true);
+    mkdirSync(join(g, "migrations")); writeFileSync(join(g, "migrations/001.sql"), "ALTER TABLE t ADD COLUMN y;\n"); gx(g, "add", "-A"); gx(g, "commit", "-qm", "mig");
+    expect(codes(R.runCheck(g, id, "WIRE").failures)).toContain("ESCALATED_REQUIRES_AMEND_PREP");
+  });
   test("P1-2/3: R1->R3 escalation lifecycle via runAmend, dirty tree at WIRE/PROVE", () => {
     const g = gitRepo({ "package.json": "{}", "src/a.ts": "export const a = 1;\n" }); const id = "e1";
     R.runStart(g, "Add thing", ["src/a.ts"], { id }); expect(R.runCheck(g, id, "RESEARCH").ok).toBe(true);
@@ -430,6 +450,6 @@ describe("ENG-6 R5 critic fixes (ENG-6-f)", () => {
       const u = gitRepo({ "package.json": "{}" }); R.runStart(u, "Add thing", ["src/a.ts"], { id: "u2", allowUnsignedLocal: true });
       for (const st of ["RESEARCH", "PREP", "BUILD", "WIRE"]) { if (st === "PREP") R.saveRun(u, { ...R.loadRun(u, "u2") }); expect(R.runCheck(u, "u2", st, { allowUnsignedLocal: true }).ok).toBe(true); }
       expect(R.runCheck(u, "u2", "PROVE", { allowUnsignedLocal: true })).toMatchObject({ ok: true, certified: false, unsigned_local_only: true });
-    } finally { process.env.BP_RECEIPT_KEY = saved; }
+    } finally { if (saved === undefined) delete process.env.BP_RECEIPT_KEY; else process.env.BP_RECEIPT_KEY = saved; }
   });
 });
