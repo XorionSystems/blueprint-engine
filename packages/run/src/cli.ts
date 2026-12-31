@@ -14,18 +14,24 @@ const GIT_ENV = { PATH: process.env.PATH ?? "", LANG: "C", GIT_CONFIG_NOSYSTEM: 
 /** Repo-local filter drivers / info/attributes can run arbitrary commands or hide diffs: fail closed before any diff/status. */
 const gitGuard = (root: string): Failure | null => {
   const top = git(root, ["rev-parse", "--show-toplevel"]); if (!top.ok) return null;
+  try { if (realpathSync(top.out[0]!) !== realpathSync(root)) return { code: "GIT_UNSAFE_FILTER_CONFIG", detail: "toplevel != root", fix: "run from the real repo toplevel" }; } catch { return { code: "GIT_UNSAFE_FILTER_CONFIG", detail: "toplevel unresolved", fix: "run from the real repo toplevel" }; }
   const c = git(root, ["config", "--includes", "--list", "-z"]);
   if (!c.ok) return { code: "GIT_DIFF_FAILED", detail: "git config --list failed", fix: "repair git config; check fails closed" };
-  for (const e of c.raw.split("\0").filter(Boolean)) { const k = e.split("\n")[0]!.toLowerCase(); if (k.startsWith("filter.") || k.startsWith("include.") || k.startsWith("includeif.") || k === "extensions.worktreeconfig") return { code: "GIT_UNSAFE_FILTER_CONFIG", detail: k, fix: "remove repo-local filter.*/include*/worktreeConfig git config" }; }
+  for (const e of c.raw.split("\0").filter(Boolean)) { const k = e.split("\n")[0]!.toLowerCase(); if (k.startsWith("filter.") || k.startsWith("include.") || k.startsWith("includeif.") || k === "extensions.worktreeconfig" || k === "core.worktree") return { code: "GIT_UNSAFE_FILTER_CONFIG", detail: k, fix: "remove repo-local filter.*/include*/worktreeConfig git config" }; }
   for (const name of ["info/attributes", "info/exclude"]) {
     const gp = git(root, ["rev-parse", "--git-path", name]);
-    try { if (gp.ok && gp.out[0] && readFileSync(resolve(root, gp.out[0]), "utf8").split("\n").some((l) => l.trim() && !l.trim().startsWith("#"))) return { code: "GIT_UNSAFE_ATTRIBUTES", detail: `.git/${name}`, fix: `empty .git/${name}` }; } catch { /* absent */ }
+    try { if (gp.ok && gp.out[0] && readFileSync(resolve(root, gp.out[0]), "utf8").split("\n").some((l) => l.trim().length > 0 && !l.startsWith("#"))) return { code: "GIT_UNSAFE_ATTRIBUTES", detail: `.git/${name}`, fix: `empty .git/${name}` }; } catch { /* absent */ }
   }
+  const ls = git(root, ["ls-files", "-v", "-z"]), ig = git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
+  if (!ls.ok || !ig.ok) return { code: "GIT_DIFF_FAILED", detail: "git ls-files failed", fix: "repair git index; check fails closed" };
+  const bad = ls.raw.split("\0").find((e) => e && (e[0] === "S" || (e[0]! >= "a" && e[0]! <= "z")));
+  if (bad) return { code: "GIT_UNSAFE_INDEX_FLAGS", detail: bad.slice(0, 64), fix: "clear skip-worktree/assume-unchanged index flags" };
+  if (ig.out.some((f) => f === ".gitignore" || f.endsWith("/.gitignore"))) return { code: "GIT_UNSAFE_ATTRIBUTES", detail: "untracked .gitignore", fix: "remove or commit untracked .gitignore" };
   return null;
 };
-const DIFF = ["diff", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "-a"];
+const DIFF = ["diff", "--ignore-submodules=dirty", "--no-ext-diff", "--no-textconv", "-a"];
 const git = (root: string, args: string[]) => {
-  const r = spawnSync("git", ["-C", root, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 << 20, env: GIT_ENV });
+  const r = spawnSync("git", ["-C", root, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.attributesFile=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 << 20, timeout: 15_000, env: GIT_ENV });
   return { ok: r.status === 0, raw: r.stdout ?? "", out: (r.stdout ?? "").split(args.includes("-z") ? "\0" : "\n").filter(Boolean) };
 };
 const gstate = (root: string) => { const h = git(root, ["rev-parse", "HEAD"]), t = git(root, ["write-tree"]); return { head: h.ok ? h.out[0] : "", tree: t.ok ? t.out[0] : "" }; };
@@ -105,7 +111,7 @@ export function runCheck(root: string, id: string, stage?: Stage | string, o: Ch
     failures.push(...runWireChecks({ ...w, invariants: m.invariants, rollout_order: m.rollout_order, schemaChanged: t.some((x) => SCHEMA_RE.test(x)) || !!w.schemaChanged, apiChanged: t.some((x) => API_RE.test(x)) || !!w.apiChanged }).failures);
   } else if (st === "PROVE") { failures.push(...checkProve(me)); const l = loadReceipts(root, id).at(-1), g = gstate(root); if (l?.head_sha && (g.head !== l.head_sha || g.tree !== l.tree_sha)) failures.push({ code: "TREE_CHANGED_SINCE_BUILD", detail: `${l.head_sha.slice(0, 8)}/${(l.tree_sha ?? "").slice(0, 8)} -> ${g.head?.slice(0, 8)}/${g.tree?.slice(0, 8)}`, fix: "re-run WIRE after the tree changes" }); }
   if (st === "WIRE" || st === "PROVE") {
-    const ds = git(root, ["status", "--ignore-submodules=all", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]), dirty = ds.out.filter((e) => !e.slice(3).startsWith(".blueprint/runs/"));
+    const ds = git(root, ["status", "--ignore-submodules=dirty", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]), dirty = ds.out.filter((e) => !e.slice(3).startsWith(".blueprint/runs/"));
     if (!ds.ok && isGit) failures.push({ code: "GIT_DIFF_FAILED", detail: "git status failed", fix: "repair git state; check fails closed" });
     else if (dirty.length) failures.push({ code: `DIRTY_TREE_AT_${st}`, detail: dirty.slice(0, 5).join(","), fix: "commit all code before WIRE so HEAD/tree bind it" });
   }
@@ -120,6 +126,7 @@ export function runCheck(root: string, id: string, stage?: Stage | string, o: Ch
 /** Audited rewind to PREP|WIRE: verifies the chain, bumps rework, seals a signed AMEND receipt (INIT + files ratchet stay intact). */
 export function runAmend(root: string, id: string, to: "PREP" | "WIRE", o: CheckOpts = {}): { ok: boolean; stage?: Stage; failures: Failure[] } {
   const key = keyOf(o), m = loadRun(root, id), now = o.now ?? Date.now();
+  const ug = gitGuard(root); if (ug) return { ok: false, failures: [ug] };
   if (to !== "PREP" && to !== "WIRE") return { ok: false, failures: [{ code: "INVALID_STAGE", detail: String(to), fix: "amend --to PREP|WIRE" }] };
   const f = verifyReceipts(m, loadReceipts(root, id), key, o.allowUnsignedLocal);
   if (f.length) return { ok: false, failures: f };

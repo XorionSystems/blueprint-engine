@@ -442,6 +442,20 @@ describe("ENG-6 R5 critic fixes (ENG-6-f)", () => {
     gx(g, "checkout", "--", "src/a.ts");
     expect(R.runCheck(g, id, "PROVE")).toMatchObject({ ok: true, certified: true });
   });
+  test("R7 P1s: core.worktree, index flags, self-hiding untracked .gitignore, gitlink bump", () => {
+    const g = gitRepo({ "package.json": "{}", "src/a.ts": "export const a = 1;\n" }); R.runStart(g, "Add thing", ["src/a.ts"], { id: "r7" });
+    const chk = () => R.runCheck(g, "r7", "RESEARCH").failures;
+    gx(g, "config", "--local", "core.worktree", mkdtempSync(join(tmpdir(), "wt-")));
+    expect(codes(chk())).toContain("GIT_UNSAFE_FILTER_CONFIG"); gx(g, "config", "--local", "--unset", "core.worktree");
+    for (const fl of ["--skip-worktree", "--assume-unchanged"]) {
+      gx(g, "update-index", fl, "src/a.ts"); expect(codes(chk())).toContain("GIT_UNSAFE_INDEX_FLAGS");
+      gx(g, "update-index", fl.replace("--", "--no-"), "src/a.ts"); expect(codes(chk())).not.toContain("GIT_UNSAFE_INDEX_FLAGS");
+    }
+    writeFileSync(join(g, ".gitignore"), "*\n"); expect(codes(chk())).toContain("GIT_UNSAFE_ATTRIBUTES");
+    rmSync(join(g, ".gitignore")); expect(codes(chk())).not.toContain("GIT_UNSAFE_ATTRIBUTES");
+    gx(g, "update-index", "--add", "--cacheinfo", "160000," + "a".repeat(40) + ",db/migrations/pay"); gx(g, "commit", "-qm", "gitlink");
+    const d = R.runCheck(g, "r7", "BUILD").failures; expect(codes(d)).toContain("DELTA_UPDATE_REQUIRED"); expect(JSON.stringify(d)).toContain("db/migrations/pay");
+  });
   test("signed chain cannot be bypassed by allowUnsignedLocal; unsigned local PROVE is uncertified", () => {
     const g = gitRepo({ "package.json": "{}" }); R.runStart(g, "Add thing", ["src/a.ts"], { id: "u1" });
     expect(codes(R.runCheck(g, "u1", "RESEARCH", { receiptKey: "", allowUnsignedLocal: true }).failures)).toContain("MANIFEST_STAGE_TAMPERED");
