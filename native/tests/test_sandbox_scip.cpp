@@ -1,6 +1,7 @@
 // Sandbox + SCIP + ingest unit/sabotage tests. Run: bp-native sandbox-scip-test
 #include <fcntl.h>
 #include <signal.h>
+#include <sqlite3.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -193,12 +194,17 @@ int bp_run_sandbox_scip_tests(std::FILE* out, const char* self_exe) {
   fs::create_directories(tmp / "node_modules/x");
   fs::create_directories(tmp / ".git");
   fs::create_directories(tmp / "native/build");
+  for (const char* d : {".venv", "dist", "data", "src/data"}) fs::create_directories(tmp / d);
   auto wr = [&](const fs::path& p, const char* c) { std::FILE* fp = std::fopen(p.c_str(), "w"); std::fputs(c, fp); std::fclose(fp); };
   wr(tmp / "src/a.ts", "export function alphaWidget() {}\nexport class BetaThing {}\n");
   wr(tmp / "node_modules/x/n.ts", "export function skippedNm() {}\n");
   wr(tmp / ".git/g.ts", "export function skippedGit() {}\n");
   wr(tmp / "native/build/b.ts", "export function skippedBuild() {}\n");
   wr(tmp / ".env", "SECRET=1\n");
+  wr(tmp / ".venv/x.py", "def skippedVenv():\n  pass\n");
+  wr(tmp / "dist/y.js", "export function skippedDist() {}\n");
+  wr(tmp / "data/d.ts", "export function skippedRootData() {}\n");
+  wr(tmp / "src/data/ok.ts", "export function nestedDataKept() {}\n");
   fs::path outside = fs::temp_directory_path() / ("bp-ingest-outside-" + std::to_string(::getpid()));
   fs::create_directories(outside);
   wr(outside / "o.ts", "export function escapedSymlink() {}\n");
@@ -209,11 +215,29 @@ int bp_run_sandbox_scip_tests(std::FILE* out, const char* self_exe) {
   check(st.has_value(), "ingest: store opens");
   if (st) {
     auto r = bp::ingest_directory(*st, tmp.string(), "t");
-    check(r.get("ok") != nullptr && r.get("files")->n == 1 && r.get("symbols")->n == 2, "ingest: only src/a.ts + 2 symbols indexed");
+    check(r.get("ok") != nullptr && r.get("files")->n == 2 && r.get("symbols")->n == 3, "ingest: src/a.ts + src/data/ok.ts (3 symbols) indexed");
+    check(r.get("skipped_ignored_dir")->n == 3, "ingest: .venv, dist, root data/ skipped (skipped_ignored_dir == 3)");
     check(r.get("skipped_symlink")->n >= 2 && r.get("skipped_secret")->n == 1, "ingest: symlinks + .env skipped");
     bp::SearchOpts so;
     auto q = st->search("alphaWidget", so);
     check(q.get("code") == nullptr && q.get("hits") != nullptr && !q.get("hits")->a.empty(), "ingest: FTS5 finds alphaWidget");
+    check(!st->search("nestedDataKept", so).get("hits")->a.empty(), "ingest: src/data/ still indexed");
+    check(st->search("skippedVenv", so).get("hits")->a.empty() && st->search("skippedDist", so).get("hits")->a.empty() && st->search("skippedRootData", so).get("hits")->a.empty(), "ingest: ignored dirs absent from FTS");
+    auto r2 = bp::ingest_directory(*st, tmp.string(), "t");  // same epoch, populated store: FTS dedupe path must still replace, not duplicate
+    auto cnt = [&](const char* sql) { sqlite3_stmt* h = nullptr; long n = -1; if (sqlite3_prepare_v2(st->raw(), sql, -1, &h, nullptr) == SQLITE_OK && sqlite3_step(h) == SQLITE_ROW) n = sqlite3_column_int(h, 0); sqlite3_finalize(h); return n; };
+    check(r2.get("ok") != nullptr && cnt("SELECT count(*) FROM nodes_fts") == cnt("SELECT count(*) FROM nodes") && cnt("SELECT count(*) FROM nodes") == 5, "ingest: re-ingest keeps FTS rows 1:1 with nodes");
+    {  // P1-B/P1-C: orphan FTS rows with empty nodes are cleaned; warm re-ingest of 500 nodes (+1 in-batch duplicate id) stays 1:1
+      auto st2 = bp::NativeGraphStore::open((tmp / "g2.db").string(), err);
+      auto mk = [](int n) {
+        std::string d = "{\"overlay_epoch_uuid\":\"e\",\"logical_seq\":1,\"edges\":[],\"nodes\":[";
+        for (int i = 0; i <= n; ++i)
+          d += (i ? "," : "") + std::string("{\"logical_node_id\":\"n") + std::to_string(i % n) + "\",\"file_path\":\"f.ts\",\"symbol_name\":\"s\",\"kind\":\"function\",\"state\":\"CONFIRMED\",\"verdict\":\"OK\",\"summary_text\":\"q\",\"text_body\":\"q\",\"seq_updated\":1}";
+        return *bp::parse_json(d + "]}");
+      };
+      auto c2 = [&](const char* sql) { sqlite3_stmt* h = nullptr; long n = -1; if (sqlite3_prepare_v2(st2->raw(), sql, -1, &h, nullptr) == SQLITE_OK && sqlite3_step(h) == SQLITE_ROW) n = sqlite3_column_int(h, 0); sqlite3_finalize(h); return n; };
+      check(st2.has_value() && st2->apply_index(mk(3)).empty() && sqlite3_exec(st2->raw(), "DELETE FROM nodes", nullptr, nullptr, nullptr) == SQLITE_OK && st2->apply_index(mk(3)).empty() && c2("SELECT count(*) FROM nodes_fts") == 3, "store: orphan nodes_fts rows cleaned when nodes is empty");
+      check(st2.has_value() && st2->apply_index(mk(500)).empty() && st2->apply_index(mk(500)).empty() && c2("SELECT count(*) FROM nodes_fts") == 500 && c2("SELECT count(*) FROM nodes") == 500, "store: warm 500-node re-ingest (dup id in batch) keeps FTS 1:1");
+    }
     check(st->search("escapedSymlink", so).get("hits")->a.empty() && st->search("skippedNm", so).get("hits")->a.empty(), "ingest: symlink/node_modules content absent");
   }
   std::error_code ec;

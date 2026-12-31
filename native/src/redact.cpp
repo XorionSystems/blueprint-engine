@@ -1,5 +1,6 @@
 #include "bp/redact.hpp"
 
+#include <array>
 #include <cstring>
 #include <functional>
 #include <optional>
@@ -154,7 +155,7 @@ std::optional<Match> m_authorization(sv s, std::size_t i) {
   j = skip_ws(s, j);
   if (j >= s.size() || (s[j] != ':' && s[j] != '=')) return std::nullopt;
   j = skip_ws(s, j + 1);
-  if (j >= s.size()) return std::nullopt;
+    if (j >= s.size()) return std::nullopt;
   if (is_quote(s[j])) return Match{quoted(s, j), hit_text("SECRET"), true};
   for (int scheme = 1; scheme >= 0; --scheme) {
     std::size_t p = j;
@@ -342,32 +343,39 @@ bool clean_call(sv v) {
 std::optional<Match> m_kv(sv s, std::size_t i) {
   std::size_t j = i;
   if (is_quote(s[j])) ++j;
-  // candidate keyword ends in regex priority order
-  std::vector<std::size_t> ends;
-  auto sepkey = [&](sv w, bool allow_sep_in_middle) {
-    (void)allow_sep_in_middle;
+  // candidate keyword ends in regex priority order (at most 11: api/private x2, password, passwd, secret x4, token)
+  {
+    if (j >= s.size()) return std::nullopt;
+    const char c0 = lc(s[j]);
+    if (c0 != 'a' && c0 != 'p' && c0 != 's' && c0 != 't') return std::nullopt;  // first-char gate: no keyword starts elsewhere
+  }
+  std::array<std::size_t, 12> ends{};
+  std::size_t nends = 0;
+  auto sepkey = [&](sv w) {
     if (!at_ci(s, j, w)) return;
     std::size_t p = j + w.size();
-    if (p < s.size() && (s[p] == '_' || s[p] == '-') && at_ci(s, p + 1, "key")) ends.push_back(p + 4);
-    if (at_ci(s, p, "key")) ends.push_back(p + 3);
+    if (p < s.size() && (s[p] == '_' || s[p] == '-') && at_ci(s, p + 1, "key")) ends[nends++] = p + 4;
+    if (at_ci(s, p, "key")) ends[nends++] = p + 3;
   };
-  sepkey("api", true);
-  sepkey("private", true);
-  if (at_ci(s, j, "password")) ends.push_back(j + 8);
-  if (at_ci(s, j, "passwd")) ends.push_back(j + 6);
+  sepkey("api");
+  sepkey("private");
+  if (at_ci(s, j, "password")) ends[nends++] = j + 8;
+  if (at_ci(s, j, "passwd")) ends[nends++] = j + 6;
   if (at_ci(s, j, "secret")) {
     std::size_t p = j + 6;
-    std::vector<std::size_t> acc;
-    if (p < s.size() && (s[p] == '_' || s[p] == '-') && at_ci(s, p + 1, "access")) acc.push_back(p + 7);
-    acc.push_back(p);
-    for (std::size_t a : acc) {
-      if (a < s.size() && (s[a] == '_' || s[a] == '-') && at_ci(s, a + 1, "key")) ends.push_back(a + 4);
-      ends.push_back(a);
+    std::array<std::size_t, 2> acc{};
+    std::size_t nacc = 0;
+    if (p < s.size() && (s[p] == '_' || s[p] == '-') && at_ci(s, p + 1, "access")) acc[nacc++] = p + 7;
+    acc[nacc++] = p;
+    for (std::size_t k = 0; k < nacc; ++k) {
+      const std::size_t a = acc[k];
+      if (a < s.size() && (s[a] == '_' || s[a] == '-') && at_ci(s, a + 1, "key")) ends[nends++] = a + 4;
+      ends[nends++] = a;
     }
   }
-  if (at_ci(s, j, "token")) ends.push_back(j + 5);
-  for (std::size_t e : ends) {
-    std::size_t p = e;
+  if (at_ci(s, j, "token")) ends[nends++] = j + 5;
+  for (std::size_t ei = 0; ei < nends; ++ei) {
+    std::size_t p = ends[ei];
     if (p < s.size() && is_quote(s[p])) ++p;
     if (p < s.size() && s[p] == '?') ++p;
     p = skip_ws(s, p);
@@ -634,12 +642,15 @@ std::size_t last_scrub_steps() { return g_steps; }
 ScrubResult scrub_literal(std::string_view raw, std::size_t max_bytes, bool pii) {
   g_steps = 0;
   ScrubResult res;
-  std::string clipped(raw);
+  std::string trunc;  // only materialised when clipping; otherwise the input is read in place (no full copy)
+  std::string_view clipped = raw;
   if (raw.size() > max_bytes) {
     std::size_t end = max_bytes;
     while (end > 0 && end < raw.size() && (static_cast<unsigned char>(raw[end]) & 0xC0) == 0x80) --end;
     while (end > 0 && !(is_ws(raw[end - 1]) || raw[end - 1] == '"' || raw[end - 1] == '\'' || raw[end - 1] == ',' || raw[end - 1] == ';')) --end;
-    clipped = std::string(raw.substr(0, end)) + "[TRUNCATED]";
+    trunc.reserve(end + 11);
+    trunc.append(raw.substr(0, end)).append("[TRUNCATED]");
+    clipped = trunc;
     res.truncated = true;
   }
   std::string clean = strip_control_and_bidi(clipped);

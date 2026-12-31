@@ -6,6 +6,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace bp {
 namespace {
@@ -213,10 +214,31 @@ std::string NativeGraphStore::apply_index(const JsonValue& doc) {
       return fail(std::string("EPOCH_RESET_FAILED: ") + sqlite3_errmsg(db_));
   }
   Stmt up(db_, "INSERT OR REPLACE INTO nodes VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)");
-  Stmt fdel(db_, "DELETE FROM nodes_fts WHERE logical_node_id=?1");
   Stmt fins(db_, "INSERT INTO nodes_fts(logical_node_id,symbol_name,file_path,summary_text,text_body) VALUES(?1,?2,?3,?4,?5)");
   Stmt eins(db_, "INSERT OR REPLACE INTO edges VALUES(?1,?2,?3,?4)");
-  if (!up.ok() || !fdel.ok() || !fins.ok() || !eins.ok()) return fail("PREPARE_FAILED");
+  if (!up.ok() || !fins.ok() || !eins.ok()) return fail("PREPARE_FAILED");
+  // nodes_fts.logical_node_id is UNINDEXED, so a per-row DELETE is a full FTS scan (O(n^2)). Instead: if nodes_fts already holds rows, drop
+  // every batch id with ONE set-based scan, and insert only the last occurrence of an id repeated inside the batch (FTS stays 1:1).
+  bool had_fts_rows = false;
+  {
+    Stmt any(db_, "SELECT 1 FROM nodes_fts LIMIT 1");
+    if (!any.ok()) return fail("PREPARE_FAILED");
+    Step as = any.next();
+    if (as == Step::Error) return fail(std::string("NODE_PROBE_FAILED: ") + sqlite3_errmsg(db_));
+    had_fts_rows = as == Step::Row;
+  }
+  std::unordered_map<std::string, std::size_t> last_idx;
+  for (std::size_t i = 0; i < nodes->a.size(); ++i) last_idx[str_field(nodes->a[i], "logical_node_id")] = i;
+  if (had_fts_rows) {
+    std::string ids = "[";
+    for (auto& kv : last_idx) { if (ids.size() > 1) ids += ','; ids += json_quote(kv.first); }
+    ids += ']';
+    Stmt fdel(db_, "DELETE FROM nodes_fts WHERE logical_node_id IN (SELECT value FROM json_each(?1))");
+    if (!fdel.ok()) return fail("PREPARE_FAILED");
+    fdel.text(1, ids);
+    if (fdel.step() != SQLITE_DONE) return fail(std::string("FTS_DELETE_FAILED: ") + sqlite3_errmsg(db_));
+  }
+  std::size_t ni = 0;
   for (auto& n : nodes->a) {
     const JsonValue* conf = n.get("is_confirmed");
     const JsonValue* su = n.get("seq_updated");
@@ -227,9 +249,7 @@ std::string NativeGraphStore::apply_index(const JsonValue& doc) {
     up.i64(11, std::int64_t(su->n));
     if (up.step() != SQLITE_DONE) return fail(std::string("NODE_WRITE_FAILED: ") + sqlite3_errmsg(db_));
     up.reset();
-    fdel.text(1, id);
-    if (fdel.step() != SQLITE_DONE) return fail("FTS_DELETE_FAILED");
-    fdel.reset();
+    if (last_idx[id] != ni++) continue;  // superseded by a later duplicate in this batch
     fins.text(1, id); fins.text(2, str_field(n, "symbol_name")); fins.text(3, str_field(n, "file_path"));
     fins.text(4, str_field(n, "summary_text")); fins.text(5, str_field(n, "text_body"));
     if (fins.step() != SQLITE_DONE) return fail("FTS_INSERT_FAILED");

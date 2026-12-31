@@ -7,6 +7,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "bp/canonical.hpp"
 #include "bp/envelope.hpp"
@@ -41,6 +42,29 @@ std::string read_fixture() {
 }
 const char* kGoodEnv =
     R"({"_prefix":{"overlay_cursor":{"overlay_epoch_uuid":"e1","logical_seq":3},"contract_sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000","ir_schema_version":"1.0.0","freshness_state":"FRESH","taint_flags":["TAINT_X"],"non_omittable_risks":["money"],"drift_flags":["assumption:abc"],"omitted_sections_count":0,"retrieval_precedence":"CONFIRMED_FIRST","advisory_headers":[]},"summary":"ok","handles":{"a":"bp://handle/1"}})";
+// Deterministic scrub_literal corpus: digest of every (value, scrubbed, truncated) must stay byte-identical across the clip/m_kv rewrite.
+std::string scrub_corpus_digest() {
+  std::vector<std::string> in;
+  const char* keys[] = {"api_key", "API-KEY", "apikey", "private_key", "PrivateKey", "password", "passwd", "secret", "secret_key", "secret-access-key", "secret_access_key", "token", "Token", "tokens", "apix", "pass", "secrets", "\"token\"", "'password'"};
+  const char* seps[] = {"=", ": ", " = ", "?=", "\"=", ":"};
+  const char* vals[] = {"abcd1234efgh", "\"quoted value 12\"", "string", "foo()", "Promise<void>", "x", "", "Bearer zzzzzzzzzzzz"};
+  for (const char* k : keys) for (const char* sp : seps) for (const char* v : vals) in.push_back(std::string("cfg ") + k + sp + v + " end\n");
+  in.push_back("");
+  in.push_back("\"");
+  in.push_back("a\"");
+  in.push_back("ghp_abcdefghijklmnopqrstuvwxyz0123456789 postgres://user:pw@host/db");
+  const std::string pad(4090, 'x');
+  in.push_back(pad + " token=abcdefghijkl tail");
+  in.push_back(pad + "\xC3\xA9\xC3\xA9 password: hunter2hunter2, more");
+  in.push_back(std::string(4096, 'y') + "\nsecret=abcdefgh");
+  in.push_back(std::string(5000, ' ') + "api_key=abcdefghijkl");
+  std::string d;
+  for (const auto& s : in) {
+    auto r = bp::scrub_literal(s, 4096);
+    d += r.value + "|" + std::to_string(r.scrubbed) + (r.truncated ? "T" : "F") + "\n";
+  }
+  return bp::sha256_hex(d);
+}
 }  // namespace
 
 int bp_run_self_tests(std::FILE* out) {
@@ -128,6 +152,7 @@ int bp_run_self_tests(std::FILE* out) {
   { auto v = bp::parse_json("1" + std::string(100000, '0') + "e-100000", false); check(v && v->n == 1.0, "10..0e-100000 == 1"); }
   check(bp::strip_control_and_bidi("a\x9b" "31m" "b") == "a\xEF\xBF\xBD" "31m" "b", "lone 0x9B -> U+FFFD");
   check(bp::strip_control_and_bidi("\xC0\xAF") == "\xEF\xBF\xBD\xEF\xBF\xBD", "overlong -> U+FFFD");
+  check(scrub_corpus_digest() == "25d32b311a731ba31ebc1ac9e96f708a168a7d218759ddf58a07377a78d8bece", "scrub_literal corpus byte-identical to pre-rewrite golden");
   // profile
   std::string golden = read_fixture();
   check(!golden.empty(), "golden fixture found (repo-relative)");

@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <utility>
@@ -27,7 +29,16 @@ struct Ctx {
   bool truncated = false;
   dev_t root_dev = 0;
   std::set<std::pair<dev_t, ino_t>> seen_dirs;
+  long skipped_ignored_dir = 0;
+  double t_read = 0, t_scrub = 0, t_parse = 0;  // ms, phase timers (emitted only when BP_INGEST_TIMING is set)
 };
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+bool ignored_dir(std::string_view n, std::string_view rel) {
+  for (const char* x : {".mise", ".venv", ".ruff_cache", "dist", "build", "target", ".next", ".turbo", "__pycache__", "coverage", "logs", "log"})
+    if (n == x) return true;
+  return rel == "data";  // root-level data/ only; src/**/data may be source
+}
 constexpr std::size_t kMaxTotalNodes = 50000;  // hard cap on emitted nodes (files + symbols), independent of max_files
 std::string lower(std::string_view v) {
   std::string o(v);
@@ -104,6 +115,7 @@ void emit_edge(Ctx& c, const std::string& f, const std::string& t) {
   c.edges.a.push_back(std::move(o));
 }
 void scan_file(Ctx& c, int dfd, const std::string& name, const std::string& rel) {
+  auto t0 = Clock::now();
   int fd = ::openat(dfd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) { if (errno == ELOOP) ++c.skipped_symlink; return; }
   struct stat sb{};
@@ -121,10 +133,15 @@ void scan_file(Ctx& c, int dfd, const std::string& name, const std::string& rel)
   data.resize(got);
   if (data.find('\0') != std::string::npos || !is_valid_utf8(data)) { ++c.skipped_binary; return; }
   if (c.nodes.a.size() >= kMaxTotalNodes) { c.truncated = true; return; }
+  c.t_read += ms_since(t0);
   ++c.files;
   const std::string fid = "file:" + c.repo + ":" + rel;
   const std::string sha = sha256_hex(data);
-  emit_node(c, fid, rel, rel, "file_module", "File " + rel, scrub_literal(data, 4096).value, sha);
+  t0 = Clock::now();
+  std::string scrubbed = scrub_literal(data, 4096).value;
+  c.t_scrub += ms_since(t0);
+  t0 = Clock::now();
+  emit_node(c, fid, rel, rel, "file_module", "File " + rel, scrubbed, sha);
   int ln = 0;
   int per_file = 0;
   for (std::size_t s = 0; s < data.size() && per_file < 2000;) {
@@ -144,6 +161,7 @@ void scan_file(Ctx& c, int dfd, const std::string& name, const std::string& rel)
     }
     s = e + 1;
   }
+  c.t_parse += ms_since(t0);
 }
 void walk(Ctx& c, int dfd, const std::string& rel, int depth) {  // takes ownership of dfd
   struct stat ds{};
@@ -168,6 +186,7 @@ void walk(Ctx& c, int dfd, const std::string& rel, int depth) {  // takes owners
     if (S_ISLNK(sb.st_mode)) { ++c.skipped_symlink; continue; }
     if (S_ISDIR(sb.st_mode)) {
       if (n == ".git" || n == "node_modules" || secret_dir(n) || r == "native/build" || depth >= c.lim.max_depth) continue;
+      if (ignored_dir(n, r)) { ++c.skipped_ignored_dir; continue; }
       int sub = ::openat(fd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       if (sub >= 0) walk(c, sub, r, depth + 1);
     } else if (S_ISREG(sb.st_mode)) {
@@ -197,14 +216,20 @@ JsonValue ingest_directory(NativeGraphStore& store, const std::string& root, con
   struct stat rs{};
   if (::fstat(rfd, &rs) != 0) { ::close(rfd); return err("ROOT_UNREADABLE", std::strerror(errno)); }
   c.root_dev = rs.st_dev;
+  auto tw = Clock::now();
   walk(c, rfd, "", 0);
+  const double t_walk_total = ms_since(tw);
+  auto tj = Clock::now();
   const std::size_t nn = c.nodes.a.size(), ne = c.edges.a.size();
   auto doc = JsonValue::object();
   doc.set("overlay_epoch_uuid", JsonValue::string("ingest-" + repo_id));
   doc.set("logical_seq", JsonValue::number(1));
   doc.set("nodes", std::move(c.nodes));
   doc.set("edges", std::move(c.edges));
+  const double t_doc = ms_since(tj);
+  auto ta = Clock::now();
   if (std::string e = store.apply_index(doc); !e.empty()) return err("APPLY_FAILED", e);
+  const double t_apply = ms_since(ta);
   auto o = JsonValue::object();
   o.set("ok", JsonValue::boolean(true));
   o.set("files", JsonValue::number(double(c.files)));
@@ -215,7 +240,18 @@ JsonValue ingest_directory(NativeGraphStore& store, const std::string& root, con
   o.set("skipped_large", JsonValue::number(double(c.skipped_large)));
   o.set("skipped_binary", JsonValue::number(double(c.skipped_binary)));
   o.set("skipped_secret", JsonValue::number(double(c.skipped_secret)));
+  o.set("skipped_ignored_dir", JsonValue::number(double(c.skipped_ignored_dir)));
   o.set("truncated", JsonValue::boolean(c.truncated));
+  if (std::getenv("BP_INGEST_TIMING")) {  // phase timings (ms), opt-in so default stats stay stable
+    auto t = JsonValue::object();
+    t.set("walk", JsonValue::number(t_walk_total - c.t_read - c.t_scrub - c.t_parse));
+    t.set("read", JsonValue::number(c.t_read));
+    t.set("scrub", JsonValue::number(c.t_scrub));
+    t.set("parse", JsonValue::number(c.t_parse));
+    t.set("apply_index", JsonValue::number(t_apply));
+    t.set("json_emit", JsonValue::number(t_doc));
+    o.set("timing_ms", std::move(t));
+  }
   return o;
 }
 
