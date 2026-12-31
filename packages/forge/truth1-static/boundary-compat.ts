@@ -27,7 +27,7 @@ function scanMigration(stmts: string[], reads: ConsumerContract["reads"], id: st
     if (/ADD CONSTRAINT .*\b(CHECK|UNIQUE)\b/i.test(s) && !/NOT VALID/i.test(s)) bad ??= `${reader} reads ${id}; unvalidated constraint blocks writers: ${s.slice(0, 80)}`;
     if (/ON (DELETE|UPDATE) CASCADE/i.test(s)) bad ??= `${reader} reads ${id}; FK cascade change: ${s.slice(0, 80)}`;
   }
-  return destroys ? { bad: bad ?? `${reader} reads ${id}; migration destroys live data`, destroys } : { bad, destroys };
+  return { ...(destroys ? { bad: bad ?? `${reader} reads ${id}; migration destroys live data` } : bad ? { bad } : {}), destroys };
 }
 
 function diff(kind: BoundarySpec["kind"], id: string, o: Record<string, Field>, n: Record<string, Field>, c: ConsumerContract, reads: ConsumerContract["reads"], direction: string, checkAdds: boolean, migration?: string[]): CompatResult {
