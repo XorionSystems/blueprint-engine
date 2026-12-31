@@ -63,6 +63,7 @@ describe("Wave 6 Sentinel Mutation Gate — Real Git-Patch Product Code Mutants 
       "05-closure-ignore-dlopen.patch": ["test", "tests/truth1-static.test.ts", "-t", "dlopen fails closed"],
       "06-stats-invert-regression-gate.patch": ["test", "tests/truth3-4-formal-physics.test.ts", "-t", "with matching isolated runner"],
       "07-provenance-ignore-split-root.patch": ["test", "tests/wave6-retrieval-mutation.test.ts", "-t", "S25-10"],
+      "08-scip-clang-plugin-denylist.patch": ["test", "tests/wiring-and-simplification.test.ts", "-t", "stripPch rejects"],
     };
     const uniqueTargets = [...new Set(patchFiles.map((f) => JSON.stringify(targetMap[f])))].map((s) => JSON.parse(s) as string[]);
     const baseTmp = stageTempWorkspace();

@@ -14,7 +14,7 @@ const PATH_VALUE_FLAGS = new Set(["-I", "-isystem", "-iquote", "-idirafter", "-i
 const ORDER_FLAGS = ["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros"];
 const PCH_EXT_RE = /\.(pch|gch)$/i;
 const isPassThruFlag = (a: string) => a === "-Xclang" || a === "-Xpreprocessor";
-const isUnsafePluginSubflag = (s: string) => /^(?:-load|-plugin|-add-plugin|-f(?:pass-)?plugin(?:=|$)|-plugin-arg-|--config(?:=|-|$)|--no-default-config)$/.test(s) || s.startsWith("-plugin-arg-") || s.startsWith("--config-");
+const isUnsafePluginSubflag = (s: string) => /^(?:-load|-plugin|-add-plugin|--no-default-config)$|^-f(?:pass-)?plugin(?:=|$)|^-plugin-arg-|^--config(?:=|-|$)/.test(s);
 const isIncOrImacSubflag = (s: string) => /^--?(?:include-pch|include|imacros)(?:=|$)/.test(s);
 const isUnsafeWpOrWl = (a: string): boolean => {
   if (a.startsWith("-Wp,")) return a.slice(4).split(",").some((t) => isUnsafePluginSubflag(t) || isPassThruFlag(t) || isIncOrImacSubflag(t) || t === "-emit-pch" || t === "-B" || (t.startsWith("-B") && t.length > 2) || t.startsWith("@"));

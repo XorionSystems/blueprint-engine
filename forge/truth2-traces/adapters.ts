@@ -69,7 +69,8 @@ export function ingestStraceLog(service: string, logText: string): RedactionRepo
   const push = (r: ReturnType<typeof sanitizeRawTraceRecord>) => { edges.push(r.edge); dropped += r.droppedFields; scrubbed += r.scrubbed; truncated += r.truncated; };
 
   for (const rawLine of logText.split("\n")) {
-    const line = rawLine.length > MAX_STRACE_LINE ? rawLine.slice(0, MAX_STRACE_LINE) : rawLine;
+    let line = rawLine;
+    if (rawLine.length > MAX_STRACE_LINE) { line = rawLine.slice(0, MAX_STRACE_LINE); truncated++; }
     // Strip optional strace -f / -t / -tt PID & timestamp prefixes (`[pid 123] 12:34:56.789 ...` or `12345 ...`).
     const trimmed = line.trim().replace(/^(?:\[pid\s+\d+\]\s+|\d+\s+)?(?:\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)?/, "");
     if (!trimmed) continue;
@@ -117,7 +118,7 @@ export function ingestExplainPlan(service: string, sqlQuery: string, planText: s
   const hasSeqScan = /\bSeq Scan\b/i.test(planText) || isSqliteFullScan(planText);
   // Find maximum (rows * loops) across ALL plan nodes (never stop at an outer Limit node!).
   let maxRows = 0;
-  const rowRe = /actual time=\d+(?:\.\d+)?\.\.\d+(?:\.\d+)?\s+rows=(\d+)\s+loops=(\d+)/gi;
+  const rowRe = /actual time=\d+(?:\.\d+)?\.\.\d+(?:\.\d+)?\s+rows=(\d+(?:\.\d+)?)\s+loops=(\d+)/gi;
   let rm: RegExpExecArray | null;
   while ((rm = rowRe.exec(planText)) !== null) {
     const total = Number(rm[1]) * Math.max(1, Number(rm[2]));

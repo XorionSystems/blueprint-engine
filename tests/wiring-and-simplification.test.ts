@@ -3,13 +3,13 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ingestExplainPlan, ingestStraceLog } from "../forge/truth2-traces/adapters.ts";
+import { stripPch } from "../forge/truth1-static/scip-clang-adapter.ts";
+import { ingestExplainPlan, ingestSanitizerLog, ingestStraceLog } from "../forge/truth2-traces/adapters.ts";
 import { runBpGateCli } from "../packages/governance/src/bp-gate-cli.ts";
 import { PgFetchTicketLimiter } from "../packages/grounding/src/policy.ts";
 import { PgProvisionalHoldStore } from "../packages/grounding/src/provisional-holds.ts";
 import { PgS2QuarantineStore } from "../packages/grounding/src/s2-exa-broker.ts";
 import { createQueryPlaneServer } from "../packages/query-plane/src/server.ts";
-import { auditNoPublicDatabaseGrants } from "../packages/tenancy/src/db-per-tenant.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const BP_INGEST = join(ROOT, "bin", "bp-ingest");
@@ -133,11 +133,39 @@ describe("Wiring & Simplification Regressions", () => {
       expect(r.output).toContain("INVALID_TRACE_INPUT");
     }
 
-    // 5. ReDoS timing guard: hostile 40KB explain dots & 50K strace port repeats finish linearly (< 100ms)
+    // 5. ReDoS & truncation guards: hostile explain dots, under-cap strace port repeats (direct regex check),
+    // over-cap strace truncation accounting, and 200KB sanitizer stderr all finish linearly (< 200ms)
     const t0 = performance.now();
+    const pg18 = ingestExplainPlan("s", "SELECT 1", "Index Scan (actual time=0.01..0.02 rows=1500.50 loops=1)");
+    expect(pg18.edges[0]?.metadata_shape.plan_rows_bucket).toBe("1k-10k");
     ingestExplainPlan("s", "SELECT 1", `actual time=${".".repeat(40_000)}`);
-    ingestStraceLog("s", `connect(3, {${"sin_port=htons(1)".repeat(50_000)}`);
+    ingestStraceLog("s", `connect(3, {${"sin_port=htons(1)".repeat(220)}`);
+    const truncRep = ingestStraceLog("s", `connect(3, {${"sin_port=htons(1)".repeat(50_000)}`);
+    expect(truncRep.truncated).toBeGreaterThanOrEqual(1);
+    ingestSanitizerLog("s", `AddressSanitizer: ${"a".repeat(200_000)}\nruntime error: ${"b".repeat(50_000)}`);
     expect(performance.now() - t0).toBeLessThan(200);
+  });
+
+  test("stripPch rejects -Wp,-fplugin=, -Wp,-fpass-plugin=, -Wp,--config=, and -Xclang/-Xpreprocessor plugin pairs without dangling flags", () => {
+    const res = stripPch([{
+      directory: "/proj/build",
+      file: "a.cpp",
+      arguments: [
+        "clang++",
+        "-Wp,-fplugin=./evil1.so",
+        "-Wp,-fpass-plugin=./evil2.so",
+        "-Wp,--config=./evil.cfg",
+        "-Xclang", "-fpass-plugin=./evil3.so",
+        "-Xpreprocessor", "-fplugin=./evil4.so",
+        "-std=c++23", "-c", "a.cpp",
+      ],
+    }], { projectRoot: "/proj" });
+    expect(res.report.problems.filter((p) => p.includes("UNSAFE_COMPILER_FLAG")).length).toBe(5);
+    const out = res.entries[0]!.arguments!;
+    expect(out).toEqual(["clang++", "-std=c++23", "-c", "/proj/build/a.cpp"]);
+    for (const forbidden of ["-Wp,", "-Xclang", "-Xpreprocessor", "evil1.so", "evil2.so", "evil3.so", "evil4.so", "evil.cfg"]) {
+      expect(out.join(" ")).not.toContain(forbidden);
+    }
   });
 
   test("bp-gate verify-receipt and check-merge reject unknown, missing, and mismatched flags with exit 2", async () => {
@@ -169,7 +197,6 @@ describe("Wiring & Simplification Regressions", () => {
     } finally {
       if (prev === undefined) delete process.env.BP_PG_POOL_MAX; else process.env.BP_PG_POOL_MAX = prev;
     }
-    expect(typeof auditNoPublicDatabaseGrants).toBe("function");
     expect(existsSync(join(ROOT, "deploy/self-hosted/bp-server.ts"))).toBe(true);
     const srv = createQueryPlaneServer({ retriever: {} as never }, { hostname: "0.0.0.0", port: 0 });
     try {
