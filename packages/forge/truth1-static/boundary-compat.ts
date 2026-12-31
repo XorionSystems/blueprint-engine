@@ -3,34 +3,67 @@ import { createHash } from "node:crypto";
 import { parseBoundaryId } from "../../shared/src/boundary-id.ts";
 
 export interface Semantic { unit?: "cents" | "usd" | "ms" | "s" | "bytes"; tz?: "UTC" | "local"; idempotency_key?: boolean; auth_scope?: string; tenant_isolation?: boolean; ordering?: "monotonic" | "unordered"; side_effect?: "pure" | "read" | "write" | "external_send" | "money" }
-export interface Field { type: string; nullable?: boolean; default?: unknown; enum?: string[]; sem?: Semantic; renamed_from?: string }
-export interface BoundarySpec { id: string; kind: "sql" | "http" | "env" | "event"; fields: Record<string, Field>; migration?: string[] }
+export interface Field {
+  type: string; nullable?: boolean; default?: unknown; enum?: string[]; sem?: Semantic; renamed_from?: string;
+  /** http/openapi: who sends this field. graphql: input = request, output = response. */
+  direction?: "request" | "response"; role?: "input" | "output";
+  required?: boolean;
+  /** protobuf wire tag number. */
+  tag?: number;
+}
+export const BOUNDARY_KINDS = ["sql", "http", "openapi", "protobuf", "graphql", "env", "event", "ext"] as const;
+export type BoundaryKind = (typeof BOUNDARY_KINDS)[number];
+export interface BoundarySpec { id: string; kind: BoundaryKind; fields: Record<string, Field>; migration?: string[] }
 export interface ConsumerContract { reader: string; reads: Record<string, { type?: string; nullable?: boolean; exhaustive_enum?: boolean; dual_read?: string }>; new_reads?: ConsumerContract["reads"] }
-export type CompatCode = "BREAKING" | "SEMANTIC_DRIFT" | "ENV_MISSING" | "BREAKING_CUTOVER" | "UNSAFE_MIGRATION";
+export type CompatCode = "BREAKING" | "SEMANTIC_DRIFT" | "ENV_MISSING" | "BREAKING_CUTOVER" | "UNSAFE_MIGRATION" | "PROTOBUF_TAG_CHANGED";
 export interface CompatResult { ok: boolean; code?: CompatCode; direction: string; witness?: string; warnings: string[]; destroys_live_data: boolean }
 
+// ---- type narrowing / widening ----
 const NARROW: Record<string, string[]> = { bigint: ["int", "integer", "smallint"], int: ["smallint"], integer: ["smallint"], text: ["varchar"], double: ["float", "real"] };
+const SIZED = new Set(["varchar", "char", "numeric", "decimal"]);
 const base = (t: string) => t.toLowerCase().replace(/\(.*$/, "").trim();
-const narrows = (o: string, n: string) => (NARROW[base(o)] ?? []).includes(base(n)) || (base(o) === "varchar" && base(n) === "varchar" && /\(\d+\)/.test(n) && (!/\(\d+\)/.test(o) || +/\((\d+)\)/.exec(n)![1]! < +/\((\d+)\)/.exec(o)![1]!));
+const params = (t: string): number[] | undefined => {
+  const m = /\(([\d,\s]+)\)/.exec(t);
+  return m ? m[1]!.split(",").map((x) => Number(x.trim())) : undefined;
+};
+/** True when going from type `o` to type `n` can lose values (e.g. bigint -> int, varchar(20) -> varchar(10), numeric(10,2) -> numeric(8,2)). */
+const narrows = (o: string, n: string): boolean => {
+  if ((NARROW[base(o)] ?? []).includes(base(n))) return true;
+  if (base(o) !== base(n) || !SIZED.has(base(o))) return false;
+  const np = params(n), op = params(o);
+  if (!np) return false;
+  return !op || np.some((v, i) => v < (op[i] ?? Infinity));
+};
+const hasDefault = (f: Field) => f.default !== undefined && f.default !== null;
+const isRequired = (f: Field) => (f.required ?? !f.nullable) && !hasDefault(f);
+const dirOf = (f: Field | undefined): "request" | "response" | undefined => f?.direction ?? (f?.role === "input" ? "request" : f?.role === "output" ? "response" : undefined);
 const SEM_STRICT: (keyof Semantic)[] = ["idempotency_key", "tenant_isolation"];
 const SEM_ANY: (keyof Semantic)[] = ["unit", "tz", "auth_scope", "ordering", "side_effect"];
 
+// ---- migration scan ----
+const DROP_COLUMN_RE = /\bDROP\s+(?:COLUMN\s+)?(?:IF EXISTS\s+)?(?!(?:CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION|TABLE|SCHEMA|INDEX|VIEW|TRIGGER|COLUMN)\b)([\w.]+)/gi;
 function scanMigration(stmts: string[], reads: ConsumerContract["reads"], id: string, reader: string): { bad?: string; destroys: boolean } {
   let destroys = false, bad: string | undefined;
-  const readTouched = (name: string) => Object.keys(reads).some((r) => name.toLowerCase().split(".").pop() === r.toLowerCase());
-  for (const raw of stmts) {
-    const s = raw.replace(/\s+/g, " ").trim();
-    let m: RegExpExecArray | null;
-    if ((m = /^DROP TABLE (?:IF EXISTS )?(\S+)/i.exec(s))) destroys ||= true;
-    if ((m = /DROP COLUMN (?:IF EXISTS )?(\S+)/i.exec(s)) && readTouched(m[1]!)) destroys = true;
-    if (/^(TRUNCATE|DELETE FROM)\b/i.test(s) && !/WHERE/i.test(s)) destroys = true;
-    if (/ADD CONSTRAINT .*\b(CHECK|UNIQUE)\b/i.test(s) && !/NOT VALID/i.test(s)) bad ??= `${reader} reads ${id}; unvalidated constraint blocks writers: ${s.slice(0, 80)}`;
+  const readsColumn = (name: string) => Object.keys(reads).some((r) => r.toLowerCase() === name.toLowerCase());
+  for (const raw of stmts) for (const part of raw.split(";")) {
+    const s = part.replace(/["`]/g, "").replace(/\s+/g, " ").trim();
+    if (!s) continue;
+    // Dropping/truncating live data blocks rollback regardless of who reads it.
+    if (/^(DROP (TABLE|SCHEMA)\b|TRUNCATE\b|DELETE FROM\b)/i.test(s)) destroys = true;
+    if (/^ALTER TABLE\b/i.test(s)) for (const m of s.matchAll(DROP_COLUMN_RE)) {
+      destroys = true;
+      const col = m[1]!.split(".").pop()!;
+      if (readsColumn(col)) bad ??= `${reader} reads ${id}.${col}; migration drops it: ${s.slice(0, 80)}`;
+    }
+    if (/\bADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|UNIQUE)\b/i.test(s) && !/NOT VALID/i.test(s)) bad ??= `${reader} reads ${id}; unvalidated constraint blocks writers: ${s.slice(0, 80)}`;
     if (/ON (DELETE|UPDATE) CASCADE/i.test(s)) bad ??= `${reader} reads ${id}; FK cascade change: ${s.slice(0, 80)}`;
   }
-  return { ...(destroys ? { bad: bad ?? `${reader} reads ${id}; migration destroys live data` } : bad ? { bad } : {}), destroys };
+  bad ??= destroys ? `${reader} reads ${id}; migration destroys live data` : undefined;
+  return { ...(bad ? { bad } : {}), destroys };
 }
 
-function diff(kind: BoundarySpec["kind"], id: string, o: Record<string, Field>, n: Record<string, Field>, c: ConsumerContract, reads: ConsumerContract["reads"], direction: string, checkAdds: boolean, migration?: string[]): CompatResult {
+// ---- field diff ----
+function diff(kind: BoundaryKind, id: string, o: Record<string, Field>, n: Record<string, Field>, c: ConsumerContract, reads: ConsumerContract["reads"], direction: string, checkAdds: boolean, migration?: string[]): CompatResult {
   const res: CompatResult = { ok: true, direction, warnings: [], destroys_live_data: false };
   const fail = (code: CompatCode, witness: string) => { if (res.ok) { res.ok = false; res.code = code; res.witness = witness; } };
   const rd = (name: string) => `${c.reader} reads ${id}.${name} as ${o[name]?.type ?? reads[name]?.type ?? "?"}${o[name]?.nullable ? "|null" : ""}`;
@@ -43,14 +76,35 @@ function diff(kind: BoundarySpec["kind"], id: string, o: Record<string, Field>, 
     }
     return res;
   }
-  if (migration) { const mg = scanMigration(migration, reads, id, c.reader); res.destroys_live_data = mg.destroys; if (mg.bad) fail("UNSAFE_MIGRATION", mg.bad); }
+  if (migration) {
+    const mg = scanMigration(migration, reads, id, c.reader);
+    res.destroys_live_data = mg.destroys;
+    if (mg.bad) fail("UNSAFE_MIGRATION", mg.bad);
+  }
+  if (kind === "protobuf") {
+    const oldByTag = new Map<number, string>();
+    for (const [name, f] of Object.entries(o)) if (f.tag !== undefined) oldByTag.set(f.tag, name);
+    for (const [name, nf] of Object.entries(n)) {
+      if (nf.tag === undefined) continue;
+      const prior = o[name];
+      if (prior?.tag !== undefined && prior.tag !== nf.tag) fail("PROTOBUF_TAG_CHANGED", `${id}.${name} wire tag ${prior.tag} -> ${nf.tag}`);
+      const holder = oldByTag.get(nf.tag);
+      if (holder !== undefined && holder !== name) fail("PROTOBUF_TAG_CHANGED", `${id} tag ${nf.tag} reused by ${name} (was ${holder})`);
+    }
+  }
   for (const [name, of] of Object.entries(o)) {
     const nf = n[name];
-    if (!nf) { if (reads[name]) { fail("BREAKING", `${rd(name)}; field removed/renamed`); if (kind === "sql") res.destroys_live_data = true; } continue; }
-    if (!reads[name] && !of.sem) continue;
-    if (base(of.type) !== base(nf.type) || narrows(of.type, nf.type)) fail("BREAKING", `${rd(name)}; type ${of.type} -> ${nf.type}`);
-    else if (!!nf.nullable && !of.nullable && !reads[name]?.nullable) fail("BREAKING", `${rd(name)}; migration drops NOT NULL (now nullable)`);
-    else if (!nf.nullable && of.nullable && nf.default === undefined && kind === "sql" && checkAdds) fail("BREAKING", `${rd(name)}; NULL -> NOT NULL without default`);
+    if (!nf) {
+      if (kind === "sql") res.destroys_live_data = true;
+      if (reads[name]) fail("BREAKING", `${rd(name)}; field removed/renamed`);
+      continue;
+    }
+    const dir = dirOf(nf) ?? dirOf(of);
+    if (!reads[name] && !of.sem && dir !== "request") continue;
+    if (narrows(of.type, nf.type) || (base(of.type) !== base(nf.type) && !narrows(nf.type, of.type))) fail("BREAKING", `${rd(name)}; type ${of.type} -> ${nf.type}`);
+    else if (dir !== "request" && !!nf.nullable && !of.nullable && !reads[name]?.nullable) fail("BREAKING", `${rd(name)}; migration drops NOT NULL (now nullable)`);
+    else if (!nf.nullable && of.nullable && dir === "request") fail("BREAKING", `${c.reader} writes ${id}.${name}; optional request field is now required`);
+    else if (!nf.nullable && of.nullable && !hasDefault(nf) && kind === "sql" && checkAdds) fail("BREAKING", `${rd(name)}; NULL -> NOT NULL without default`);
     if (of.enum && nf.enum) {
       const gone = of.enum.filter((v) => !nf.enum!.includes(v)), added = nf.enum.filter((v) => !of.enum!.includes(v));
       if (gone.length) fail("BREAKING", `${rd(name)}; enum value ${gone[0]} removed`);
@@ -59,7 +113,13 @@ function diff(kind: BoundarySpec["kind"], id: string, o: Record<string, Field>, 
     for (const k of SEM_ANY) if (of.sem?.[k] !== undefined && of.sem[k] !== nf.sem?.[k]) fail("SEMANTIC_DRIFT", `${rd(name)}; ${k} ${of.sem[k]} -> ${nf.sem?.[k] ?? "unset"} (same structural type)`);
     for (const k of SEM_STRICT) if (of.sem?.[k] === true && nf.sem?.[k] !== true) fail("SEMANTIC_DRIFT", `${rd(name)}; ${k} dropped (same structural type)`);
   }
-  if (checkAdds) for (const [name, nf] of Object.entries(n)) if (!o[name] && !nf.nullable && nf.default === undefined && (kind === "http" || kind === "sql") && !reads[name]) fail("BREAKING", `${c.reader} writes ${id}; new required field ${name} without default`);
+  const addable = kind === "http" || kind === "openapi" || kind === "graphql" || kind === "sql";
+  if (checkAdds && addable) for (const [name, nf] of Object.entries(n)) {
+    if (o[name] || !isRequired(nf)) continue;
+    const dir = dirOf(nf);
+    if (dir === "response") continue; // new response fields are backward-compatible
+    if (dir === "request" || !reads[name]) fail("BREAKING", `${c.reader} writes ${id}; new required field ${name} without default`);
+  }
   return res;
 }
 
@@ -87,37 +147,93 @@ export const detectSemanticPrDrift = (diffText: string): string[] => SEM_HAZARDS
 
 // ---- Step 3: live deploy pointers (overlay nodes, zero new SQL tables) + 4-pair choreography ----
 export interface DeployPointer { git_commit_sha: string; boundary_contract_shas: string[]; overlay_seq: number }
-export const deployPointerId = (env: string, service: string) => `deploy:${env}:${service}`;
+const HEX64 = /^[0-9a-f]{64}$/, COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+export const deployPointerId = (envName: string, service: string) => `deploy:${encodeURIComponent(envName)}:${encodeURIComponent(service)}`;
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-export function makeDeployPointerNode(env: string, service: string, p: Omit<DeployPointer, "overlay_seq">) {
-  const shas = [...p.boundary_contract_shas].sort(), h = sha(`${p.git_commit_sha}\n${shas.join("\n")}`);
-  return { logical_node_id: deployPointerId(env, service), repo_id: service, git_commit_sha: p.git_commit_sha, dep_closure_sha: h, ir_schema_version: "deploy-pointer/1", canonical_sha256: h, is_confirmed: true, source_time: new Date(0).toISOString(), deps: [] as { to_node_id: string; precision: "EXACT" }[], closure_complete: true, drift_flags: shas.map((s) => `bcsha:${s}`) };
+export function makeDeployPointerNode(envName: string, service: string, p: Omit<DeployPointer, "overlay_seq">) {
+  if (!envName || !service) throw new Error("deploy pointer requires an environment name and service");
+  if (!COMMIT_SHA.test(p.git_commit_sha)) throw new Error("git_commit_sha must be 40 or 64 lowercase hex");
+  if (!p.boundary_contract_shas.every((x) => HEX64.test(x))) throw new Error("boundary_contract_shas must be 64 lowercase hex");
+  const shas = [...p.boundary_contract_shas].sort();
+  const h = sha(JSON.stringify([envName, service, p.git_commit_sha, shas]));
+  return {
+    logical_node_id: deployPointerId(envName, service), repo_id: service, git_commit_sha: p.git_commit_sha, dep_closure_sha: h,
+    ir_schema_version: "deploy-pointer/1", canonical_sha256: h, is_confirmed: true, source_time: new Date(0).toISOString(),
+    deps: [] as { to_node_id: string; precision: "EXACT" }[], closure_complete: true, drift_flags: shas.map((s) => `bcsha:${s}`),
+  };
 }
-export async function upsertDeployPointer(store: { ingestNode(input: ReturnType<typeof makeDeployPointerNode>, actorId: string): Promise<{ overlay_seq: number }> }, env: string, service: string, p: Omit<DeployPointer, "overlay_seq">, actor = "bp-gate"): Promise<DeployPointer> {
-  const n = await store.ingestNode(makeDeployPointerNode(env, service, p), actor);
+export async function upsertDeployPointer(store: { ingestNode(input: ReturnType<typeof makeDeployPointerNode>, actorId: string): Promise<{ overlay_seq: number }> }, envName: string, service: string, p: Omit<DeployPointer, "overlay_seq">, actor = "bp-gate"): Promise<DeployPointer> {
+  const n = await store.ingestNode(makeDeployPointerNode(envName, service, p), actor);
   return { ...p, boundary_contract_shas: [...p.boundary_contract_shas].sort(), overlay_seq: n.overlay_seq };
 }
 export const readDeployPointer = (n: { git_commit_sha: string; drift_flags?: string[]; overlay_seq: number }): DeployPointer => ({ git_commit_sha: n.git_commit_sha, boundary_contract_shas: (n.drift_flags ?? []).filter((f) => f.startsWith("bcsha:")).map((f) => f.slice(6)), overlay_seq: n.overlay_seq });
 
-export type RolloutVerdict = "SAFE_ANY_ORDER" | "DEPLOY_APP_FIRST_THEN_MIGRATE" | "MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP" | "EXPAND_CONTRACT_REQUIRED" | "ROLLBACK_UNSAFE" | "DEPLOY_CONSUMER_FIRST" | "DEPLOY_PRODUCER_FIRST";
+export type RolloutVerdict = "SAFE_ANY_ORDER" | "DEPLOY_APP_FIRST_THEN_MIGRATE" | "MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP" | "EXPAND_CONTRACT_REQUIRED" | "ROLLBACK_UNSAFE" | "DEPLOY_CONSUMER_FIRST" | "DEPLOY_PRODUCER_FIRST" | "UNKNOWN";
+/** Verdicts a CI gate may pass (exit 0). Everything else (incl. UNKNOWN) fails closed. */
+export const PASSING_ROLLOUT_VERDICTS: ReadonlySet<RolloutVerdict> = new Set<RolloutVerdict>(["SAFE_ANY_ORDER", "DEPLOY_APP_FIRST_THEN_MIGRATE", "MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP", "DEPLOY_CONSUMER_FIRST", "DEPLOY_PRODUCER_FIRST"]);
 export const PAIRS = ["pNew_cLive", "pLive_cNew", "dbNew_appLive", "dbLive_appNew"] as const;
 export type RolloutInput = Partial<Record<(typeof PAIRS)[number], CompatResult>>;
 export interface RolloutResult { verdict: RolloutVerdict; pNew_cLive: boolean; pLive_cNew: boolean; dbNew_appLive: boolean; dbLive_appNew: boolean; witnesses: string[] }
+const unknownRollout = (witness: string): RolloutResult => ({ verdict: "UNKNOWN", pNew_cLive: false, pLive_cNew: false, dbNew_appLive: false, dbLive_appNew: false, witnesses: [witness] });
+
 export function evaluateRolloutChoreography(i: RolloutInput): RolloutResult {
+  if (!PAIRS.some((k) => i[k])) return unknownRollout("no rollout pairs evaluated");
   const ok = (k: (typeof PAIRS)[number]) => i[k]?.ok !== false;
   const [p1, p2, d3, d4] = PAIRS.map(ok) as [boolean, boolean, boolean, boolean];
-  const destroys = i.dbNew_appLive?.destroys_live_data === true;
-  const verdict: RolloutVerdict = destroys ? "ROLLBACK_UNSAFE" : !d3 && !d4 ? "EXPAND_CONTRACT_REQUIRED" : !d3 ? "DEPLOY_APP_FIRST_THEN_MIGRATE" : !d4 ? "MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP"
-    : !p1 && !p2 ? "EXPAND_CONTRACT_REQUIRED" : !p1 ? "DEPLOY_CONSUMER_FIRST" : !p2 ? "DEPLOY_PRODUCER_FIRST" : "SAFE_ANY_ORDER";
+  const destroys = PAIRS.some((k) => i[k]?.destroys_live_data === true);
+  // Deploy order cannot fix a table-locking or validation-failing migration.
+  const unsafeMigration = PAIRS.some((k) => i[k]?.ok === false && i[k]?.code === "UNSAFE_MIGRATION");
+  const dbFails = !d3 || !d4, serviceFails = !p1 || !p2;
+  let verdict: RolloutVerdict;
+  if (destroys) verdict = "ROLLBACK_UNSAFE";
+  else if (unsafeMigration || (!d3 && !d4) || (!p1 && !p2) || (dbFails && serviceFails)) verdict = "EXPAND_CONTRACT_REQUIRED";
+  else if (!d3) verdict = "DEPLOY_APP_FIRST_THEN_MIGRATE";
+  else if (!d4) verdict = "MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP";
+  else if (!p1) verdict = "DEPLOY_CONSUMER_FIRST";
+  else if (!p2) verdict = "DEPLOY_PRODUCER_FIRST";
+  else verdict = "SAFE_ANY_ORDER";
   return { verdict, pNew_cLive: p1, pLive_cNew: p2, dbNew_appLive: d3, dbLive_appNew: d4, witnesses: PAIRS.flatMap((k) => (i[k]?.witness ? [`${k}: ${i[k]!.witness}`] : [])) };
 }
 
+// ---- MCP output: strict UTF-8 byte cap ----
+export const MCP_MAX_BYTES = 2048;
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+export const cleanMcpText = (s: string, maxChars: number) => Array.from(s.replace(UNSAFE_TEXT, " ")).slice(0, maxChars).join("");
+/** Shrinks witness length, then item count, until JSON.stringify(result) fits MCP_MAX_BYTES UTF-8 bytes. */
+export function fitMcpBytes<T extends object>(build: (maxChars: number, maxItems: number) => T, maxItems: number): T {
+  for (let items = maxItems; items >= 0; items--) for (let chars = 200; chars >= 0; chars -= 20) {
+    const sc = build(chars, items);
+    if (Buffer.byteLength(JSON.stringify(sc), "utf8") <= MCP_MAX_BYTES) return sc;
+  }
+  return build(0, 0);
+}
 export const CHECK_ROLLOUT_OUTPUT_SCHEMA = { type: "object", required: ["_prefix", "verdict"], properties: { _prefix: { type: "string" }, verdict: { type: "string" }, pNew_cLive: { type: "boolean" }, pLive_cNew: { type: "boolean" }, dbNew_appLive: { type: "boolean" }, dbLive_appNew: { type: "boolean" }, witnesses: { type: "array", items: { type: "string" } } } } as const;
-/** MCP `bp_check_rollout` result: <2 KB, `_prefix` first. */
+/** MCP `bp_check_rollout` result: <=2048 UTF-8 bytes, `_prefix` first. */
 export function formatCheckRolloutMcpResult(r: RolloutResult) {
-  const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/g, " ").slice(0, 200);
-  const structuredContent = { _prefix: `bp_check_rollout ${r.verdict}`, verdict: r.verdict, pNew_cLive: r.pNew_cLive, pLive_cNew: r.pLive_cNew, dbNew_appLive: r.dbNew_appLive, dbLive_appNew: r.dbLive_appNew, witnesses: r.witnesses.slice(0, 4).map(clean) };
+  const structuredContent = fitMcpBytes((chars, items) => ({
+    _prefix: `bp_check_rollout ${r.verdict}`, verdict: r.verdict, pNew_cLive: r.pNew_cLive, pLive_cNew: r.pLive_cNew, dbNew_appLive: r.dbNew_appLive, dbLive_appNew: r.dbLive_appNew,
+    witnesses: r.witnesses.slice(0, items).map((w) => cleanMcpText(w, chars)),
+  }), 4);
   return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], structuredContent };
 }
+
 export type RolloutSpecs = Partial<Record<(typeof PAIRS)[number], { old: BoundarySpec; new: BoundarySpec; consumer: ConsumerContract }>>;
-export const rolloutFromSpecs = (s: RolloutSpecs): RolloutResult => evaluateRolloutChoreography(Object.fromEntries(Object.entries(s).map(([k, v]) => [k, isCompatible(v.old, v.new, v.consumer)])));
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const isSpec = (v: unknown): v is BoundarySpec => isObj(v) && typeof v.id === "string" && isObj(v.fields) && (BOUNDARY_KINDS as readonly unknown[]).includes(v.kind);
+const isConsumer = (v: unknown): v is ConsumerContract => isObj(v) && typeof v.reader === "string" && isObj(v.reads);
+/** Fails closed (verdict UNKNOWN) on non-objects, empty input, unknown pair keys, unknown kinds or malformed specs. */
+export function rolloutFromSpecs(s: unknown): RolloutResult {
+  if (!isObj(s)) return unknownRollout("rollout specs must be a JSON object");
+  const keys = Object.keys(s);
+  if (!keys.length) return unknownRollout("rollout specs are empty");
+  const stray = keys.find((k) => !(PAIRS as readonly string[]).includes(k));
+  if (stray !== undefined) return unknownRollout(`unknown rollout pair: ${stray.slice(0, 40)}`);
+  const results: RolloutInput = {};
+  for (const k of PAIRS) {
+    const v = s[k];
+    if (v === undefined) continue;
+    if (!isObj(v) || !isSpec(v.old) || !isSpec(v.new) || !isConsumer(v.consumer)) return unknownRollout(`malformed or unknown-kind spec for ${k}`);
+    results[k] = isCompatible(v.old, v.new, v.consumer);
+  }
+  return evaluateRolloutChoreography(results);
+}

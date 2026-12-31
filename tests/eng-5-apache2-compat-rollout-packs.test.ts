@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { checkExternalApiDrift, detectSemanticPrDrift, evaluateRolloutChoreography, formatCheckRolloutMcpResult, isCompatible, makeDeployPointerNode, readDeployPointer, rolloutFromSpecs, upsertDeployPointer, type BoundarySpec, type CompatResult, type ConsumerContract, type Field } from "../packages/forge/truth1-static/boundary-compat.ts";
+import { checkExternalApiDrift, deployPointerId, detectSemanticPrDrift, evaluateRolloutChoreography, formatCheckRolloutMcpResult, isCompatible, makeDeployPointerNode, readDeployPointer, rolloutFromSpecs, upsertDeployPointer, type BoundarySpec, type CompatResult, type ConsumerContract, type Field } from "../packages/forge/truth1-static/boundary-compat.ts";
 import { graduateBugfixContract, inferShadowContracts } from "../packages/ingest/src/shadow-contracts.ts";
 import { evaluateContractPacks, formatCheckPacksMcpResult, formatPrContractDiff, listContractPacks, selectSpeedGear } from "../packages/governance/src/contract-packs.ts";
 import { runBpGateCli } from "../packages/governance/src/bp-gate-cli.ts";
@@ -17,6 +17,7 @@ describe("license", () => {
     expect(readFileSync("LICENSE", "utf8")).toContain("Copyright 2026 Carter Schaefer / Xorion Systems LLC");
     expect(readFileSync("README.md", "utf8")).toContain("Apache-2.0");
     expect(readFileSync("README.md", "utf8")).not.toContain("AGPL");
+    expect(readFileSync("README.md", "utf8")).not.toContain("non-copyleft");
   });
 });
 
@@ -108,10 +109,12 @@ describe("External API drift radar", () => {
   });
 });
 
+const C1 = "c".repeat(40), A = "a".repeat(64), B = "b".repeat(64);
 describe("rollout choreography", () => {
   const v = (i: Parameters<typeof evaluateRolloutChoreography>[0]) => evaluateRolloutChoreography(i).verdict;
   test("all verdicts", () => {
-    expect(v({})).toBe("SAFE_ANY_ORDER");
+    expect(v({})).toBe("UNKNOWN");
+    expect(v({ pNew_cLive: ok(), dbNew_appLive: ok() })).toBe("SAFE_ANY_ORDER");
     expect(v({ dbNew_appLive: bad() })).toBe("DEPLOY_APP_FIRST_THEN_MIGRATE");
     expect(v({ dbLive_appNew: bad() })).toBe("MIGRATE_EXPAND_FIRST_THEN_DEPLOY_APP");
     expect(v({ dbNew_appLive: bad(), dbLive_appNew: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
@@ -121,19 +124,47 @@ describe("rollout choreography", () => {
     expect(v({ pLive_cNew: bad() })).toBe("DEPLOY_PRODUCER_FIRST");
     expect(v({ pNew_cLive: bad(), pLive_cNew: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
   });
+  test("P1-1/3/4: destroys on ANY pair, service conflicts, unsafe migrations never exit 0", () => {
+    expect(v({ dbLive_appNew: bad(true) })).toBe("ROLLBACK_UNSAFE");
+    expect(v({ pNew_cLive: bad(true) })).toBe("ROLLBACK_UNSAFE");
+    expect(v({ dbNew_appLive: bad(), pNew_cLive: bad(), pLive_cNew: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
+    expect(v({ dbNew_appLive: bad(), pNew_cLive: bad() })).toBe("EXPAND_CONTRACT_REQUIRED");
+    const unsafe: CompatResult = { ...bad(), code: "UNSAFE_MIGRATION" };
+    expect(v({ dbNew_appLive: unsafe })).toBe("EXPAND_CONTRACT_REQUIRED");
+  });
+  test("P1-5: empty / typo / unknown kind fail closed", async () => {
+    expect(rolloutFromSpecs({}).verdict).toBe("UNKNOWN");
+    expect(rolloutFromSpecs([]).verdict).toBe("UNKNOWN");
+    const pair = { old: spec("sql", {}), new: spec("sql", {}), consumer: reader({}) };
+    expect(rolloutFromSpecs({ dbNew_appLlive: pair }).verdict).toBe("UNKNOWN");
+    expect(rolloutFromSpecs({ dbNew_appLive: { ...pair, new: { ...pair.new, kind: "nope" } } }).verdict).toBe("UNKNOWN");
+    expect(rolloutFromSpecs({ dbNew_appLive: pair }).verdict).toBe("SAFE_ANY_ORDER");
+    const path = `/tmp/eng5-typo-${process.pid}.json`;
+    await Bun.write(path, JSON.stringify({ dbNew_appLlive: pair }));
+    expect((await runBpGateCli(["check-rollout", "--input", path])).exitCode).toBe(1);
+  });
+  test("P1-1: destroys_live_data via dbLive_appNew and pNew_cLive specs", () => {
+    const o = spec("sql", { s: { type: "text" } }), n = spec("sql", {});
+    expect(rolloutFromSpecs({ dbLive_appNew: { old: o, new: n, consumer: reader({ s: {} }) } }).verdict).toBe("ROLLBACK_UNSAFE");
+    expect(rolloutFromSpecs({ pNew_cLive: { old: o, new: n, consumer: reader({}) } }).verdict).toBe("ROLLBACK_UNSAFE");
+  });
   test("pointer round-trip via duck-typed store, zero tables", async () => {
     const seen: any[] = [];
     const store = { async ingestNode(n: any) { seen.push(n); return { ...n, overlay_seq: 7 }; } };
-    const p = await upsertDeployPointer(store, "prod", "api", { git_commit_sha: "abc", boundary_contract_shas: ["b", "a"] });
+    const p = await upsertDeployPointer(store, "prod", "api", { git_commit_sha: C1, boundary_contract_shas: [B, A] });
     expect(seen[0].logical_node_id).toBe("deploy:prod:api");
     expect(p.overlay_seq).toBe(7);
-    expect(readDeployPointer({ ...makeDeployPointerNode("prod", "api", p), overlay_seq: 7 })).toEqual({ git_commit_sha: "abc", boundary_contract_shas: ["a", "b"], overlay_seq: 7 });
+    expect(readDeployPointer({ ...makeDeployPointerNode("prod", "api", p), overlay_seq: 7 })).toEqual({ git_commit_sha: C1, boundary_contract_shas: [A, B], overlay_seq: 7 });
+    expect(deployPointerId("prod:api", "x")).not.toBe(deployPointerId("prod", "api:x"));
+    expect(() => makeDeployPointerNode("prod", "api", { git_commit_sha: "abc", boundary_contract_shas: [] })).toThrow();
   });
   test("MCP result <2KB, _prefix first, 4 booleans", () => {
     const r = evaluateRolloutChoreography({ dbNew_appLive: { ...bad(true), witness: "x".repeat(900) } });
     const m = formatCheckRolloutMcpResult({ ...r, witnesses: Array(10).fill("y".repeat(900)) });
     expect(Object.keys(m.structuredContent)[0]).toBe("_prefix");
-    expect(m.content[0]!.text.length).toBeLessThan(2048);
+    expect(Buffer.byteLength(m.content[0]!.text, "utf8")).toBeLessThanOrEqual(2048);
+    const cjk = formatCheckRolloutMcpResult({ ...r, witnesses: Array(4).fill("漢".repeat(200)) });
+    expect(Buffer.byteLength(cjk.content[0]!.text, "utf8")).toBeLessThanOrEqual(2048);
     expect(m.structuredContent.verdict).toBe("ROLLBACK_UNSAFE");
     expect(typeof m.structuredContent.dbLive_appNew).toBe("boolean");
   });
@@ -144,8 +175,43 @@ describe("rollout choreography", () => {
     const r = await runBpGateCli(["check-rollout", "--input", path]);
     expect(r.exitCode).toBe(1);
     expect(r.output).toContain("ROLLBACK_UNSAFE");
-    expect(rolloutFromSpecs({}).verdict).toBe("SAFE_ANY_ORDER");
     expect((await runBpGateCli(["check-rollout"])).exitCode).toBe(2);
+  });
+});
+
+describe("P1-2 migration scan + P1-6 variance", () => {
+  const o = spec("sql", { status: { type: "text", nullable: true } });
+  const run = (m: string[], reads: ConsumerContract["reads"] = {}) => isCompatible(o, spec("sql", o.fields, m), reader(reads));
+  test("destructive forms are caught regardless of consumers", () => {
+    const stmts = ["ALTER TABLE t DROP COLUMN status;", 'ALTER TABLE t DROP COLUMN "status"', "ALTER TABLE t DROP status", "ALTER TABLE t DROP COLUMN a, DROP COLUMN b", "DROP SCHEMA s CASCADE", "TRUNCATE TABLE t", "DROP TABLE IF EXISTS t;", "DELETE FROM t"];
+    for (const m of stmts) expect(run([m]).destroys_live_data).toBe(true);
+    expect(run(["ALTER TABLE t DROP COLUMN x, DROP COLUMN status;"], { status: {} }).code).toBe("UNSAFE_MIGRATION");
+    expect(run(["ALTER TABLE t DROP CONSTRAINT c"]).destroys_live_data).toBe(false);
+    expect(isCompatible(o, spec("sql", {}), reader({})).destroys_live_data).toBe(true);
+  });
+  test("numeric narrowing, null default, safe widening", () => {
+    const t = (a: string, b: string) => isCompatible(spec("sql", { n: { type: a } }), spec("sql", { n: { type: b } }), reader({ n: {} }));
+    expect(t("numeric(10,2)", "numeric(8,2)").ok).toBe(false);
+    expect(t("numeric(10,2)", "numeric(12,2)").ok).toBe(true);
+    expect(t("int", "bigint").ok).toBe(true);
+    const nn = isCompatible(spec("sql", { n: { type: "text", nullable: true } }), spec("sql", { n: { type: "text", default: null } }), reader({ n: { nullable: true } }));
+    expect(nn.ok).toBe(false);
+  });
+  test("HTTP request/response variance", () => {
+    const f = (direction: "request" | "response", nullable: boolean, extra: Record<string, Field> = {}) => spec("http", { q: { type: "string", nullable, direction }, ...extra });
+    expect(isCompatible(f("request", true), f("request", false), reader({})).ok).toBe(false);
+    expect(isCompatible(f("request", true), f("request", true, { r: { type: "string", nullable: false, direction: "request" } }), reader({})).ok).toBe(false);
+    expect(isCompatible(f("response", false), f("response", false, { r: { type: "string", nullable: false, direction: "response" } }), reader({})).ok).toBe(true);
+    expect(isCompatible(f("response", false), f("response", true), reader({ q: {} })).ok).toBe(false);
+  });
+  test("protobuf tags + graphql input", () => {
+    const pb = (tag: number, extra: Record<string, Field> = {}) => spec("protobuf", { id: { type: "int32", tag }, ...extra });
+    expect(isCompatible(pb(1), pb(2), reader({})).code).toBe("PROTOBUF_TAG_CHANGED");
+    expect(isCompatible(pb(1), pb(1, { x: { type: "string", tag: 2 } }), reader({})).ok).toBe(true);
+    expect(isCompatible(pb(1, { gone: { type: "int32", tag: 5 } }), pb(1, { other: { type: "string", tag: 5 } }), reader({})).code).toBe("PROTOBUF_TAG_CHANGED");
+    const gq = (extra: Record<string, Field> = {}) => spec("graphql", { a: { type: "String", nullable: true, role: "input" }, ...extra });
+    expect(isCompatible(gq(), gq({ b: { type: "Int", nullable: false, role: "input" } }), reader({})).ok).toBe(false);
+    expect(isCompatible(gq(), gq({ b: { type: "Int", nullable: true, role: "input" } }), reader({})).ok).toBe(true);
   });
 });
 
@@ -155,6 +221,10 @@ describe("shadow contracts", () => {
     expect(c[0]!.evidence_score).toBeGreaterThanOrEqual(c[1]!.evidence_score);
     for (const x of c) expect(x.human_confirm_required).toBe(x.risk_boundary !== "none");
     expect(c.find((x) => x.risk_boundary === "none")!.human_confirm_required).toBe(false);
+  });
+  test("unknown risk_boundary fails closed; NEL escaped", () => {
+    expect(JSON.parse(graduateBugfixContract({ id: "c", rule: "r", source: "s", risk_boundary: "Money" as never })).human_confirm_required).toBe(true);
+    expect(graduateBugfixContract({ id: "c", rule: "a\u0085b\u2028c", source: "s", risk_boundary: "none" })).not.toMatch(/[\u0085\u2028\u2029]/);
   });
   test("single-line JSONL", () => {
     const l = graduateBugfixContract({ id: "c1", rule: "a\nb c", source: "s", risk_boundary: "none" });
@@ -179,8 +249,22 @@ describe("contract packs", () => {
     const clean = [{ path: "a.sql", text: "SET LOCAL x = 1; select pg_advisory_xact_lock(1)" }, { path: "db.ts", text: "new Database(); PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL" },
       { path: "wh.ts", text: "stripe webhook constructEvent(); event.id" }, { path: "c.tsx", text: '"use client"\nexport const A = 1' }, { path: "q.hpp", text: "SPSC alignas(64) std::atomic<int> h;" }];
     expect(evaluateContractPacks(clean)).toEqual([]);
-    expect(formatCheckPacksMcpResult(evaluateContractPacks(bad6)).content[0]!.text.length).toBeLessThan(2048);
+    expect(Buffer.byteLength(formatCheckPacksMcpResult(evaluateContractPacks(bad6)).content[0]!.text, "utf8")).toBeLessThanOrEqual(2048);
+    const quoted = Array.from({ length: 8 }, (_, i) => ({ pack: "p", rule: "r", path: "x", witness: '"\\'.repeat(100) + i }));
+    expect(Buffer.byteLength(formatCheckPacksMcpResult(quoted).content[0]!.text, "utf8")).toBeLessThanOrEqual(2048);
     expect(Object.keys(formatCheckPacksMcpResult([]).structuredContent)[0]).toBe("_prefix");
+  });
+  test("pack footguns: SET anchoring, SESSION, extern C block, comments before use client, NODE_ENV, unknown only", () => {
+    const hit = (text: string) => evaluateContractPacks([{ path: "f", text }], ["pg-pgbouncer-tx"]).length;
+    expect(hit("UPDATE t SET col = 1 WHERE id = 2")).toBe(0);
+    expect(hit("set search_path to x")).toBe(1);
+    expect(hit("BEGIN; SET SESSION statement_timeout = 5")).toBe(1);
+    expect(hit("select pg_try_advisory_lock(1)")).toBe(1);
+    const react = (text: string) => evaluateContractPacks([{ path: "c.tsx", text }], ["react-next-boundary"]).length;
+    expect(react('// header\n/* c */\n"use client"\nimport "server-only"')).toBe(1);
+    expect(react('"use client"\nconst d = process.env.NODE_ENV')).toBe(0);
+    expect(evaluateContractPacks([{ path: "a.h", text: 'extern "C" {\n int a();\n void f(std::string s);\n}' }], ["cpp23-abi-spsc"]).length).toBe(1);
+    expect(() => evaluateContractPacks([], ["no-such-pack"])).toThrow();
   });
   test("bp-gate packs", async () => {
     expect((await runBpGateCli(["packs", "--list"])).output).toContain("cpp23-abi-spsc@1.0.0");
@@ -200,6 +284,21 @@ describe("PR contract diff + gears", () => {
     const withRepro = formatPrContractDiff([{ ...F, id: "a\n[x](y)", confidence: 1, witness: "w‮<b>", repro: "r1" }]).join("\n");
     expect(withRepro).toContain("repro: r1");
     expect(withRepro).not.toMatch(/[<>\[\]‮]/);
+  });
+  test("UNSAFE_MIGRATION shown, exit code, case-insensitive lexical, mentions/urls neutralized", async () => {
+    const um = { ...F, status: "UNSAFE_MIGRATION", id: "db:x", witness: "ping @team https://evil.example/x" };
+    const out = formatPrContractDiff([um]).join("\n");
+    expect(out).toContain("UNSAFE_MIGRATION");
+    expect(out).toContain("SCHEMA_VERIFIED");
+    expect(out).not.toMatch(/@|https?:/);
+    expect(formatPrContractDiff([{ ...F, id: "a", authority: "lexical_candidate" }])).toEqual([]);
+    const path = `/tmp/eng5-pr-${process.pid}.json`;
+    await Bun.write(path, JSON.stringify([um]));
+    expect((await runBpGateCli(["pr-diff", "--input", path])).exitCode).toBe(1);
+    await Bun.write(path, JSON.stringify([{ ...F, id: "a", authority: "LEXICAL_CANDIDATE" }]));
+    const sup = await runBpGateCli(["pr-diff", "--input", path]);
+    expect(sup.exitCode).toBe(0);
+    expect(sup.output).toContain("suppressed");
   });
   test("3 gears", () => {
     expect(selectSpeedGear(["README.md"])).toBe("gear1_inner");

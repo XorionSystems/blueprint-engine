@@ -19,8 +19,8 @@ import { planImpactedTests } from "../../ingest/src/test-impact.ts";
 import { PgOverlayStore } from "../../overlay/src/pg-store.ts";
 import { stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
-import { rolloutFromSpecs, type RolloutSpecs } from "../../forge/truth1-static/boundary-compat.ts";
-import { evaluateContractPacks, formatPrContractDiff, listContractPacks, selectSpeedGear, type PrFinding } from "./contract-packs.ts";
+import { PASSING_ROLLOUT_VERDICTS, rolloutFromSpecs } from "../../forge/truth1-static/boundary-compat.ts";
+import { evaluateContractPacks, evaluatePrContractDiff, listContractPacks, selectSpeedGear, type PrFinding } from "./contract-packs.ts";
 import { GovernanceLedger, type ActuationReceipt } from "./kernel.ts";
 
 function readJsonArg(pathOrDash: string): unknown {
@@ -223,8 +223,13 @@ async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output
     if (argv[1] !== "--input" || !argv[2]) return { exitCode: 2, output: `FAIL observed: ${cmd} requires --input FILE|-` };
     try {
       const j = readJsonArg(argv[2]);
-      if (cmd === "pr-diff") return { exitCode: 0, output: formatPrContractDiff(j as PrFinding[]).join("\n") || "PASS observed: no contract findings" };
-      const r = rolloutFromSpecs(j as RolloutSpecs), bad = r.verdict === "ROLLBACK_UNSAFE" || r.verdict === "EXPAND_CONTRACT_REQUIRED";
+      if (cmd === "pr-diff") {
+        if (!Array.isArray(j)) throw new Error("pr-diff input must be a JSON array of findings");
+        const d = evaluatePrContractDiff(j as PrFinding[]);
+        if (d.shown) return { exitCode: d.blocking ? 1 : 0, output: `${d.blocking ? "FAIL" : "PASS"} observed: ${d.lines.join("\n")}` };
+        return { exitCode: 0, output: d.suppressed ? `PASS observed: 0 reportable findings (${d.suppressed} suppressed: low-confidence, lexical-only or unknown status)` : "PASS observed: no contract findings" };
+      }
+      const r = rolloutFromSpecs(j), bad = !PASSING_ROLLOUT_VERDICTS.has(r.verdict);
       return { exitCode: bad ? 1 : 0, output: `${bad ? "FAIL" : "PASS"} observed: ${stripControlAndBidi(JSON.stringify(r))}` };
     } catch (e) { return fail("INVALID_INPUT_JSON", e); }
   }
