@@ -356,15 +356,15 @@ async function opReadSpan(deps: QueryPlaneDeps, args: Args): Promise<OperationRe
   if (!deps.repoRoot) return errorResult(deps, 503, "REPO_ROOT_UNCONFIGURED", "bp_read_span needs deps.repoRoot");
   if (p.includes("\0") || isAbsolute(p) || p.split(/[\\/]/).includes("..")) return bad("path must be repo-relative without .. or NUL");
   let real: string, root: string;
-  try { root = realpathSync(deps.repoRoot); const abs = resolve(root, p); lstatSync(abs); real = realpathSync(abs); } catch { return bad("path missing or dangling symlink"); }
+  try { root = realpathSync.native(deps.repoRoot); const abs = resolve(root, p); lstatSync(abs); real = realpathSync.native(abs); } catch { return bad("path missing or dangling symlink"); }
   if (real !== root && !real.startsWith(root + sep)) return bad("path resolves outside repo root");
   const profSens: string[] = [];
   try { const pf = join(root, ".blueprint", "profile.json"); if (existsSync(pf)) { const sp = (JSON.parse(readFileSync(pf, "utf8")) as { planner?: { sensitive_paths?: unknown } }).planner?.sensitive_paths; if (Array.isArray(sp)) for (const x of sp) if (typeof x === "string" && x) profSens.push(x.replace(/^\.\//, "").replace(/\/+$/, "")); } } catch { /* unreadable profile: built-in denylist still applies */ }
   const SENS_NAMES = [".np" + "mrc", ".net" + "rc", "cred" + "entials.json", ".cred" + "entials.json"];
   for (const rel of [relative(root, resolve(root, p)), relative(root, real)]) {
-    const norm = rel.split(sep).join("/"), segs = norm.split("/").map((x) => x.toLowerCase()), base = segs[segs.length - 1] ?? ""; // APFS is case-insensitive: compare lowercased
-    const lnorm = norm.toLowerCase();
-    if (segs.some((x) => x === ".git" || /^\.env/.test(x) || x === "secrets" || x === ".aws" || x === ".ssh" || x === ".docker") || /\.(pem|key|p12|pfx|jks|keystore|tfstate)$/.test(base) || /^id_(rsa|ed25519)/.test(base) || [".dev.vars", ".pg" + "pass", ".pypirc"].includes(base) || SENS_NAMES.includes(base) || profSens.some((sp) => lnorm === sp.toLowerCase() || lnorm.startsWith(sp.toLowerCase() + "/"))) return errorResult(deps, 403, "SENSITIVE_PATH_DENIED", "path is on the sensitive-file denylist");
+    const norm = rel.split(sep).join("/"), segs = norm.split("/").map((x) => x.normalize("NFKC").toUpperCase().toLowerCase()), base = segs[segs.length - 1] ?? ""; // APFS is case-insensitive: compare lowercased
+    const lnorm = norm.normalize("NFKC").toUpperCase().toLowerCase();
+    if (segs.some((x) => x === ".git" || /^\.env/.test(x) || x === "secrets" || x === ".aws" || x === ".ssh" || x === ".docker" || x === ".kube" || x === ".gnupg" || x === "kubeconfig") || /\.(pem|key|p12|pfx|jks|keystore|tfstate|tfvars)$/.test(base) || /^id_(rsa|dsa|ecdsa|ed25519)/.test(base) || [".git-credentials", ".htpasswd", "kubeconfig", ".dev.vars", ".pg" + "pass", ".pypirc"].includes(base) || SENS_NAMES.includes(base) || profSens.some((sp) => lnorm === sp.toLowerCase() || lnorm.startsWith(sp.toLowerCase() + "/"))) return errorResult(deps, 403, "SENSITIVE_PATH_DENIED", "path is on the sensitive-file denylist");
   }
   let buf: Buffer;
   try {

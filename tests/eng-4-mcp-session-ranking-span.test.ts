@@ -259,10 +259,10 @@ describe("ENG-4 source drill-down + governance tools", () => {
   });
   test("bp_read_span denies sensitive files and scrubs before clipping", async () => {
     mkdirSync(join(root, ".git")); mkdirSync(join(root, "secrets"));
-    writeFileSync(join(root, ".git", "config"), "[remote] url = x"); writeFileSync(join(root, ".env"), "A=1"); writeFileSync(join(root, "secrets", "api.txt"), "k");
+    writeFileSync(join(root, ".git", "config"), "[remote] url = x"); writeFileSync(join(root, ".env"), "A=1"); writeFileSync(join(root, "secrets", "api.txt"), "k"); writeFileSync(join(root, ".git-credentials"), "x");
     writeFileSync(join(root, "id_rsa.pub"), "k"); mkdirSync(join(root, ".blueprint")); writeFileSync(join(root, ".blueprint", "profile.json"), JSON.stringify({ planner: { sensitive_paths: ["vault"] } })); mkdirSync(join(root, "vault")); writeFileSync(join(root, "vault", "x.txt"), "k");
     symlinkSync(join(root, ".env"), join(root, "innocent.txt"));
-    for (const p of [".git/config", ".env", "secrets/api.txt", "id_rsa.pub", "vault/x.txt", "innocent.txt"]) { const r = await call(deps, "bp_read_span", { path: p }); expect(r._meta.http_status).toBe(403); expect(r.content[0].text).toContain(p === "innocent.txt" ? "SENSITIVE_PATH_DENIED" : "SENSITIVE_PATH_DENIED"); }
+    for (const p of [".git/config", ".env", "secrets/api.txt", "\u017fecrets/api.txt", ".git-credentials", "id_rsa.pub", "vault/x.txt", "innocent.txt"]) { const r = await call(deps, "bp_read_span", { path: p }); expect(r._meta.http_status).toBe(403); expect(r.content[0].text).toContain(p === "innocent.txt" ? "SENSITIVE_PATH_DENIED" : "SENSITIVE_PATH_DENIED"); }
     writeFileSync(join(root, ".envrc"), "A=1"); writeFileSync(join(root, "id_rsa"), "k"); // cased variants hit the same file on case-insensitive APFS, and 403 (missing) elsewhere
     for (const p of [".ENV", ".Git/config", "Secrets/api.txt", ".envrc", "ID_RSA"]) { const r = await call(deps, "bp_read_span", { path: p }); expect(r._meta.http_status).toBe(403); }
     const secret = "password = \"" + "Zq9".repeat(12) + "\"";
