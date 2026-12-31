@@ -4,9 +4,9 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { computeClosureHash, scanIncompleteClosure, stripCommentsAndStrings, type ClosureInput } from "../forge/truth1-static/closure-hash.ts";
-import { confineResolvedPaths, extractWithClang, parseMakeDeps, probeHostCacheLineAbi, scrubClangStderr, stripPch } from "../forge/truth1-static/scip-clang-adapter.ts";
-import { extractSeams } from "../forge/truth1-static/seam-extractor.ts";
+import { computeClosureHash, scanIncompleteClosure, stripCommentsAndStrings, type ClosureInput } from "../packages/forge/truth1-static/closure-hash.ts";
+import { confineResolvedPaths, extractWithClang, parseMakeDeps, probeHostCacheLineAbi, scrubClangStderr, stripPch } from "../packages/forge/truth1-static/scip-clang-adapter.ts";
+import { extractSeams } from "../packages/forge/truth1-static/seam-extractor.ts";
 import { auditSqliteSafety } from "../packages/ingest/src/db-intake.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -37,7 +37,7 @@ const mkDb = (prefix: string, sql: string) => { const p = join(mkTmp(prefix), "t
 
 describe("SUB-15 & S17-05: post-clang realpath confinement and stderr scrubbing", () => {
   test("SUB-15: legacy regex hasUnsafeHostPathDirective is completely deleted from scip-clang-adapter.ts", () => {
-    expect(readFileSync(resolve(REPO_ROOT, "forge/truth1-static/scip-clang-adapter.ts"), "utf8")).not.toContain("hasUnsafeHostPathDirective");
+    expect(readFileSync(resolve(REPO_ROOT, "packages/forge/truth1-static/scip-clang-adapter.ts"), "utf8")).not.toContain("hasUnsafeHostPathDirective");
   });
   test.each<[string, (dir: string) => string[], string[]]>([
     ['direct #include "/etc/passwd" fails closed with UNSAFE_INCLUDE_OR_EMBED and zero /etc/passwd exfiltration',

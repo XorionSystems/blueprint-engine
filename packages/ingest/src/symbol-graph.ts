@@ -4,9 +4,9 @@
  * all static TS/JS/Go/polyglot symbols & edges stay quarantined at LEXICAL_CANDIDATE.
  */
 import { dirname, normalize, posix } from "node:path";
-import { lexLangFor, stripCommentsAndStrings } from "../../../forge/truth1-static/closure-hash.ts";
-import type { ClangExtraction } from "../../../forge/truth1-static/scip-clang-adapter.ts";
-import type { Seam } from "../../../forge/truth1-static/seam-extractor.ts";
+import { lexLangFor, stripCommentsAndStrings } from "../../forge/truth1-static/closure-hash.ts";
+import type { ClangExtraction } from "../../forge/truth1-static/scip-clang-adapter.ts";
+import type { Seam } from "../../forge/truth1-static/seam-extractor.ts";
 import type { PrecisionTier } from "../../overlay/src/types.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex } from "../../shared/src/canonical.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";

@@ -3,8 +3,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { makeDeterministicEnv } from "../../forge/truth3-formal/verification-harness.ts";
-import { buildDecisionCard } from "../../packages/decision-cards/src/card.ts";
+import { makeDeterministicEnv } from "../../packages/forge/truth3-formal/verification-harness.ts";
 import { evaluateProvisionalHoldTrigger, resolveMaxOfMinFixes } from "../../packages/grounding/src/policy.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
@@ -30,23 +29,10 @@ describe("Phase 5 Gauntlet — Seeded Property-Based Testing (300+ Randomized Ca
       })).toBe("WARN_ONLY");
     }
   });
-  test("Decision Card shuffle is deterministic per (decision_id, reviewer_id) and permutation-invariant over input order across 80 trials", () => {
-    const mkOpt = (option_id: string, title: string, is_status_quo?: boolean) => ({ option_id, title, one_line_impact: "a", kill_criterion: "k", worst_downside: "w", steelman_against: "s", ...(is_status_quo ? { is_status_quo } : {}) });
-    const mkCard = (i: number, options: ReturnType<typeof mkOpt>[]) => buildDecisionCard({
-      decision_id: `dec-${i}`, reviewer_id: `rev-${i % 7}`, ir_schema_version: "1.0.0", canonical_contract_bytes: "{}",
-      risk: "R2", touched_fields: ["abi_break"], rendered_layer1_risks: ["abi_break"], options, critic_model_family: "claude", independent_family: true,
-    });
-    for (let i = 0; i < 80; i++) {
-      const opts = [mkOpt("sq", "SQ", true), mkOpt("optA", "A"), mkOpt("optB", "B"), mkOpt("optC", "C")];
-      const card1 = mkCard(i, opts), card2 = mkCard(i, [...opts].reverse());
-      expect(card1.shown_order).toEqual(card2.shown_order);
-      expect(card1.shown_order.length).toBe(4);
-    }
-  });
 });
 
 describe("Wave 6 Sentinel Mutation Gate — Real Git-Patch Product Code Mutants (SUB-13 / S20-08)", () => {
-  const COPY_ITEMS = ["packages", "forge", "schemas", "tests", "governance", "migrations", "package.json", "tsconfig.json"];
+  const COPY_ITEMS = ["packages", "schemas", "tests", "governance", "migrations", "package.json", "tsconfig.json"];
   const stageTempWorkspace = () => {
     const dir = mkdtempSync(join(tmpdir(), "bp-mutant-"));
     for (const item of COPY_ITEMS) { const src = join(REPO_ROOT, item); if (existsSync(src)) cpSync(src, join(dir, item), { recursive: true }); }

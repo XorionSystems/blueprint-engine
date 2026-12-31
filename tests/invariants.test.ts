@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
-import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
 import { PgFetchTicketLimiter, canAutoPromoteR0DigestBump, canPromoteCanaryToStable, canSourceTierSetFresh, evaluateProvisionalHoldTrigger, handleAdvisoryScanResult, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
 import { evaluateReadContract, rankEligibleCandidates, serializePrefixSafeEnvelope } from "../packages/query-plane/src/envelope.ts";
@@ -137,29 +136,6 @@ describe("Grounding, R0, canary, and PG-backed Fetch Ticket defenses", () => {
   test("S2_WEB_DISCOVERY cannot set FRESH state", () => {
     expect(canSourceTierSetFresh("S2_WEB_DISCOVERY", "FRESH")).toBe(false);
     expect(canSourceTierSetFresh("S1_AUTHORITATIVE", "FRESH")).toBe(true);
-  });
-});
-
-describe("Decision Card informed-consent & bias controls", () => {
-  const opts = [
-    { option_id: "sq", title: "Status Quo", one_line_impact: "Keep current behavior", kill_criterion: "Breaks if SLA < 99%", worst_downside: "Retains latency overhead", steelman_against: "Delayed optimization", is_status_quo: true },
-    { option_id: "opt1", title: "Pad atomics to 128B", one_line_impact: "Eliminates M4 false sharing", kill_criterion: "Memory exceeds ceiling", worst_downside: "2x padding per hot counter", steelman_against: "Marginal gain on 64B CPUs" },
-  ];
-  const cardIn = { decision_id: "d1", reviewer_id: "carter", ir_schema_version: "1.0.0", canonical_contract_bytes: '{"k":1}', options: opts, critic_model_family: "claude", independent_family: true };
-
-  test("fails closed when non-omittable risk is missing from Layer 1", () => {
-    expect(() => buildDecisionCard({ ...cardIn, risk: "R3", touched_fields: ["abi_break", "comment"], rendered_layer1_risks: [] })).toThrow("NON_OMITTABLE_RISK_MISSING_FROM_LAYER1");
-  });
-
-  test("renders deterministic omitted_fields_manifest, hash lock, and stable shuffle", () => {
-    const a = buildDecisionCard({ ...cardIn, risk: "R2", touched_fields: ["abi_break", "doc_note", "comment"], rendered_layer1_risks: ["abi_break"] });
-    const b = buildDecisionCard({ ...cardIn, risk: "R2", touched_fields: ["abi_break", "doc_note", "comment"], rendered_layer1_risks: ["abi_break"] });
-    expect(a.shown_order).toEqual(b.shown_order); expect(a.omitted_fields_manifest).toEqual(["comment", "doc_note"]);
-    expect(a.requires_worst_downside_ack).toBe(true); expect(a.approved_contract_sha256.startsWith("sha256:")).toBe(true);
-  });
-
-  test("rejects duplicate option_id", () => {
-    expect(() => buildDecisionCard({ ...cardIn, decision_id: "d-dup", risk: "R2", touched_fields: [], rendered_layer1_risks: [], options: [opts[0]!, opts[0]!] })).toThrow("DUPLICATE_OPTION_ID");
   });
 });
 

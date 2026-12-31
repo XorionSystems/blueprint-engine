@@ -5,9 +5,9 @@
 import { closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
-import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, safeRealpath, stripPch, type ClangExtraction, type CompileCommand } from "../../../forge/truth1-static/scip-clang-adapter.ts";
-import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
+import { computeClosureHash } from "../../forge/truth1-static/closure-hash.ts";
+import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, safeRealpath, stripPch, type ClangExtraction, type CompileCommand } from "../../forge/truth1-static/scip-clang-adapter.ts";
+import { extractSeams, type SourceFile } from "../../forge/truth1-static/seam-extractor.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";

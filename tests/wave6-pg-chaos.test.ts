@@ -428,7 +428,7 @@ describe("Wave 6 Lane 1 — Live PG16 Chaos, Barrier Interleaving, Failpoints, R
   });
 
   describe("D. Pool-Contamination, Additive-DDL 0A000 & Session Advisory-Lock Ban (W3E-05)", () => {
-    test("D1: Static source audit across packages/ and forge/ finds 0 session-level pg_advisory_lock calls", () => {
+    test("D1: Static source audit across packages/ finds 0 session-level pg_advisory_lock calls", () => {
       const banned: string[] = []; let xactLockCount = 0;
       const walk = (dir: string) => {
         for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -442,7 +442,7 @@ describe("Wave 6 Lane 1 — Live PG16 Chaos, Barrier Interleaving, Failpoints, R
           }
         }
       };
-      walk(resolve(REPO_ROOT, "packages")); walk(resolve(REPO_ROOT, "forge"));
+      walk(resolve(REPO_ROOT, "packages"));
       expect(banned).toEqual([]); expect(xactLockCount).toBeGreaterThanOrEqual(3);
     });
 

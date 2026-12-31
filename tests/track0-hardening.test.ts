@@ -4,7 +4,6 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SQL } from "bun";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
-import { VerifyingMemoKernel, gitDiffChangedFiles } from "../packages/memo-kernel/src/kernel.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
 import { SUPPORTED_MCP_PROTOCOL_VERSIONS, handleMcpRequest, negotiateMcpProtocolVersion } from "../packages/query-plane/src/mcp.ts";
 import { PgQueryRetriever } from "../packages/query-plane/src/retriever.ts";
@@ -74,30 +73,4 @@ describe("Track 0 — LIVE-G2 MCP Protocol Allowlist, A6 Sanitization & B1 Ident
     expect(liveCur.logical_seq).toBeGreaterThan(0); expect(cur.overlay_seq).toBeGreaterThan(0);
   });
 
-  test("B1: VerifyingMemoKernel.planIncrementalClosure computes reverse-include closure with early cutoff + gitDiffChangedFiles", async () => {
-    const k = new VerifyingMemoKernel(":memory:");
-    try {
-      k.setFile("include/core.hpp", "struct Core { int x; };"); k.setFile("include/unchanged_sig.hpp", "int helper(); // v1");
-      let evals = 0;
-      k.registerRule("export_sig", { code_digest: "sig-v1", fn: (key, ctx) => { evals++; const src = ctx.readFile(key); return src ? src.replace(/\/\/.*$/gm, "").trim() : null; } });
-      expect(k.evaluate("export_sig", "include/core.hpp").state).toBe("FRESH");
-      expect(k.evaluate("export_sig", "include/unchanged_sig.hpp").state).toBe("FRESH");
-      expect(evals).toBe(2);
-      const edges = [{ from: "include/mid.hpp", to: "include/core.hpp" }, { from: "src/app.cpp", to: "include/mid.hpp" }, { from: "src/other.cpp", to: "include/unchanged_sig.hpp" }];
-      k.setFile("include/core.hpp", "struct Core { int x; int y; };");
-      const plan = k.planIncrementalClosure(["include/core.hpp", "include/unchanged_sig.hpp"], edges, "export_sig");
-      expect(plan.earlyCutoff).toEqual(["include/unchanged_sig.hpp"]); expect(plan.recomputed).toEqual(["include/core.hpp"]);
-      expect(plan.impactedFiles).toEqual(["include/core.hpp", "include/mid.hpp", "include/unchanged_sig.hpp", "src/app.cpp"]);
-      expect(plan.impactedFiles).not.toContain("src/other.cpp");
-    } finally { k.close(); }
-
-    const dir = mkTmp();
-    const g = (args: string[]) => { const r = spawnSync("git", args, { cwd: dir, encoding: "utf8" }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
-    g(["init", "-q"]); g(["config", "user.email", "ci@blueprint.test"]); g(["config", "user.name", "CI"]);
-    writeFileSync(join(dir, "a.hpp"), "int a();\n"); g(["add", "a.hpp"]); g(["commit", "-q", "-m", "c1"]);
-    const c1 = g(["rev-parse", "HEAD"]);
-    writeFileSync(join(dir, "a.hpp"), "int a(int);\n"); writeFileSync(join(dir, "b.cpp"), '#include "a.hpp"\n'); g(["add", "."]); g(["commit", "-q", "-m", "c2"]);
-    expect(await gitDiffChangedFiles(dir, c1, "HEAD")).toEqual(["a.hpp", "b.cpp"]);
-    await expect(gitDiffChangedFiles(dir, "--exec=evil", "HEAD")).rejects.toThrow("UNSAFE_GIT_REF");
-  });
 });

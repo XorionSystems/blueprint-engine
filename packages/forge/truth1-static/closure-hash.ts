@@ -1,5 +1,5 @@
 /** Truth 1 (static/ABI) transitive-closure hasher & fail-closed comment/string lexer (zero external deps). */
-import { canonicalJson, sha256Hex } from "../../packages/shared/src/canonical.ts";
+import { canonicalJson, sha256Hex } from "../../shared/src/canonical.ts";
 export { canonicalJson, sha256Hex };
 
 export type StalenessTier = "EXACT_MATCH" | "REPO_MOVED_CLOSURE_CLEAN" | "CLOSURE_CHANGED_STALE" | "SYMBOL_MISSING" | "CLOSURE_INCOMPLETE_UNVERIFIED";

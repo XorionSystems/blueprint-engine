@@ -1,6 +1,6 @@
 // Truth-3 tri-agent primitives: Contract Formalizer validator, Blind Spec Critic
 // feedback firewall, and bounded witness check. Node/Bun stdlib only.
-import { sha256Hex } from "../../packages/shared/src/canonical.ts";
+import { sha256Hex } from "../../shared/src/canonical.ts";
 export { sha256Hex };
 
 export type ClauseTrust = "SPEC_DERIVED" | "LEGACY_OBSERVED";

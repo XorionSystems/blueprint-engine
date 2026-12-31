@@ -1,8 +1,8 @@
 // Truth-4 physics runner: perf-stat parsing, Tier-1 deterministic invariants, and the
 // Tier-2 hardware budget gate (never fabricates a pass without the target runner).
 // Uses consolidated shared receipt policy (SUB-07, breaks upward import S20-05) & shared stats (SUB-12).
-import { evaluateNonPassReceipt } from "../../packages/shared/src/receipt-policy.ts";
-import { bootstrapMedianRatioCI, evaluatePairedRegressionGate, mannWhitneyGreater } from "../../packages/shared/src/stats.ts";
+import { evaluateNonPassReceipt } from "../../shared/src/receipt-policy.ts";
+import { bootstrapMedianRatioCI, evaluatePairedRegressionGate, mannWhitneyGreater } from "../../shared/src/stats.ts";
 
 export { bootstrapMedianRatioCI, mannWhitneyGreater };
 

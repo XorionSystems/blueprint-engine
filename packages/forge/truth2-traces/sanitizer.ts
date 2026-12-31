@@ -2,7 +2,7 @@
  * Truth 2 (Dynamic Runtime Tracing) — Strict Allowlist Trace Sanitizer & Redactor.
  * Zero customer PII, secrets, credentials, or raw payloads may enter Fact/Overlay planes.
  */
-import { clipUntrusted, scrubLiteral } from "../../packages/shared/src/redact.ts";
+import { clipUntrusted, scrubLiteral } from "../../shared/src/redact.ts";
 export { scrubLiteral };
 
 export type TraceEdgeKind = "HTTP_CALL" | "SQL_QUERY" | "SYSCALL_IO" | "SYSCALL_NET" | "DLOPEN_LOAD" | "FUNCTION_CALL" | "SANITIZER_FINDING";

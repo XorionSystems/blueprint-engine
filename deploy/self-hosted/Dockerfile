@@ -52,7 +52,6 @@ RUN apt-get update \
 
 COPY --chown=bpforge:bpforge package.json tsconfig.json ./
 COPY --chown=bpforge:bpforge packages ./packages
-COPY --chown=bpforge:bpforge forge ./forge
 COPY --chown=bpforge:bpforge migrations ./migrations
 COPY --chown=bpforge:bpforge schemas ./schemas
 COPY --chown=bpforge:bpforge bin ./bin

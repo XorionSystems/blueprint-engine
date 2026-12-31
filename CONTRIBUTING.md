@@ -5,7 +5,7 @@ Thank you for your interest in contributing to `XorionSystems/blueprint-engine`.
 ## Architecture & Governance Ratchet
 Every pull request is verified by `/bin/bash bin/gate`, which runs the **base branch's** `governance/gate.ts` and `governance/ratchet.json` against your PR:
 - **Zero runtime npm dependencies** (`max_runtime_dependencies: 0`).
-- **Bounded product LOC** (`complexity_budget.max_product_loc` across `packages/`, `forge/`, `migrations/`, `governance/`, `bin/`, `scripts/`, `src/`).
+- **Bounded product LOC** (`complexity_budget.max_product_loc` across `packages/`, `migrations/`, `governance/`, `bin/`, `scripts/`, `src/`).
 - **15-table SQL budget** (`max_total_sql_tables: 15`) and immutable released migrations recorded in `migrations/RELEASED`.
 - **Layered import DAG** (zero cycles, zero upward layer imports, zero I/O in pure domain modules).
 - **Zero skipped or TODO tests** (`max_skip: 0`, `max_todo: 0`).

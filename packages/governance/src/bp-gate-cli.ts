@@ -5,11 +5,11 @@
  */
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
-import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog, type OtelSpanInput } from "../../../forge/truth2-traces/adapters.ts";
-import { detectContractDrift, type DeclaredStaticEdge } from "../../../forge/truth2-traces/drift-detector.ts";
-import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type SanitizedTraceEdge, type TraceEdgeKind } from "../../../forge/truth2-traces/sanitizer.ts";
-import { filterOracleFeedback, validateFormalizedClauses, type FormalizedClause } from "../../../forge/truth3-formal/tri-agent.ts";
-import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat, type Tier1Limits, type Tier1Measured, type Tier2Input } from "../../../forge/truth4-physics/physics-runner.ts";
+import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog, type OtelSpanInput } from "../../forge/truth2-traces/adapters.ts";
+import { detectContractDrift, type DeclaredStaticEdge } from "../../forge/truth2-traces/drift-detector.ts";
+import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type SanitizedTraceEdge, type TraceEdgeKind } from "../../forge/truth2-traces/sanitizer.ts";
+import { filterOracleFeedback, validateFormalizedClauses, type FormalizedClause } from "../../forge/truth3-formal/tri-agent.ts";
+import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat, type Tier1Limits, type Tier1Measured, type Tier2Input } from "../../forge/truth4-physics/physics-runner.ts";
 import { canAutoPromoteR0DigestBump, resolveMaxOfMinFixes, type R0DigestBumpCheck } from "../../grounding/src/policy.ts";
 import { scanAdvisoriesFailClosed, type S1Format } from "../../grounding/src/s1-parsers.ts";
 import { ingestCodebase } from "../../ingest/src/codebase-intake.ts";

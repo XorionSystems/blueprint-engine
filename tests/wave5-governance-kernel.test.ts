@@ -3,7 +3,6 @@ import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SQL } from "bun";
-import { runQualityBenchmark } from "../benchmarks/run_quality_benchmark.ts";
 import { checkComplexityBudget, checkMigrationsIntegrity, parseExpectCallsFromStderr, parseJunitSummary, runGate, type RatchetConfig } from "../governance/gate.ts";
 import { GovernanceLedger, appendTelemetryEvent, evaluateMilestoneGate, probeHostFingerprint, spawnIsolatedGroup, summarizeTelemetryRuns, verifyActuationReceipt, verifyDirectiveConformance, wilson95 } from "../packages/governance/src/kernel.ts";
 import { PgOverlayStore } from "../packages/overlay/src/pg-store.ts";
@@ -134,7 +133,7 @@ describe("Wave 5 Unified Governance, Assumption, Goal, Calibration, Telemetry & 
     expect(alive).toBe(false);
   });
 
-  test("S20 + W3-D Base-Ref Gate: immune to PR ratchet weakening, migration tampering, and console.log forgery; live 6-arm benchmark passes", async () => {
+  test("S20 + W3-D Base-Ref Gate: immune to PR ratchet weakening, migration tampering, and console.log forgery", async () => {
     const ratchet = JSON.parse(readFileSync(resolve(REPO_ROOT, "governance/ratchet.json"), "utf8")) as RatchetConfig;
     expect(checkMigrationsIntegrity(REPO_ROOT, REPO_ROOT, ratchet.migrations_head)).toEqual([]);
     const budget = checkComplexityBudget(REPO_ROOT, ratchet.complexity_budget);
@@ -162,11 +161,5 @@ describe("Wave 5 Unified Governance, Assumption, Goal, Calibration, Telemetry & 
     const preGateBase = spawnSync("git", ["rev-list", "--max-parents=0", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim().split("\n")[0]!;
     const badBase = spawnSync("/bin/bash", ["bin/gate", "--no-tests"], { cwd: REPO_ROOT, encoding: "utf8", env: { ...process.env, BP_BASE: preGateBase } });
     expect(badBase.status).not.toBe(0); expect(badBase.stderr).toContain("refusing silent fallback to HEAD"); expect(wtList()).toBe(wtBefore);
-
-    const bench = await runQualityBenchmark();
-    expect(bench.live_executed).toBe(true); expect(bench.v5_beats_all_baselines_on_quality).toBe(true);
-    expect(bench.v5_beats_null_policies_on_quality_and_fp).toBe(true); expect(bench.v5_zero_stale_citations).toBe(true);
-    expect(bench.v5_token_budget_beats_raw_and_rag).toBe(true);
-    expect(bench.scores.null_return_all.false_positive_rate).toBe(1); expect(bench.scores.blueprint_forge_v5.false_positive_rate).toBe(0);
   });
 });

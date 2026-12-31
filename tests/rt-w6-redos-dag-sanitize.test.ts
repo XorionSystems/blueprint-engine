@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { scrubClangStderr } from "../forge/truth1-static/scip-clang-adapter.ts";
-import { expandResponseFiles } from "../forge/truth1-static/closure-hash.ts";
+import { scrubClangStderr } from "../packages/forge/truth1-static/scip-clang-adapter.ts";
+import { expandResponseFiles } from "../packages/forge/truth1-static/closure-hash.ts";
 import { sanitizeUntrustedText } from "../packages/shared/src/canonical.ts";
 import { buildEvidenceEnvelope, detectNegationBoundary } from "../packages/grounding/src/s2-exa-broker.ts";
 

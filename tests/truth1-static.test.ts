@@ -3,12 +3,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evaluateNonPassReceipt } from "../packages/shared/src/receipt-policy.ts";
-import { CLOSURE_HASH_FIELDS, classifyStaleness, computeClosureHash, normalizeArgv, type ClosureInput } from "../forge/truth1-static/closure-hash.ts";
+import { CLOSURE_HASH_FIELDS, classifyStaleness, computeClosureHash, normalizeArgv, type ClosureInput } from "../packages/forge/truth1-static/closure-hash.ts";
 import {
   CACHE_LINE_TARGETS, detectScipClang, extractWithClang, headerOrderSignature,
   quarantineLexicalEdges, runScipClang, stripPch, writePchDisabledCompileCommands, type CompileCommand,
-} from "../forge/truth1-static/scip-clang-adapter.ts";
-import { ALL_SEAM_KINDS, extractSeams } from "../forge/truth1-static/seam-extractor.ts";
+} from "../packages/forge/truth1-static/scip-clang-adapter.ts";
+import { ALL_SEAM_KINDS, extractSeams } from "../packages/forge/truth1-static/seam-extractor.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "bp-truth1-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));

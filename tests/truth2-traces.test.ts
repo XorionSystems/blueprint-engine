@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog } from "../forge/truth2-traces/adapters.ts";
-import { detectContractDrift } from "../forge/truth2-traces/drift-detector.ts";
-import { sanitizeRawTraceRecord } from "../forge/truth2-traces/sanitizer.ts";
+import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog } from "../packages/forge/truth2-traces/adapters.ts";
+import { detectContractDrift } from "../packages/forge/truth2-traces/drift-detector.ts";
+import { sanitizeRawTraceRecord } from "../packages/forge/truth2-traces/sanitizer.ts";
 
 describe("Truth 2 Dynamic Trace Sanitizer (Zero PII/Secret Leakage)", () => {
   test("red-team secret & PII corpus yields 0 leaked values across headers, SQL, URLs, and payloads", () => {

@@ -1,6 +1,6 @@
-diff --git a/forge/truth1-static/scip-clang-adapter.ts b/forge/truth1-static/scip-clang-adapter.ts
---- a/forge/truth1-static/scip-clang-adapter.ts
-+++ b/forge/truth1-static/scip-clang-adapter.ts
+diff --git a/packages/forge/truth1-static/scip-clang-adapter.ts b/packages/forge/truth1-static/scip-clang-adapter.ts
+--- a/packages/forge/truth1-static/scip-clang-adapter.ts
++++ b/packages/forge/truth1-static/scip-clang-adapter.ts
 @@ -14,7 +14,7 @@
  const ORDER_FLAGS = ["-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros"];
  const PCH_EXT_RE = /\.(pch|gch)$/i;

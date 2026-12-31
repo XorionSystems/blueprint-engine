@@ -1,13 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { SQL } from "bun";
-import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog } from "../forge/truth2-traces/adapters.ts";
-import { detectContractDrift } from "../forge/truth2-traces/drift-detector.ts";
-import { normalizeSqlShape, sanitizeRawTraceRecord } from "../forge/truth2-traces/sanitizer.ts";
-import { evaluateWitnessCheck, filterOracleFeedback, sha256Hex, validateFormalizedClauses } from "../forge/truth3-formal/tri-agent.ts";
-import { runDeterministicDifferential, sealHoldoutSuite, verifyCleanCloneReproducibility, verifyHoldoutSeal } from "../forge/truth3-formal/verification-harness.ts";
-import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat } from "../forge/truth4-physics/physics-runner.ts";
-import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
-import { DECISION_CARD_CSP, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
+import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog } from "../packages/forge/truth2-traces/adapters.ts";
+import { detectContractDrift } from "../packages/forge/truth2-traces/drift-detector.ts";
+import { normalizeSqlShape, sanitizeRawTraceRecord } from "../packages/forge/truth2-traces/sanitizer.ts";
+import { evaluateWitnessCheck, filterOracleFeedback, sha256Hex, validateFormalizedClauses } from "../packages/forge/truth3-formal/tri-agent.ts";
+import { runDeterministicDifferential, sealHoldoutSuite, verifyCleanCloneReproducibility, verifyHoldoutSeal } from "../packages/forge/truth3-formal/verification-harness.ts";
+import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat } from "../packages/forge/truth4-physics/physics-runner.ts";
 import { resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
 import { PgProvisionalHoldStore } from "../packages/grounding/src/provisional-holds.ts";
 import { parseGithubRelease, parseOsv, scanAdvisoriesFailClosed } from "../packages/grounding/src/s1-parsers.ts";
@@ -43,18 +41,6 @@ describe("Phases 2-4 blind critic regressions (16 findings closed)", () => {
       await expect(holds.resolveS1(hold.hold_id, "   ")).rejects.toThrow("S1_REF_REQUIRED");
       expect((await holds.dismiss(hold.hold_id, "carter", "verified false alarm")).consumers_paused).toBe(false);
     } finally { await sql.close(); }
-  });
-
-  test("[P0-5/P2-15] Decision Card Markdown blocks backtick/javascript link injection and \\r Setext H1 breakout, and CSP locks base-uri/form-action", () => {
-    expect(DECISION_CARD_CSP).toContain("base-uri 'none'"); expect(DECISION_CARD_CSP).toContain("form-action 'none'");
-    const card = buildDecisionCard({
-      decision_id: "d-inj", reviewer_id: "carter", ir_schema_version: "1.0.0", canonical_contract_bytes: "{}", risk: "R3",
-      touched_fields: ["abi_break"], rendered_layer1_risks: ["abi_break"], critic_model_family: "claude", independent_family: true,
-      options: [{ option_id: "sq", title: "Don't break", one_line_impact: "ok\rFake H1\r======", kill_criterion: "SLA < 99%", worst_downside: "slow", steelman_against: "none", is_status_quo: true }],
-    });
-    const md = renderDecisionCardMarkdown({ ...card, approved_contract_sha256: "x` [CLICK](javascript:alert(1)) `" });
-    expect(md).not.toContain("\r"); expect(md).not.toContain("&\\#39;");
-    expect(md).toContain("Approved contract: `` x` [CLICK](javascript:alert(1)) ` ``");
   });
 
   test("[P1-6] Verification harness fails closed on empty seeds, Date/NaN holdout tamper, runs=1, and binary bytes >= 0x80", async () => {

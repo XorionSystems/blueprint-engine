@@ -3,8 +3,6 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SQL } from "bun";
-import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
-import { DECISION_CARD_CSP, renderDecisionCardHtml, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
 import { PgProvisionalHoldStore } from "../packages/grounding/src/provisional-holds.ts";
 import { S1_MAX_PAYLOAD_BYTES, S1ParseError, parseGhsa, parseGithubRelease, parseOsv, scanAdvisoriesFailClosed } from "../packages/grounding/src/s1-parsers.ts";
 import { PgS2QuarantineStore, buildEvidenceEnvelope, detectNegationBoundary, evaluateS2Impact, untrusted } from "../packages/grounding/src/s2-exa-broker.ts";
@@ -157,34 +155,6 @@ describe("PROVISIONAL_HOLD expiry (PG-backed provisional_holds)", () => {
       await expect(holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 10_000, allowed_humans: [] })).rejects.toThrow(/ALLOWED_HUMANS_REQUIRED/);
       await expect(holds.createHold({ claim_id: claimId, mode: "PAUSE_CONSUMERS", triggered_by: "human", origin_domains: ["osv.dev"], ttl_ms: 31 * 24 * 3600 * 1000, allowed_humans: ["carter"] })).rejects.toThrow(/INVALID_TTL/);
     } finally { await sql.close(); }
-  });
-});
-
-describe("Decision Card renderers", () => {
-  const XSS = "<script>alert(1)</script>";
-  const card = buildDecisionCard({
-    decision_id: `d-${XSS}`, reviewer_id: "r1", ir_schema_version: "1.0.0", canonical_contract_bytes: "bytes", risk: "R3",
-    touched_fields: ["money", "auth", "internal_note"], rendered_layer1_risks: ["money", "auth"], critic_model_family: `fam-${XSS}`, independent_family: true,
-    options: [
-      { option_id: "a", title: `Ship ${XSS}`, one_line_impact: `impact | ${XSS} [x](javascript:alert(1)) \`tick\``, kill_criterion: "k1", worst_downside: `w ${XSS}`, steelman_against: `s ${XSS}` },
-      { option_id: "b", title: "Defer", one_line_impact: "nothing changes", kill_criterion: "k2", worst_downside: "w2", steelman_against: "s2", is_status_quo: true },
-    ],
-  });
-
-  test("markdown: 3 layers, Layer 1 risks inline, omitted manifest, Status Quo, no raw script", () => {
-    const md = renderDecisionCardMarkdown(card);
-    for (const s of ["## Layer 1: Risks", "## Layer 2: Options", "## Layer 3: Raw proof", "**RISK: money**", "**RISK: auth**", "Omitted fields (not shown): internal\\_note", "(Status Quo)", "**Status Quo baseline:**", "Acknowledge the worst downside"]) expect(md).toContain(s);
-    expect(md).not.toContain("<script>"); expect(md).not.toContain("</script>");
-    expect(md.slice(0, md.indexOf("## Layer 3"))).not.toContain("](javascript:");
-    const proof = md.slice(md.indexOf("````json"));
-    expect(proof.slice(8, proof.indexOf("\n````\n", 8))).not.toMatch(/[<>`]/);
-  });
-
-  test("html: strict CSP, zero CDN, XSS escaped, layer content present", () => {
-    const html = renderDecisionCardHtml(card);
-    expect(html).toContain(`content="${DECISION_CARD_CSP}"`); expect(DECISION_CARD_CSP).toContain("default-src 'none'");
-    expect(html).not.toMatch(/<script/i); expect(html).not.toMatch(/(src|href)\s*=\s*["']?https?:/i); expect(html).not.toMatch(/<link\b|@import|<img\b|<iframe/i);
-    for (const s of ["&lt;script&gt;alert(1)&lt;/script&gt;", '<li class="risk">money</li>', "Omitted fields (not shown): internal_note", '<span class="sq">Status Quo</span>', "<details>"]) expect(html).toContain(s);
   });
 });
 

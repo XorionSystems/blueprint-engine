@@ -178,20 +178,20 @@ describe("S20-05 — Architecture Layer DAG & Pure-Domain-No-I/O Fitness Gate", 
     put(fUp, "packages/query-plane/src/env.ts", "export const env = 1;\n");
     put(fUp, "packages/overlay/src/pg-store.ts", 'import { env } from "../../query-plane/src/env.ts"; export const s = env;\n');
     put(fUp, "packages/shared/src/bad.ts", 'import { s } from "../../overlay/src/pg-store.ts"; export const x = s;\n');
-    put(fUp, "forge/truth1-static/bad.ts", 'import { s } from "../../packages/overlay/src/pg-store.ts"; export const y = s;\n');
-    put(fUp, "forge/truth1-static/type-only.ts", 'import type { s } from "../../packages/overlay/src/pg-store.ts"; export type T = typeof s;\n');
+    put(fUp, "packages/forge/truth1-static/bad.ts", 'import { s } from "../../overlay/src/pg-store.ts"; export const y = s;\n');
+    put(fUp, "packages/forge/truth1-static/type-only.ts", 'import type { s } from "../../overlay/src/pg-store.ts"; export type T = typeof s;\n');
     const upErrs = checkArchitectureDag(fUp);
-    for (const p of ["packages/shared/src/bad.ts", "forge/truth1-static/bad.ts", "packages/overlay/src/pg-store.ts"]) expect(upErrs.some((e) => e.includes(`ARCH_UPWARD_IMPORT: ${p}`))).toBe(true);
+    for (const p of ["packages/shared/src/bad.ts", "packages/forge/truth1-static/bad.ts", "packages/overlay/src/pg-store.ts"]) expect(upErrs.some((e) => e.includes(`ARCH_UPWARD_IMPORT: ${p}`))).toBe(true);
     expect(upErrs.some((e) => e.includes("type-only.ts"))).toBe(false);
 
     const fIo = mkTmp();
     put(fIo, "packages/shared/src/stats.ts", 'import { readFileSync } from "node:fs"; export const r = () => readFileSync("x");\n');
     put(fIo, "packages/shared/src/provenance.ts", 'import { SQL } from "bun"; export const s = SQL;\n');
-    put(fIo, "forge/truth3-formal/tri-agent.ts", 'import { spawnSync } from "node:child_process"; export const p = spawnSync;\n');
+    put(fIo, "packages/forge/truth3-formal/tri-agent.ts", 'import { spawnSync } from "node:child_process"; export const p = spawnSync;\n');
     const ioErrs = checkArchitectureDag(fIo);
     expect(ioErrs).toContain("ARCH_DOMAIN_IO_FORBIDDEN: packages/shared/src/stats.ts imports node:fs");
     expect(ioErrs).toContain("ARCH_DOMAIN_IO_FORBIDDEN: packages/shared/src/provenance.ts imports bun");
-    expect(ioErrs).toContain("ARCH_DOMAIN_IO_FORBIDDEN: forge/truth3-formal/tri-agent.ts imports node:child_process");
+    expect(ioErrs).toContain("ARCH_DOMAIN_IO_FORBIDDEN: packages/forge/truth3-formal/tri-agent.ts imports node:child_process");
   });
 });
 

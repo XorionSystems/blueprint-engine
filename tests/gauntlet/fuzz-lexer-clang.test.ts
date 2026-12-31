@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computeClosureHash, scanIncompleteClosure } from "../../forge/truth1-static/closure-hash.ts";
-import { extractWithClang, stripPch } from "../../forge/truth1-static/scip-clang-adapter.ts";
-import { extractSeams } from "../../forge/truth1-static/seam-extractor.ts";
+import { computeClosureHash, scanIncompleteClosure } from "../../packages/forge/truth1-static/closure-hash.ts";
+import { extractWithClang, stripPch } from "../../packages/forge/truth1-static/scip-clang-adapter.ts";
+import { extractSeams } from "../../packages/forge/truth1-static/seam-extractor.ts";
 
 describe("Phase 5 Gauntlet — Differential C++ & JS/TS Lexer / Compiler Fuzzing", () => {
   test("pathological C++ lexer corpus has 0 fail-open misses across digit separators, raw strings, line continuations, and multiline dlopen", () => {

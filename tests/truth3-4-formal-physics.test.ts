@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { evaluateNonPassReceipt } from "../packages/shared/src/receipt-policy.ts";
-import { evaluateWitnessCheck, filterOracleFeedback, runBlindLoop, sha256Hex, validateFormalizedClauses, type FormalizedClause } from "../forge/truth3-formal/tri-agent.ts";
-import { makeDeterministicEnv, revealHoldout, runDeterministicDifferential, runMutantZoo, sealHoldoutSuite, verifyCleanCloneReproducibility, verifyHoldoutSeal, type HoldoutCase } from "../forge/truth3-formal/verification-harness.ts";
-import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat } from "../forge/truth4-physics/physics-runner.ts";
+import { evaluateWitnessCheck, filterOracleFeedback, runBlindLoop, sha256Hex, validateFormalizedClauses, type FormalizedClause } from "../packages/forge/truth3-formal/tri-agent.ts";
+import { makeDeterministicEnv, revealHoldout, runDeterministicDifferential, runMutantZoo, sealHoldoutSuite, verifyCleanCloneReproducibility, verifyHoldoutSeal, type HoldoutCase } from "../packages/forge/truth3-formal/verification-harness.ts";
+import { evaluateHardwareBudget, evaluateTier1Invariants, parsePerfStat } from "../packages/forge/truth4-physics/physics-runner.ts";
 
 const SPEC = { "spec.md": "line one\nline two\nline three\nline four" }, sliceHash = sha256Hex("line two\nline three");
 const expectProps = (o: object, want: Record<string, unknown>) => {

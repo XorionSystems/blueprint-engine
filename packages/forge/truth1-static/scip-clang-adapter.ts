@@ -2,8 +2,8 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import type { IsolationTier, PrecisionTier } from "../../packages/overlay/src/types.ts";
-import { spawnIsolatedGroup } from "../../packages/shared/src/proc.ts";
+import type { IsolationTier, PrecisionTier } from "../../overlay/src/types.ts";
+import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { parseClangNegativeDepProbes, tokenizeResponseFile } from "./closure-hash.ts";
 
 export interface CompileCommand { directory: string; file: string; arguments?: string[]; command?: string; output?: string; }

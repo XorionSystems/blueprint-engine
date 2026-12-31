@@ -77,7 +77,7 @@ describe("ENG-06 CLI flags, env fallbacks, help, and safe.directory", () => {
   });
   test("git invocations include safe.directory for cross-UID bind mounts", () => { for (const rel of ["packages/ingest/src/repo-intake.ts", "packages/governance/src/bp-gate-cli.ts"]) expect(readFileSync(join(ROOT, rel), "utf8")).toContain("safe.directory="); });
   test("GA P0-1: stripCommentsAndStrings stays O(n) (<50ms on 100KB JS/TS) and caches repeated passes", async () => {
-    const { stripCommentsAndStrings } = await import("../forge/truth1-static/closure-hash.ts");
+    const { stripCommentsAndStrings } = await import("../packages/forge/truth1-static/closure-hash.ts");
     const strip = (s: string, lang: "js" | "jsx" = "js") => stripCommentsAndStrings(s, false, true, false, false, lang);
     const bigSrc = "export function fn(a: number, b: number) { const x = a / 2; const y = { k: (a + b) }; return x + y.k; }\n".repeat(1000);
     const measure = () => { const t = performance.now(), out = strip(bigSrc); return [out, performance.now() - t] as const; };

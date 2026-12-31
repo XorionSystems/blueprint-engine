@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { extractWithClang } from "../forge/truth1-static/scip-clang-adapter.ts";
+import { extractWithClang } from "../packages/forge/truth1-static/scip-clang-adapter.ts";
 import { runBpIngest } from "../packages/ingest/src/cli.ts";
 import { DEFAULT_MAX_CLANG_FILES, type IngestCodebaseOptions } from "../packages/ingest/src/codebase-intake.ts";
 import { canonicalJson, sha256Hex } from "../packages/shared/src/canonical.ts";

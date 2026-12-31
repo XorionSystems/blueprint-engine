@@ -3,12 +3,10 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SQL } from "bun";
-import { computeClosureHash } from "../forge/truth1-static/closure-hash.ts";
-import { isAllowedClangBinary, stripPch } from "../forge/truth1-static/scip-clang-adapter.ts";
-import { ingestSanitizerLog } from "../forge/truth2-traces/adapters.ts";
-import { normalizeSqlShape, scrubLiteral } from "../forge/truth2-traces/sanitizer.ts";
-import { buildDecisionCard } from "../packages/decision-cards/src/card.ts";
-import { renderDecisionCardHtml, renderDecisionCardMarkdown } from "../packages/decision-cards/src/renderer.ts";
+import { computeClosureHash } from "../packages/forge/truth1-static/closure-hash.ts";
+import { isAllowedClangBinary, stripPch } from "../packages/forge/truth1-static/scip-clang-adapter.ts";
+import { ingestSanitizerLog } from "../packages/forge/truth2-traces/adapters.ts";
+import { normalizeSqlShape, scrubLiteral } from "../packages/forge/truth2-traces/sanitizer.ts";
 import { PgFactIndex } from "../packages/fact-index/src/pg-fact-index.ts";
 import { PgFetchTicketLimiter, evaluateProvisionalHoldTrigger, registrableDomain, resolveMaxOfMinFixes } from "../packages/grounding/src/policy.ts";
 import { DEFAULT_ALLOWED_HUMAN_ACTORS, assertAuthorizedHuman } from "../packages/grounding/src/provisional-holds.ts";
@@ -114,25 +112,6 @@ describe("Wave 5 P0 Hardening — Security, Standards, Determinism & PG16 Proofs
       expect(utf8Res.status).toBe(400);
       expect(await utf8Res.text()).toContain("INVALID_UTF8");
     } finally { await store.close(); await factIdx.close(); }
-  });
-
-  test("Decision Card renderer strips Unicode Bidi (CVE-2021-42574) and ANSI terminal escape sequences", () => {
-    const trojan = "safe\u202Egnirts\x1B[31mRED\x1B[0m\u2066hidden\u2069";
-    expect(hasBidiOrControl(trojan)).toBe(true);
-    expect(stripControlAndBidi(trojan)).toBe("safegnirtsREDhidden");
-    const card = buildDecisionCard({
-      decision_id: `dec-${trojan}`, reviewer_id: "carter", ir_schema_version: "1.0.0", canonical_contract_bytes: "{}", risk: "R3",
-      touched_fields: ["auth"], rendered_layer1_risks: ["auth"], critic_model_family: "claude", independent_family: true,
-      options: [
-        { option_id: "sq", title: `SQ ${trojan}`, one_line_impact: trojan, kill_criterion: "k", worst_downside: trojan, steelman_against: trojan, is_status_quo: true },
-        { option_id: "opt", title: "Apply", one_line_impact: "ok", kill_criterion: "k", worst_downside: "w", steelman_against: "s" },
-      ],
-    });
-    const md = renderDecisionCardMarkdown(card), html = renderDecisionCardHtml(card);
-    expect(hasBidiOrControl(md)).toBe(false);
-    expect(hasBidiOrControl(html)).toBe(false);
-    expect(md).not.toContain("\x1B");
-    expect(html).not.toContain("\u202E");
   });
 
   test("repo-intake neutralizes hostile .git/config fsmonitor and excludes symlinks, LFS pointers, and bidi paths", async () => {

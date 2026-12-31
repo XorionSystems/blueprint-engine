@@ -99,7 +99,7 @@ export function checkComplexityBudget(root: string, budget: RatchetConfig["compl
       }
     }
   };
-  for (const dir of ["packages", "forge", "migrations", "governance", "bin", "scripts", "src"]) walk(join(root, dir), dir === "migrations", dir === "bin");
+  for (const dir of ["packages", "migrations", "governance", "bin", "scripts", "src"]) walk(join(root, dir), dir === "migrations", dir === "bin");
   if (runtimeDeps > budget.max_runtime_dependencies) errs.push(`RUNTIME_DEPS_EXCEEDED: ${runtimeDeps} > ${budget.max_runtime_dependencies}`);
   if (productLoc > budget.max_product_loc) errs.push(`PRODUCT_LOC_EXCEEDED: ${productLoc} > ${budget.max_product_loc}`);
   if (totalSqlTables > budget.max_total_sql_tables) errs.push(`SQL_TABLES_EXCEEDED: ${totalSqlTables} > ${budget.max_total_sql_tables}`);
@@ -161,18 +161,18 @@ export function checkGlobalRegexStateLint(root: string): string[] {
       }
     }
   };
-  for (const d of ["packages", "forge", "governance", "scripts"]) walk(join(root, d));
+  for (const d of ["packages", "governance", "scripts"]) walk(join(root, d));
   return errs;
 }
 
 const LAYER_RANK: Readonly<Record<string, number>> = {
-  "packages/shared": 0, forge: 1, "packages/overlay": 2, "packages/fact-index": 2, "packages/tenancy": 2,
-  "packages/memo-kernel": 2, "packages/decision-cards": 3, "packages/grounding": 3, "packages/query-plane": 3,
+  "packages/shared": 0, "packages/forge": 1, "packages/overlay": 2, "packages/fact-index": 2, "packages/tenancy": 2,
+  "packages/grounding": 3, "packages/query-plane": 3,
   "packages/governance": 4, "packages/ingest": 4,
 };
 const PURE_DOMAIN_FILES = new Set([
   "packages/shared/src/canonical.ts", "packages/shared/src/stats.ts", "packages/shared/src/provenance.ts",
-  "packages/decision-cards/src/card.ts", "forge/truth2-traces/drift-detector.ts", "forge/truth3-formal/tri-agent.ts",
+  "packages/forge/truth2-traces/drift-detector.ts", "packages/forge/truth3-formal/tri-agent.ts",
 ]);
 const FORBIDDEN_DOMAIN_IO = new Set([
   "node:fs", "fs", "node:fs/promises", "fs/promises", "node:child_process", "child_process",
@@ -182,7 +182,7 @@ const FORBIDDEN_DOMAIN_IO = new Set([
 
 function layerOf(relPath: string): { key: string; rank: number } | null {
   const parts = relPath.split("/");
-  const key = parts[0] === "forge" ? "forge" : parts[0] === "packages" && parts[1] ? `packages/${parts[1]}` : "";
+  const key = parts[0] === "packages" && parts[1] ? `packages/${parts[1]}` : "";
   return key && Object.hasOwn(LAYER_RANK, key) ? { key, rank: LAYER_RANK[key]! } : null;
 }
 
@@ -201,7 +201,6 @@ export function checkArchitectureDag(root: string): string[] {
     }
   };
   walk(join(absRoot, "packages"));
-  walk(join(absRoot, "forge"));
 
   const errs: string[] = [];
   const graph = new Map<string, string[]>();
