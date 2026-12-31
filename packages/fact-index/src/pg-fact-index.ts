@@ -298,6 +298,13 @@ export class PgFactIndex {
     return { neighbors, lexical_candidates: lex.filter((l) => !known.includes(l.node_id)).map((l) => ({ node_id: l.node_id, precision_tier: "LEXICAL_CANDIDATE" as const })) };
   }
 
+  /** Semantic (non-LEXICAL_CANDIDATE) edges whose endpoints both lie in `ids`; used for graph ranking. */
+  async semanticEdgesAmong(ids: ReadonlyArray<string>, cap = 5000): Promise<Array<{ from: string; to: string; precision: PrecisionTier }>> {
+    if (ids.length === 0) return [];
+    const rows = (await this.sql`SELECT from_node_id, to_node_id, precision_tier FROM fact_edges WHERE from_node_id = ANY(${[...ids]}::text[]) AND to_node_id = ANY(${[...ids]}::text[]) AND precision_tier <> 'LEXICAL_CANDIDATE' ORDER BY from_node_id COLLATE "C", to_node_id COLLATE "C" LIMIT ${cap}`) as Array<{ from_node_id: string; to_node_id: string; precision_tier: PrecisionTier }>;
+    return rows.map((r) => ({ from: r.from_node_id, to: r.to_node_id, precision: r.precision_tier }));
+  }
+
   async semanticBlastRadius(targetNodeId: string, maxDepth = 5): Promise<string[]> {
     return (await this.semanticBlastRadiusDetailed(targetNodeId, maxDepth)).dependents.map((d) => d.node_id).sort();
   }

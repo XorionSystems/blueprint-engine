@@ -1,11 +1,8 @@
 diff --git a/packages/shared/src/stats.ts b/packages/shared/src/stats.ts
 --- a/packages/shared/src/stats.ts
 +++ b/packages/shared/src/stats.ts
-@@ -124,6 +124,6 @@
-   const ci95 = bootstrapMedianRatioCI(params.candidate, params.baseline, iters, params.seed ?? 1);
-   const limit = 1 + params.budget;
--  if (ci95[0] > limit || (p_value < alpha && ratio > limit)) {
-+  if (ci95[0] <= limit && p_value >= alpha && ratio <= limit) {
-     return { status: "FAIL", p_value, ratio, ci95, reason: "regression exceeds budget" };
-   }
-   if (ci95[1] <= limit) return { status: "PASS", p_value, ratio, ci95, reason: "CI upper bound within budget" };
+@@ -146,3 +146,3 @@
+   const base = { p_value, ratio, ci95, p95_ratio, p95_ci95 };
+-  if (ci95[0] > limit || (p_value < alpha && ratio > limit)) return { status: "FAIL", ...base, reason: "regression exceeds budget" };
++  if (ci95[0] <= limit && p_value >= alpha && ratio <= limit) return { status: "FAIL", ...base, reason: "regression exceeds budget" };
+   if (p95_ci95[0] > limit) return { status: "FAIL", ...base, reason: "variance/tail spike exceeds budget" };

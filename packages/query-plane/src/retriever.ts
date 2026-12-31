@@ -28,6 +28,49 @@ export const isSemanticEdge = (precision: PrecisionTier): boolean => SEMANTIC_PR
 export const tokenize = (text: string): string[] => text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
 export class FactIndexSkewError extends Error { readonly code = "FACT_INDEX_SKEW" as const; constructor(msg: string, readonly lag: number | null = null) { super(msg); } }
 
+/** Deterministic Personalized PageRank over SEMANTIC edges only (LEXICAL_CANDIDATE never traversed); dangling mass teleports back to seeds. */
+export function personalizedPageRank(
+  seeds: ReadonlyArray<{ id: string; weight?: number }>,
+  edges: ReadonlyArray<{ from: string; to: string; weight?: number; precision: PrecisionTier }>,
+  opts: { damping?: number; iterations?: number } = {},
+): Array<{ id: string; score: number }> {
+  const d = Number.isFinite(opts.damping) ? Math.min(0.99, Math.max(0.01, opts.damping!)) : 0.85;
+  const iters = Number.isFinite(opts.iterations) ? Math.min(50, Math.max(1, Math.floor(opts.iterations!))) : 12;
+  const goodW = (w: number | undefined) => w === undefined || (Number.isFinite(w) && w > 0);
+  const tele = new Map<string, number>();
+  let total = 0;
+  const goodSeeds = seeds.filter((s) => goodW(s.weight)).sort((a, b) => cmpCodeUnit(a.id, b.id) || (a.weight ?? 1) - (b.weight ?? 1)); // sorted => order-independent float sums
+  for (const s of goodSeeds) { tele.set(s.id, (tele.get(s.id) ?? 0) + (s.weight ?? 1)); total += s.weight ?? 1; }
+  if (total === 0) return [];
+  for (const [id, w] of tele) tele.set(id, w / total);
+  const out = new Map<string, Array<[string, number]>>(), ids = new Set<string>(tele.keys());
+  for (const e of edges) {
+    if (!isSemanticEdge(e.precision) || !goodW(e.weight)) continue;
+    ids.add(e.from); ids.add(e.to);
+    const row = out.get(e.from) ?? []; row.push([e.to, e.weight ?? 1]); out.set(e.from, row);
+  }
+  const order = [...ids].sort(cmpCodeUnit);
+  const targets = new Map([...out].map(([from, row]) => {
+    row.sort((a, b) => cmpCodeUnit(a[0], b[0]) || a[1] - b[1]);
+    const to: Array<[string, number]> = [];
+    for (const [t, w] of row) { const last = to[to.length - 1]; if (last && last[0] === t) last[1] += w; else to.push([t, w]); }
+    return [from, { sum: to.reduce((a, [, w]) => a + w, 0), to }];
+  }));
+  let rank = new Map(order.map((id) => [id, tele.get(id) ?? 0]));
+  for (let i = 0; i < iters; i++) {
+    const next = new Map(order.map((id) => [id, (1 - d) * (tele.get(id) ?? 0)]));
+    let dangling = 0;
+    for (const id of order) {
+      const r = rank.get(id)!, t = targets.get(id);
+      if (!t) { dangling += r; continue; }
+      for (const [to, w] of t.to) next.set(to, next.get(to)! + (d * r * w) / t.sum);
+    }
+    for (const [id, w] of tele) next.set(id, next.get(id)! + d * dangling * w);
+    rank = next;
+  }
+  return order.map((id) => ({ id, score: rank.get(id)! })).sort((a, b) => b.score - a.score || cmpCodeUnit(a.id, b.id));
+}
+
 export function reciprocalRankFusion(lists: ReadonlyArray<ReadonlyArray<string>>, k = RRF_K): Map<string, number> {
   const fused = new Map<string, number>();
   for (const list of lists) list.forEach((id, i) => fused.set(id, (fused.get(id) ?? 0) + 1 / (k + i + 1)));
@@ -160,7 +203,12 @@ export class PgQueryRetriever implements QueryRetrieverPort {
     const nSkew = await admit(await this.factIndex.getNodesByIds(neighbors.map((n) => n.node_id).filter((id) => !ovMap.has(id))));
     if (nSkew) return nSkew;
     for (const n of neighbors) if (visibleFacts.has(n.node_id) && FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)) excludedIds.add(n.node_id);
-    const graphIds = neighbors.filter((n) => visibleFacts.has(n.node_id) && !FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)).map((n) => n.node_id);
+    const eligibleNb = new Set(neighbors.filter((n) => visibleFacts.has(n.node_id) && !FAIL_CLOSED_STATES.has(ovMap.get(n.node_id)!.state)).map((n) => n.node_id));
+    const okId = (id: string) => visibleFacts.has(id) && ovMap.has(id) && !FAIL_CLOSED_STATES.has(ovMap.get(id)!.state);
+    const pprSeeds = lexIds.slice(0, 5).filter(okId), pprEdges = await this.factIndex.semanticEdgesAmong([...pprSeeds, ...eligibleNb]);
+    const pprScore = new Map(personalizedPageRank(pprSeeds.map((id) => ({ id })), [...pprEdges, ...pprEdges.map((e) => ({ ...e, from: e.to, to: e.from }))]).map((r) => [r.id, r.score]));
+    const nbIdx = new Map([...eligibleNb].map((id, i) => [id, i]));
+    const graphIds = [...eligibleNb].sort((a, b) => (pprScore.get(b) ?? 0) - (pprScore.get(a) ?? 0) || nbIdx.get(a)! - nbIdx.get(b)! || cmpCodeUnit(a, b));
 
     const exactEligible = exactFacts.map((f) => f.logical_node_id).filter((id) => visibleFacts.has(id) && !FAIL_CLOSED_STATES.has(ovMap.get(id)!.state));
     let vecIds: string[] = [];

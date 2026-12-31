@@ -1,3 +1,4 @@
+import { createPublicKey, verify } from "node:crypto";
 import { handleAdvisoryScanResult, resolveMaxOfMinFixes, type ScannerResult } from "./policy.ts";
 
 export const S1_MAX_PAYLOAD_BYTES = 1024 * 1024;
@@ -105,9 +106,34 @@ export const parseGhsa = (raw: string | Uint8Array): ParsedAdvisory => mergeAdvi
 export type ProvenanceKind = "sigstore" | "slsa" | "gpg";
 export interface ParsedRelease { tag_name: string; commit_sha: string; assets: Array<{ name: string; sha256: string }>; provenance_kind: ProvenanceKind | null; provenance_verified: boolean; }
 
-const SHA1_RE = /^[0-9a-f]{40}$/, SHA256_RE = /^(?:sha256:)?([0-9a-f]{64})$/;
+const SHA1_RE = /^[0-9a-f]{40}$/, SHA256_HEX_RE = /^[0-9a-f]{64}$/, SHA256_RE = /^(?:sha256:)?([0-9a-f]{64})$/;
 
-export function parseGithubRelease(raw: string | Uint8Array): ParsedRelease {
+const B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, DSSE_DEFAULT_MAX = 262_144, DSSE_MAX_SIGS = 16;
+
+/** Offline DSSE 1.0.2 + Ed25519 + in-toto Statement/v1 check; true only if a trusted key signed a statement binding every asset sha256. Never throws. */
+function verifyDsse(env: unknown, assets: ReadonlyArray<{ name: string; sha256: string }>, trusted: Readonly<Record<string, string>>, maxBytes: number, commit: string): boolean {
+  try {
+    if (assets.length === 0) return false;
+    if (!env || typeof env !== "object" || Array.isArray(env) || Buffer.byteLength(JSON.stringify(env), "utf8") > Math.min(maxBytes, S1_MAX_PAYLOAD_BYTES)) return false;
+    const e = env as Obj, type = e.payloadType, b64 = e.payload, sigs = e.signatures;
+    if (type !== "application/vnd.in-toto+json" || typeof b64 !== "string" || !B64_RE.test(b64) || !Array.isArray(sigs) || sigs.length === 0 || sigs.length > DSSE_MAX_SIGS) return false;
+    const payload = Buffer.from(b64, "base64");
+    const pae = Buffer.concat([Buffer.from(`DSSEv1 ${Buffer.byteLength(type, "utf8")} ${type} ${payload.length} `, "utf8"), payload]);
+    const signed = sigs.some((s) => {
+      const sg = s as Obj | null;
+      if (!sg || typeof sg.keyid !== "string" || typeof sg.sig !== "string" || !B64_RE.test(sg.sig) || !Object.hasOwn(trusted, sg.keyid) || typeof trusted[sg.keyid] !== "string") return false;
+      try { const key = createPublicKey(trusted[sg.keyid]!); return key.asymmetricKeyType === "ed25519" && verify(null, pae, key, Buffer.from(sg.sig, "base64")); } catch { return false; }
+    });
+    if (!signed) return false;
+    const st = reqObj(loadBoundedJson(payload), "statement"), subjects = arr(st.subject, "subject");
+    if (st._type !== "https://in-toto.io/Statement/v1" || st.predicateType !== "https://slsa.dev/provenance/v1") return false;
+    const deps = ((st.predicate as Obj | undefined)?.buildDefinition as Obj | undefined)?.resolvedDependencies; // bind the signed statement to this release's commit (anti-replay)
+    if (!Array.isArray(deps) || !deps.some((d) => { const g = ((d as Obj | null)?.digest as Obj | undefined)?.gitCommit; return typeof g === "string" && SHA1_RE.test(g) && g === commit; })) return false;
+    return assets.every((a) => SHA256_HEX_RE.test(a.sha256) && subjects.some((s) => { const so = s as Obj | null; const dg = so && typeof so.digest === "object" && so.digest && !Array.isArray(so.digest) ? (so.digest as Obj).sha256 : null; return !!so && so.name === a.name && typeof dg === "string" && SHA256_HEX_RE.test(dg) && dg === a.sha256; }));
+  } catch { return false; }
+}
+
+export function parseGithubRelease(raw: string | Uint8Array, opts: { trustedKeys?: Readonly<Record<string, string>>; maxDsseBytes?: number } = {}): ParsedRelease {
   const o = reqObj(loadBoundedJson(raw), "release"), tag = reqStr(o.tag_name, "tag_name"), commit = str(o.commit_sha)?.toLowerCase() ?? null;
   if (commit === null || !SHA1_RE.test(commit)) throw new S1ParseError("MUTABLE_TAG_NO_COMMIT_SHA", tag);
   const assetsRaw = arr(o.assets, "assets");
@@ -127,8 +153,12 @@ export function parseGithubRelease(raw: string | Uint8Array): ParsedRelease {
   let kind: ProvenanceKind | null = null, verified = false;
   if (o.provenance !== undefined && o.provenance !== null) {
     const p = reqObj(o.provenance, "provenance"), k = str(p.type);
-    // CORE-7 fail-closed: never trust caller-asserted booleans until an Apache-2.0 cryptographic verifier checks the attestation.
-    if (k === "sigstore" || k === "slsa" || k === "gpg") { kind = k; verified = false; }
+    // CORE-7 fail-closed: caller-asserted booleans are ignored; only an offline-verified DSSE envelope signed by a trusted key sets verified.
+    if (k === "sigstore" || k === "slsa" || k === "gpg") {
+      kind = k;
+      const bundle = p.bundle as Obj | undefined, env = p.dsse ?? (bundle && typeof bundle === "object" ? bundle.dsseEnvelope : undefined);
+      verified = k !== "gpg" && env !== undefined && opts.trustedKeys !== undefined && verifyDsse(env, assets, opts.trustedKeys, opts.maxDsseBytes ?? DSSE_DEFAULT_MAX, commit);
+    }
   }
   return { tag_name: tag, commit_sha: commit, assets, provenance_kind: kind, provenance_verified: verified };
 }
