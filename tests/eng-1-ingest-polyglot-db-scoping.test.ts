@@ -53,7 +53,7 @@ describe("ENG-1 #2 DB schema graph", () => {
     db.run("create table users(id integer primary key)"); db.run("create table posts(id integer primary key, uid integer references users(id))"); db.close();
     mkdirSync(join(d, "mig")); writeFileSync(join(d, "mig", "001.sql"), "create table orgs(id int);\ncreate table teams(id int, org_id int references orgs(id));\n");
     const g = buildDbSchemaGraph("r1", { sqlite: ingestSqliteSchema(dbp, { sqliteVersion: "3.51.3" }), migrations: ingestMigrationDir(join(d, "mig")) });
-    expect(g.nodes.every((n) => n.precision_tier === "SCHEMA_VERIFIED")).toBe(true);
+    expect(g.nodes.filter((n) => n.file_path === "db:sqlite").every((n) => n.precision_tier === "SCHEMA_VERIFIED")).toBe(true);
     const ids = new Set(g.nodes.map((n) => n.logical_node_id));
     for (const id of ["db:unmapped:r1/main.users", "db:unmapped:r1/main.posts.uid", "db:unmapped:r1/main.teams"]) expect(ids.has(id)).toBe(true);
     expect(g.nodes.some((n) => n.kind === "db_migration")).toBe(true);

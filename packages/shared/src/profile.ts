@@ -1,5 +1,4 @@
 /** `.blueprint/profile.json` (bp-profile/1.0) strict loader. Zero-dep. Precedence: floors > cli > env > profile.json > goal preset > stack preset > defaults. */
-import { isAbsolute, relative, resolve } from "node:path";
 import schema from "../../../schemas/profile.v1.schema.json";
 import { readBlueprintFile } from "./boundary-id.ts";
 import { canonicalJson, sha256Hex } from "./canonical.ts";
@@ -53,7 +52,7 @@ const D = "\\d+";
 /** Per-runner safe argv allowlist: no `--version`/`--help`/collect-only/dry-run style flags that turn the gate into a no-op. */
 const RUNNER_ARGS: Record<string, RegExp> = {
   bun: new RegExp(`^(?:test|--bail|--randomize|--timeout|--timeout=${D}|--concurrency=${D})$`), pytest: new RegExp(`^(?:-q|-x|-v|--tb=short|--tb=line|--maxfail=${D})$`),
-  go: /^(?:test|-v|-race|-count=1|-short|-timeout=\d+(?:ns|us|ms|s|m|h))$/, cargo: /^(?:test|--quiet|--no-fail-fast|--release)$/, ctest: new RegExp(`^(?:--output-on-failure|--stop-on-failure|--parallel=${D})$`),
+  go: /^(?:test|-v|-race|-count=1|-timeout=\d+(?:ns|us|ms|s|m|h))$/, cargo: /^(?:test|--quiet|--no-fail-fast|--release)$/, ctest: new RegExp(`^(?:--output-on-failure|--stop-on-failure|--parallel=${D})$`),
   vitest: /^(?:run|--bail=1|--reporter=verbose)$/, jest: /^(?:--ci|--bail|--runInBand)$/,
 };
 function checkRunnerArgs(bin: string | undefined, args: string[]): void {
@@ -72,7 +71,7 @@ export function loadProjectProfile(repoRoot: string, cliOverrides: J = {}, envOv
   const tr = (resolved.test_runner as J | undefined) ?? {};
   for (const k of ["impacted_args", "full_args"]) { const args = (tr[k] as string[] | undefined) ?? []; if (args.some((a) => /[;&|`$<>\n]/.test(a))) throw new Error("PROFILE_INVALID: test_runner args contain shell metacharacters"); checkRunnerArgs(bin as string | undefined, args); }
   const tu = (resolved.ingest as J | undefined)?.tu_cache;
-  if (typeof tu === "string" && tu !== "off") { const r = relative(resolve(repoRoot), resolve(repoRoot, tu)); if (tu.split(/[\\/]/).includes("..") || r === ".." || r.startsWith("..") || isAbsolute(r)) throw new Error("PROFILE_INVALID: ingest.tu_cache must stay inside the repo"); }
+  if (tu !== undefined && tu !== "off") throw new Error('PROFILE_INVALID_TU_CACHE: ingest.tu_cache may only be "off"; a repo profile can never choose a cache dir (use --tu-cache-dir / BP_TU_CACHE_DIR)');
   const profile = freeze(JSON.parse(canonicalJson(resolved)) as ProjectProfile);
   return Object.freeze({ profile, profile_sha256: sha256Hex(canonicalJson(profile)) });
 }

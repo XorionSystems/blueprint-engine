@@ -219,7 +219,7 @@ export function buildDbSchemaGraph(repoId: string, opts: { pg?: PgSchema | PgSch
   const pgs = arr(opts.pg), sqs = arr(opts.sqlite), base = resolveLogicalDb(opts.boundaryMap, repoId, opts.logicalDb), multi = pgs.length + sqs.length > 1;
   const defSchema = sqs.length > 0 && pgs.length === 0 ? "main" : "public";
   // per-input logical db: db_aliases[key] (db name / file label) wins; with several inputs and no alias a stable per-input suffix keeps `public.users` of two DBs apart
-  let ldb = base, src: { sourceKind: string; artifactSha256: string | null | undefined } = { sourceKind: "sql_ast", artifactSha256: null };
+  let ldb = base, src: { sourceKind: string; artifactSha256: string | null | undefined } = { sourceKind: "migration_regex", artifactSha256: null };
   const useInput = (key: string) => { ldb = opts.boundaryMap?.db_aliases?.[key] ?? (multi ? `${base}@${key}` : base); };
   const qs = (q: string): [string, string] => { const i = q.indexOf("\0"); return i < 0 ? [defSchema, q] : [q.slice(0, i), q.slice(i + 1)]; };
   const tid = (q: string, c?: string) => { const [schema, table] = qs(q); return makeBoundaryId({ kind: "db", logical_db: ldb, schema, table, ...(c !== undefined ? { column: c } : {}) }); };
@@ -251,7 +251,7 @@ export function buildDbSchemaGraph(repoId: string, opts: { pg?: PgSchema | PgSch
     }
   }
   for (const m of arr(opts.migrations)) {
-    ldb = base; src = { sourceKind: "sql_ast", artifactSha256: m.migrations_sha256 };
+    ldb = base; src = { sourceKind: "migration_regex", artifactSha256: m.migrations_sha256 };
     const ddl = ((m as unknown as { ddl?: Array<{ file: string; creates: Array<{ table: string; refs: string[]; columns?: string[] }> }> }).ddl) ?? [];
     for (const f of m.files) { const mid = `db:${repoId}:migration:${m.dir_name}/${f.file}`; node(mid, `${m.dir_name}/${f.file}`, "db_migration", `${m.dir_name}/${f.file}`); }
     for (const d of ddl) for (const c of d.creates) { table(c.table, `${m.dir_name}/${d.file}`); for (const cn of c.columns ?? []) col(c.table, cn, `${m.dir_name}/${d.file}`); edge(`db:${repoId}:migration:${m.dir_name}/${d.file}`, tid(c.table), "DEFINES"); for (const r of c.refs) fk(c.table, r, `${m.dir_name}/${d.file}`); }

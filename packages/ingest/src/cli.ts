@@ -117,7 +117,7 @@ export async function runBpIngest(opts: RunBpIngestOptions): Promise<IngestBundl
       const closureComplete = !codes.includes("CLOSURE_INCOMPLETE_UNVERIFIED"), nodeId = `repo:${repo.repo_id}`, depClosureSha = codebase.closure.closure_hash ?? `sha256:${bundle_sha256}`, srcTime = new Date().toISOString();
       const nonOmit = codes.includes("MIGRATION_DUPLICATE_PREFIX") ? (["schema_drop"] as const) : [], driftFlags = codes.slice(0, 8), taintFlags = blocks.length > 0 ? ["INGEST_BLOCKS_PRESENT"] : [];
       const dbNodes = db_graph.nodes, dbEdges = db_graph.edges;
-      const verified = codebase.graph.nodes.filter((n) => n.kind !== "boundary" && n.precision_tier === "COMPILER_EXACT" || n.precision_tier === "SCHEMA_VERIFIED");
+      const verified = codebase.graph.nodes.filter((n) => n.kind !== "boundary" && (n.precision_tier === "COMPILER_EXACT" || n.precision_tier === "SCHEMA_VERIFIED"));
       const verifiedIds = new Set(verified.map((n) => n.logical_node_id)), verifiedById = new Map(verified.map((n) => [n.logical_node_id, n]));
       const depsByFrom = new Map<string, Array<{ to_node_id: string; precision: "COMPILER_EXACT" | "SCHEMA_VERIFIED" }>>();
       const addDep = (from: string, to: string, precision: "COMPILER_EXACT" | "SCHEMA_VERIFIED") => {
@@ -221,7 +221,7 @@ function parseArgs(argv: string[]) {
     else if (a === "--max-graph-edges") o.maxGraphEdges = parseIntFlag(a, val(), 1);
     else if (a === "--max-file-bytes") o.maxFileBytes = parseIntFlag(a, val(), 1);
     else if (a === "--repo-id") { const v = val().trim(); if (!v) throw new Error(`${a} requires a value`); o.repoId = v; }
-    else if (a === "--logical-db") { const v = val().trim(); if (!v) throw new Error(`${a} requires a value`); o.logicalDb = v; }
+    else if (a === "--logical-db") { const v = val().trim(); if (!v || /^unmapped:/i.test(v)) throw new Error(`${a} requires a non-empty, non-"unmapped:" value`); o.logicalDb = v; }
     else if (a === "--scip") o.scip.push(...val().split(",").map((x) => x.trim()).filter(Boolean));
     else if (a === "--auto") o.auto = true;
     else if (a === "--json") o.json = true;
@@ -259,7 +259,7 @@ export async function main(argv: string[]): Promise<number> {
   try { profileIngest = loadProjectProfile(resolve(args.repo)).profile.ingest; } catch (e) { console.error(`bp-ingest: ${(e as Error).message}`); return 2; }
   const pi = (k: string) => profileIngest[k] as number | string | undefined; // CLI flags win over .blueprint/profile.json
   codebaseOptsObj.maxClangFiles ??= pi("max_clang_files") as number | undefined; codebaseOptsObj.frontendTimeoutMs ??= pi("frontend_timeout_ms") as number | undefined;
-  codebaseOptsObj.maxGraphNodes ??= pi("max_graph_nodes") as number | undefined; codebaseOptsObj.maxGraphEdges ??= pi("max_graph_edges") as number | undefined; codebaseOptsObj.tuCacheDir ??= pi("tu_cache") as string | undefined;
+  codebaseOptsObj.maxGraphNodes ??= pi("max_graph_nodes") as number | undefined; codebaseOptsObj.maxGraphEdges ??= pi("max_graph_edges") as number | undefined; if (!codebaseOptsObj.tuCacheDir && !process.env.BP_TU_CACHE_DIR && pi("tu_cache") === "off") codebaseOptsObj.tuCacheDir = "off"; // cli > env > profile; profile may only disable
   for (const k of Object.keys(codebaseOptsObj) as Array<keyof IngestCodebaseOptions>) if (codebaseOptsObj[k] === undefined) delete codebaseOptsObj[k];
   if (args.auto) await autoDetect(args, codebaseOptsObj);
   let bundle: IngestBundle;

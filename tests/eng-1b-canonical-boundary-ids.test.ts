@@ -70,7 +70,7 @@ describe("ENG-1B canonical boundary ids", () => {
     const b = await runBpIngest({ repoRoot: d, migrationDirs: ["migrations"], repoId: "billing" });
     const ids = new Set(b.db_graph.nodes.map((n) => n.logical_node_id));
     for (const id of ["db:core/app.users", "db:core/app.users.org_id", "db:core/app.orgs"]) expect(ids.has(id)).toBe(true);
-    expect(b.db_graph.nodes.every((n) => n.precision_tier === "SCHEMA_VERIFIED")).toBe(true);
+    expect(b.db_graph.nodes.every((n) => n.precision_tier === "LEXICAL_CANDIDATE")).toBe(true); // regex-scraped migration DDL is never SCHEMA_VERIFIED
     expect(b.db_graph.edges.some((e) => e.edge_kind === "REFERENCES_FK" && e.from_node_id === "db:core/app.users" && e.to_node_id === "db:core/app.orgs")).toBe(true);
     expect(b.db_graph.edges.some((e) => e.edge_kind === "HAS_COLUMN")).toBe(true);
     expect(b.boundary_warnings).toEqual([]);
@@ -149,7 +149,7 @@ describe("ENG-1B fix pass: injective ids, RD-3 wiring, fail-closed profile", () 
     const bnd = b.codebase.graph.nodes.filter((n) => n.kind === "boundary");
     expect(bnd.length).toBeGreaterThan(0); expect(bnd.every((n) => n.precision_tier === "LEXICAL_CANDIDATE")).toBe(true);
     expect(bnd.some((n) => n.logical_node_id === "http:svc/ANY/ping")).toBe(true); expect(bnd.some((n) => n.logical_node_id.includes("/GET/"))).toBe(false);
-    expect(b.db_graph.nodes.filter((n) => n.kind === "db_table").every((n) => n.precision_tier === "SCHEMA_VERIFIED")).toBe(true);
+    expect(b.db_graph.nodes.filter((n) => n.kind === "db_table").every((n) => n.precision_tier === "LEXICAL_CANDIDATE")).toBe(true);
     expect(b.profile_sha256).toMatch(/^[0-9a-f]{64}$/);
   });
   test("P1-3 maxGraphNodes: no dangling boundary edges", () => {
@@ -172,10 +172,10 @@ describe("ENG-1B fix pass: injective ids, RD-3 wiring, fail-closed profile", () 
     expect(multi.nodes.filter((n) => n.kind === "db_table" && n.symbol_name === "main.Order Items").length).toBe(2); // suffix keeps same-named tables apart
     expect(multi.nodes.some((n) => n.logical_node_id === "db:core%40sqlite0/main.Order%20Items")).toBe(true);
   });
-  test("P1-2 buildDbSchemaGraph throw => DB_SCHEMA_INGEST_FAILED block, bundle still produced", async () => {
+  test("P1-2 empty logical_db in boundary map fails closed at load", async () => {
     const d = mkTmp(); gitCommitRepo(d, { ".blueprint/boundary-map.json": JSON.stringify({ service: "s", logical_db: "" }), "m/001.sql": "create table t(id int);\n", "x.txt": "x\n" });
     const b = await runBpIngest({ repoRoot: d, migrationDirs: ["m"], repoId: "r" });
-    expect(b.bundle_sha256).toMatch(/^[0-9a-f]{64}$/); expect(b.blocks.some((x) => x.code === "DB_SCHEMA_INGEST_FAILED")).toBe(true); expect(b.db_graph.nodes).toEqual([]);
+    expect(b.blocks.some((x) => x.code === "BOUNDARY_MAP_INVALID")).toBe(true);
   });
   test("P1-4 dangling + escaping symlinks, unknown keys, tu_cache escape, argv order", () => {
     for (const [file, load, code] of [["profile.json", loadProjectProfile, "PROFILE_SYMLINK_ESCAPE"], ["boundary-map.json", loadRepoBoundaryMap, "BOUNDARY_MAP_SYMLINK_ESCAPE"]] as const) {
@@ -187,7 +187,9 @@ describe("ENG-1B fix pass: injective ids, RD-3 wiring, fail-closed profile", () 
     const prof = (o: unknown) => repoWith({ ".blueprint/profile.json": JSON.stringify(o) });
     expect(() => loadProjectProfile(prof({ ingest: { tu_cache: "../escape" } }))).toThrow("tu_cache"); expect(() => loadProjectProfile(prof({ ingest: { tu_cache: "/tmp/x" } }))).toThrow("tu_cache");
     expect(() => loadProjectProfile(prof({ ingest: { max_graph_nodes: 50001 } }))).toThrow("PROFILE_INVALID"); expect(() => loadProjectProfile(prof({ ingest: { max_clang_files: 2001 } }))).toThrow("PROFILE_INVALID"); expect(() => loadProjectProfile(prof({ ingest: { max_graph_edges: 200001 } }))).toThrow("PROFILE_INVALID");
-    expect(loadProjectProfile(prof({ ingest: { tu_cache: ".cache/tu" } })).profile.ingest.tu_cache).toBe(".cache/tu");
+    expect(() => loadProjectProfile(prof({ ingest: { tu_cache: ".cache/tu" } }))).toThrow("PROFILE_INVALID_TU_CACHE");
+    expect(loadProjectProfile(prof({ ingest: { tu_cache: "off" } })).profile.ingest.tu_cache).toBe("off");
+    expect(() => loadProjectProfile(prof({ test_runner: { bin: "go", impacted_args: ["test", "-short"] } }))).toThrow("PROFILE_INVALID_TEST_RUNNER_ARGS");
     expect(loadProjectProfile(prof({ test_runner: { bin: "bun", impacted_args: ["--timeout", "5000", "--bail", "test"] } })).profile.test_runner.impacted_args).toEqual(["--timeout", "5000", "--bail", "test"]);
     expect(loadProjectProfile(repoWith({})).profile_sha256).toMatch(/^[0-9a-f]{64}$/);
   });
@@ -213,5 +215,51 @@ describe("ENG-1B fix pass: injective ids, RD-3 wiring, fail-closed profile", () 
     expect(new Set([base.bundle_sha256, prof.bundle_sha256, map.bundle_sha256, ldb.bundle_sha256]).size).toBe(4);
     expect(prof.profile_sha256).not.toBe(base.profile_sha256);
     expect(base.boundary_warnings.length).toBe(1); expect(map.boundary_warnings.length).toBe(1); expect(ldb.boundary_warnings).toEqual([]);
+  });
+});
+
+describe("ENG-1B fix pass C", () => {
+  const SHA = "a".repeat(64);
+  test("P1-A profile can never redirect tu_cache nor override BP_TU_CACHE_DIR=off", async () => {
+    const prof = (o: unknown) => repoWith({ ".blueprint/profile.json": JSON.stringify(o) });
+    for (const v of [".cache/tu", "/tmp/x"]) expect(() => loadProjectProfile(prof({ ingest: { tu_cache: v } }))).toThrow("PROFILE_INVALID_TU_CACHE");
+    expect(loadProjectProfile(prof({ ingest: { tu_cache: "off" } })).profile.ingest.tu_cache).toBe("off");
+    const { main } = await import("../packages/ingest/src/cli.ts");
+    const d = mkTmp(); gitCommitRepo(d, { ".blueprint/profile.json": JSON.stringify({ ingest: { tu_cache: "off" } }), "a.txt": "x\n" });
+    const prev = process.env.BP_TU_CACHE_DIR; process.env.BP_TU_CACHE_DIR = "off";
+    try { expect(await main(["--repo", d, "--json"])).toBe(0); } finally { if (prev === undefined) delete process.env.BP_TU_CACHE_DIR; else process.env.BP_TU_CACHE_DIR = prev; }
+    expect(await main(["--repo", d, "--logical-db", "Unmapped:x"])).toBe(2);
+  });
+  test("P1-B live sqlite catalog earns SCHEMA_VERIFIED; migration regex stays LEXICAL_CANDIDATE", async () => {
+    const d = mkTmp(), dbp = join(d, "live.db"), db = new Database(dbp); db.run("CREATE TABLE invoices (id INTEGER PRIMARY KEY, status TEXT)"); db.close();
+    const g = buildDbSchemaGraph("r", { sqlite: ingestSqliteSchema(dbp, { sqliteVersion: "3.51.3" }), logicalDb: "core" });
+    const t = g.nodes.find((n) => n.logical_node_id === "db:core/main.invoices")!;
+    expect(t.precision_tier).toBe("SCHEMA_VERIFIED");
+    const r = repoWith({ "m/001.sql": "create table invoices(id int);\n" });
+    expect(buildDbSchemaGraph("r", { migrations: ingestMigrationDir(join(r, "m")), logicalDb: "core" }).nodes.find((n) => n.kind === "db_table")!.precision_tier).toBe("LEXICAL_CANDIDATE");
+    expect(classifyBoundaryAuthority({ sourceKind: "migration_regex", artifactSha256: SHA })).toBe("LEXICAL_CANDIDATE");
+    const repo = mkTmp(); gitCommitRepo(repo, { "a.txt": "x\n" });
+    const b = await runBpIngest({ repoRoot: repo, sqlitePaths: [dbp], repoId: "r", logicalDb: "core" });
+    // host SQLite below the 3.51.3 floor fails closed (no db nodes) instead of earning a verified tier
+    if (b.blocks.some((x) => x.code === "SQLITE_VERSION_FLOOR")) expect(b.db_graph.nodes).toEqual([]);
+    else expect(b.db_graph.nodes.some((n) => n.logical_node_id === "db:core/main.invoices" && n.precision_tier === "SCHEMA_VERIFIED")).toBe(true);
+  });
+  test("P1-C many seams hitting one boundary under a tight cap: zero dangling edges", () => {
+    const seams = [1, 2, 3, 4, 5, 6].map((i) => ({ kind: "HTTP_ROUTE", file: `f${i}.ts`, line: i, evidence: 'app.get("/same", h)', name: "/same", precision_tier: "LEXICAL_CANDIDATE" }));
+    for (const cap of [2, 3, 4, 5]) {
+      const g = buildCodeGraph("/x", { repo_id: "r", files: [] } as never, [], seams as never, { maxGraphNodes: cap, boundaryMap: { service: "s" } });
+      const ids = new Set(g.nodes.map((n) => n.logical_node_id)); ids.add("repo:r");
+      expect(g.edges.every((e) => ids.has(e.from_node_id) && ids.has(e.to_node_id))).toBe(true);
+    }
+  });
+  test("P2 unmapped:/empty namespaces rejected; non-regular .blueprint file rejected; oversized rejected; producer/consumer join", () => {
+    for (const m of [{ service: "unmapped:x" }, { service: "s", logical_db: "UNMAPPED:y" }, { service: "s", logical_db: "" }, { service: "s", event_bus: "unmapped:b" }]) expect(() => loadRepoBoundaryMap(repoWith({ ".blueprint/boundary-map.json": JSON.stringify(m) }))).toThrow("BOUNDARY_MAP_INVALID");
+    expect(() => loadProjectProfile(repoWith({ ".blueprint/profile.json": JSON.stringify({ stack: ["x".repeat(300000)] }) }))).toThrow("PROFILE_NOT_REGULAR_OR_TOO_LARGE");
+    const d = repoWith({}); mkdirSync(join(d, ".blueprint", "profile.json"), { recursive: true }); expect(() => loadProjectProfile(d)).toThrow("PROFILE_NOT_REGULAR_OR_TOO_LARGE");
+    const repo = (id: string) => ({ repo_id: id, files: [] }) as never;
+    const prod = buildCodeGraph("/x", repo("a"), [], [{ kind: "HTTP_ROUTE", file: "api.ts", line: 3, evidence: 'app.get("/v1/invoices/:id", h)', name: "/v1/invoices/:id", precision_tier: "LEXICAL_CANDIDATE" }] as never, { boundaryMap: { service: "billing" } });
+    const cons = buildCodeGraph("/y", repo("b"), [], [{ kind: "CUSTOM", file: "c.ts", line: 9, evidence: 'fetch("https://billing.internal/v1/invoices/inv_123")', precision_tier: "LEXICAL_CANDIDATE" }] as never, { boundaryMap: { service: "web", upstream_base_urls: { "https://billing.internal": "billing" } } });
+    const p = prod.edges.find((e) => e.edge_kind === "IMPLEMENTS_SEAM")!.to_node_id, c = cons.edges.find((e) => e.edge_kind === "CONSUMES_BOUNDARY")!.to_node_id;
+    expect(p).toBe("http:billing/GET/v1/invoices/{param}"); expect(p).toBe(c);
   });
 });

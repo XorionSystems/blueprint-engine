@@ -304,7 +304,7 @@ export function buildCodeGraph(repoRoot: string, repo: IngestedRepo, clangByFile
     const label = s.name ? `${s.kind}:${s.name}` : s.kind;
     addContained({ logical_node_id: `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`, file_path: s.file, symbol_name: label, kind: "seam", line: s.line, precision_tier: s.precision_tier, summary_text: `Seam ${label} (${s.precision_tier}) at ${s.file}:${s.line}` }, "EXPOSES_SEAM");
     const link = seamBoundaryLink(s, repo.repo_id, opts.boundaryMap), seamId = `seam:${repo.repo_id}:${s.file}:${s.line}#${label}`;
-    if (link && (nodeMap.has(link.boundary_id) || nodeMap.size < maxNodes)) { // boundary node is repo-neutral; edge from_node_id stays repo-owned; RD-3: regex seams are never verified
+    if (link && nodeMap.has(seamId) && (nodeMap.has(link.boundary_id) || nodeMap.size < maxNodes)) { // boundary node is repo-neutral; edge from_node_id stays repo-owned; RD-3: regex seams are never verified
       const auth = classifyBoundaryAuthority(link); assertBoundaryAnchor(auth, link);
       if (!nodeMap.has(link.boundary_id)) nodeMap.set(link.boundary_id, { logical_node_id: link.boundary_id, file_path: ".", symbol_name: link.boundary_id, kind: "boundary", line: null, precision_tier: "LEXICAL_CANDIDATE", summary_text: `Boundary ${link.boundary_id}` });
       addEdge(seamId, link.boundary_id, link.edge_kind, "LEXICAL_CANDIDATE");

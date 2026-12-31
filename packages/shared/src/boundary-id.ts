@@ -1,5 +1,5 @@
 /** Canonical, deterministic, repo-neutral boundary IDs + per-repo boundary map + RD-3 anchor authority. Zero-dep, no network. */
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 
 export const BOUNDARY_MAP_REQUIRED = "BOUNDARY_MAP_REQUIRED";
@@ -79,7 +79,9 @@ export function readBlueprintFile(repoRoot: string, name: string, code: string):
     return real;
   };
   const dir = chk(join(repoRoot, ".blueprint")), f = dir && chk(join(dir, name));
-  return f ? readFileSync(f, "utf8") : null;
+  if (!f) return null;
+  const ts = statSync(f); if (!ts.isFile() || ts.size > 262144) throw new Error(`${code}_NOT_REGULAR_OR_TOO_LARGE: ${name} must be a regular file <= 256 KiB`);
+  return readFileSync(f, "utf8");
 }
 /** Reads optional `.blueprint/boundary-map.json` (symlink-confined). null = unmapped; malformed => throws (fail closed). */
 export function loadRepoBoundaryMap(repoRoot: string): RepoBoundaryMap | null {
@@ -89,6 +91,8 @@ export function loadRepoBoundaryMap(repoRoot: string): RepoBoundaryMap | null {
   const rec = (v: unknown) => v === undefined || (typeof v === "object" && v !== null && !Array.isArray(v) && Object.values(v).every((x) => typeof x === "string"));
   if (typeof m !== "object" || m === null || Array.isArray(m) || Object.keys(m).some((k) => !["service", "logical_db", "db_aliases", "upstream_base_urls", "event_bus"].includes(k))) throw new Error("BOUNDARY_MAP_INVALID: unknown key");
   if (typeof m.service !== "string" || !m.service || !rec(m.db_aliases) || !rec(m.upstream_base_urls) || [m.logical_db, m.event_bus].some((x) => x !== undefined && typeof x !== "string")) throw new Error("BOUNDARY_MAP_INVALID");
+  const un = (x: unknown) => typeof x === "string" && (x === "" || /^unmapped:/i.test(x));
+  if ([m.service, m.logical_db, m.event_bus, ...Object.values(m.db_aliases ?? {}), ...Object.values(m.upstream_base_urls ?? {})].some(un)) throw new Error("BOUNDARY_MAP_INVALID: empty or unmapped: namespace");
   return m;
 }
 /** Fail-closed namespace: an unmapped repo gets `unmapped:<repo>` (tagged BOUNDARY_MAP_REQUIRED) so two repos' `public.users` never collide. */
@@ -98,14 +102,14 @@ export const isUnmappedNamespace = (id: string): boolean => /^[a-z]+:unmapped:/.
 
 export type BoundaryAuthority = "SCHEMA_VERIFIED" | "RUNTIME_TRACE_VERIFIED" | "COMPILER_EXACT" | "LEXICAL_CANDIDATE" | "HYPOTHESIS";
 export interface BoundaryAnchor { sourceKind?: string | null; artifactSha256?: string | null }
-const SCHEMA_EXTRACTORS = new Set(["pg_catalog", "sqlite_catalog", "sql_ast", "openapi", "protobuf", "graphql", "json_schema"]);
+const SCHEMA_EXTRACTORS = new Set(["pg_catalog", "sqlite_catalog", "openapi_ast", "protobuf_ast", "graphql_ast", "openapi", "protobuf", "graphql", "json_schema"]);
 /** RD-3: a verified tier needs a real extractor AND the 64-hex sha256 of the artifact it parsed; regex seams are LEXICAL_CANDIDATE; anything else is HYPOTHESIS. */
 export function classifyBoundaryAuthority(a: BoundaryAnchor): BoundaryAuthority {
   const sha = typeof a.artifactSha256 === "string" && /^[0-9a-f]{64}$/.test(a.artifactSha256), k = a.sourceKind;
   if (k && SCHEMA_EXTRACTORS.has(k)) return sha ? "SCHEMA_VERIFIED" : "HYPOTHESIS";
   if (k === "runtime_trace_sanitized") return sha ? "RUNTIME_TRACE_VERIFIED" : "HYPOTHESIS";
   if (k === "scip_compiler_exact") return "COMPILER_EXACT";
-  return k === "regex_seam" ? "LEXICAL_CANDIDATE" : "HYPOTHESIS";
+  return k === "regex_seam" || k === "migration_regex" ? "LEXICAL_CANDIDATE" : "HYPOTHESIS";
 }
 export function assertBoundaryAnchor(claimed: string, a: BoundaryAnchor): void {
   if (claimed !== "HYPOTHESIS" && classifyBoundaryAuthority(a) !== claimed) throw new Error(`BOUNDARY_UNANCHORED: ${claimed} requires a real extractor + artifact sha256 (got ${a.sourceKind ?? "none"})`);
