@@ -1,0 +1,215 @@
+{
+ "schema_version": "bp-vocab/1",
+ "verdicts": [
+  "FRESH",
+  "STALE",
+  "UNKNOWN",
+  "RETRACTED",
+  "TAINTED"
+ ],
+ "trust_states": [
+  "FRESH",
+  "SUSPECTED",
+  "PENDING_SUPERSESSION",
+  "DISPUTED",
+  "PROVISIONAL_HOLD",
+  "STALE",
+  "TAINTED_PENDING_REVERIFY",
+  "CLOSURE_INCOMPLETE_UNVERIFIED",
+  "LEASE_EXPIRED_UNVERIFIED",
+  "RETRACTED_NO_REPLACEMENT"
+ ],
+ "trust_state_to_verdict": {
+  "FRESH": {
+   "verdict": "FRESH",
+   "reason_code": "FRESH_VERIFIED"
+  },
+  "SUSPECTED": {
+   "verdict": "UNKNOWN",
+   "reason_code": "SUSPECTED_UNVERIFIED"
+  },
+  "PENDING_SUPERSESSION": {
+   "verdict": "STALE",
+   "reason_code": "SUPERSESSION_PENDING"
+  },
+  "DISPUTED": {
+   "verdict": "UNKNOWN",
+   "reason_code": "CONTRACT_DISPUTED"
+  },
+  "PROVISIONAL_HOLD": {
+   "verdict": "UNKNOWN",
+   "reason_code": "PROVISIONAL_HOLD_ACTIVE"
+  },
+  "STALE": {
+   "verdict": "STALE",
+   "reason_code": "SUPERSEDED_OR_STALE"
+  },
+  "TAINTED_PENDING_REVERIFY": {
+   "verdict": "TAINTED",
+   "reason_code": "UPSTREAM_RETRACTED_TAINT"
+  },
+  "CLOSURE_INCOMPLETE_UNVERIFIED": {
+   "verdict": "UNKNOWN",
+   "reason_code": "CLOSURE_INCOMPLETE_UNVERIFIED"
+  },
+  "LEASE_EXPIRED_UNVERIFIED": {
+   "verdict": "UNKNOWN",
+   "reason_code": "LEASE_EXPIRED_UNVERIFIED"
+  },
+  "RETRACTED_NO_REPLACEMENT": {
+   "verdict": "RETRACTED",
+   "reason_code": "RETRACTED_NO_REPLACEMENT"
+  }
+ },
+ "receipt_verdicts": [
+  "PASS",
+  "FAIL",
+  "UNKNOWN",
+  "FLAKY"
+ ],
+ "non_pass_receipt_states": [
+  "BUDGET_PENDING_RUNNER",
+  "WITNESS_UNKNOWN",
+  "EQUIVALENT_MUTANT_SUSPECT",
+  "SEAM_COVERAGE_INCOMPLETE",
+  "CLOSURE_INCOMPLETE_UNVERIFIED",
+  "FLAKY_DEFECT",
+  "BASELINE_BUG_CANDIDATE"
+ ],
+ "reason_codes": [
+  "ANCESTOR_INELIGIBLE",
+  "ANCESTOR_MODIFIED",
+  "ANCESTOR_RETRACTED",
+  "BASELINE_BUG_CANDIDATE",
+  "BOUNDARY_CHANGED",
+  "BUDGET_PENDING_RUNNER",
+  "CLOSURE_INCOMPLETE_UNVERIFIED",
+  "CONTENT_SANITIZED",
+  "CONTRACT_DISPUTED",
+  "DISPUTED",
+  "EQUIVALENT_MUTANT_SUSPECT",
+  "FACT_INDEX_SKEW",
+  "FLAKY_DEFECT",
+  "FRESH_VERIFIED",
+  "INGEST_BLOCKS_PRESENT",
+  "LEASE_EXPIRED_UNVERIFIED",
+  "LOSSY_COMPRESSION",
+  "MIGRATION_DUPLICATE_PREFIX",
+  "OUTPUT_HASH_RETRACTED",
+  "OVERRIDE_APPLIED",
+  "OVERRIDE_REJECTED",
+  "PROVISIONAL_HOLD",
+  "PROVISIONAL_HOLD_ACTIVE",
+  "RETRACTED_NO_REPLACEMENT",
+  "RETRACTED_ORIGIN",
+  "RUNTIME_ONLY_SQL",
+  "SEAM_COVERAGE_INCOMPLETE",
+  "SNAPSHOT_PINNED",
+  "STALE_DEGRADED",
+  "SUPERSEDED_OR_STALE",
+  "SUPERSESSION_PENDING",
+  "SUSPECTED_UNVERIFIED",
+  "TAINTED_PENDING_REVERIFY",
+  "UPSTREAM_RETRACTED_TAINT",
+  "WITNESS_UNKNOWN"
+ ],
+ "languages": [
+  "cpp",
+  "ts",
+  "go",
+  "py",
+  "rust",
+  "jvm",
+  "dotnet",
+  "swift",
+  "ruby",
+  "php",
+  "shell",
+  "sql",
+  "hcl",
+  "poly",
+  "generic"
+ ],
+ "symbol_kinds": [
+  "function",
+  "type",
+  "class",
+  "record",
+  "header",
+  "module",
+  "object",
+  "block",
+  "file",
+  "seam",
+  "symbol",
+  "table",
+  "column",
+  "migration",
+  "boundary",
+  "constraint"
+ ],
+ "precision_tiers": [
+  "COMPILER_EXACT",
+  "SCHEMA_VERIFIED",
+  "RUNTIME_TRACE_VERIFIED",
+  "LEXICAL_CANDIDATE"
+ ],
+ "risk_tiers": [
+  "R0",
+  "R1",
+  "R2",
+  "R3"
+ ],
+ "non_omittable_risks": [
+  "money",
+  "auth",
+  "schema_drop",
+  "external_send",
+  "abi_break",
+  "rollback_disabled"
+ ],
+ "hold_states": [
+  "ACTIVE",
+  "RENEWED",
+  "ESCALATED_EXPIRED",
+  "RESOLVED_S1",
+  "DISMISSED"
+ ],
+ "model_lineages": {
+  "anthropic": [
+   "anthropic"
+  ],
+  "openai": [
+   "openai"
+  ],
+  "google": [
+   "google"
+  ],
+  "xai": [
+   "xai"
+  ],
+  "deepseek": [
+   "deepseek"
+  ],
+  "mistral": [
+   "mistral"
+  ],
+  "meta": [
+   "meta"
+  ],
+  "nvidia": [
+   "nvidia"
+  ],
+  "alibaba": [
+   "alibaba"
+  ],
+  "nemotron": [
+   "nvidia",
+   "meta",
+   "alibaba"
+  ],
+  "dory": [
+   "*"
+  ]
+ }
+}

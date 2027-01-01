@@ -5,7 +5,10 @@
 .env.*
 backups/
 node_modules/
-tests/
+tests/*
+!tests/fixtures/
+tests/fixtures/*
+!tests/fixtures/profile.v1.golden.json
 benchmarks/
 tmp/
 artifacts/

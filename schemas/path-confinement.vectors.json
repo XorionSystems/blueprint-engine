@@ -1,0 +1,99 @@
+{
+ "schema": "bp-vectors/path-confinement/1",
+ "rules": "Repo-relative POSIX paths only. allow=false must be rejected before any file content is read. 'symlink' entries are created relative to the repo root before the check.",
+ "cases": [
+  {
+   "name": "plain file",
+   "path": "src/a.ts",
+   "allow": true
+  },
+  {
+   "name": "nested",
+   "path": "src/deep/er/a.ts",
+   "allow": true
+  },
+  {
+   "name": "dot-prefixed file",
+   "path": "src/.eslintrc",
+   "allow": true
+  },
+  {
+   "name": "parent traversal",
+   "path": "../outside.ts",
+   "allow": false
+  },
+  {
+   "name": "embedded traversal",
+   "path": "src/../../outside.ts",
+   "allow": false
+  },
+  {
+   "name": "dot segment",
+   "path": "src/./a.ts",
+   "allow": false
+  },
+  {
+   "name": "empty segment",
+   "path": "src//a.ts",
+   "allow": false
+  },
+  {
+   "name": "empty",
+   "path": "",
+   "allow": false
+  },
+  {
+   "name": "absolute",
+   "path": "/etc/passwd",
+   "allow": false
+  },
+  {
+   "name": "NUL byte",
+   "path": "src/a.ts\u0000.png",
+   "allow": false
+  },
+  {
+   "name": "backslash traversal",
+   "path": "src\\..\\..\\outside.ts",
+   "allow": false
+  },
+  {
+   "name": "drive letter",
+   "path": "C:/Windows/system32",
+   "allow": false
+  },
+  {
+   "name": "bidi override",
+   "path": "src/a\u202ecod.ts",
+   "allow": false
+  },
+  {
+   "name": "git dir",
+   "path": ".git/config",
+   "allow": false
+  },
+  {
+   "name": "git dir uppercase",
+   "path": ".GIT/config",
+   "allow": false
+  },
+  {
+   "name": "symlink escaping root",
+   "path": "link/secret.ts",
+   "allow": false,
+   "symlink": {
+    "path": "link",
+    "target": ".."
+   }
+  },
+  {
+   "name": "symlink file",
+   "path": "src/alias.ts",
+   "allow": false,
+   "symlink": {
+    "path": "src/alias.ts",
+    "target": "a.ts"
+   }
+  }
+ ]
+}

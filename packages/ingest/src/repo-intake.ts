@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { canonicalJson, cmpCodeUnit, hasBidiOrControl, sha256Hex } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 
-export const DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
+export const DEFAULT_MAX_FILE_BYTES = 4 * 1024 * 1024;
 export const LOCKFILE_KINDS: Readonly<Record<string, string>> = {
   "package.json": "npm-manifest", "bun.lock": "bun-lock", "package-lock.json": "npm-lock", "yarn.lock": "yarn-lock", "pnpm-lock.yaml": "pnpm-lock",
   "Cargo.lock": "cargo-lock", "Cargo.toml": "cargo-manifest", "go.sum": "go-sum", "go.mod": "go-manifest",
@@ -16,14 +16,14 @@ export const LOCKFILE_KINDS: Readonly<Record<string, string>> = {
   "CMakeLists.txt": "cmake", "Makefile": "make", "pom.xml": "maven", "build.gradle": "gradle", "build.gradle.kts": "gradle-kts",
   "Gemfile.lock": "bundler-lock", "composer.lock": "composer-lock", "Package.swift": "swift-pm", "mix.lock": "mix-lock", "pubspec.lock": "dart-pub",
 };
-export interface IngestRepoOptions { maxFileBytes?: number; }
+export interface IngestRepoOptions { maxFileBytes?: number; repoId?: string; /** Exclude BOTH case-colliding paths (case-insensitive checkouts). Default keeps them with a CASE_COLLISION_PORTABILITY warning. */ strictCaseCollisionExclude?: boolean; }
 export interface RepoFileEntry { path: string; blob_sha: string; size: number; }
 export interface ExcludedFile { path: string; reason: "OVERSIZED" | "BINARY" | "SECRET_PATH" | "SUBMODULE" | "SYMLINK" | "LFS_POINTER" | "BIDI_PATH" | "CASE_COLLISION" | "UNSAFE_PATH"; size: number; }
 export interface LockfileEntry { path: string; kind: string; sha256: string; size: number; }
 export interface IngestedRepo {
-  repo_id: string; commit_sha: string; tree_sha: string; max_file_bytes: number;
+  repo_id: string; /** how file bodies are re-read after LRU eviction */ source_kind: "git" | "fs"; commit_sha: string; tree_sha: string; max_file_bytes: number;
   files: RepoFileEntry[]; excluded: ExcludedFile[]; lockfiles: LockfileEntry[];
-  lockfile_manifest_sha256: string; repo_sha256: string;
+  lockfile_manifest_sha256: string; repo_sha256: string; warnings: string[];
 }
 
 const SECRET_PATH = /(^|\/)(\.env(\.(?!example$|sample$|template$)[^/]*)?|\.npmrc|\.netrc|\.git-credentials|credentials\.json|secrets\.[^/]+|\.aws\/credentials|id_rsa|id_ed25519|id_ecdsa|[^/]+\.(pem|key|p12|pfx|jks|p8|tfstate|tfstate\.backup))$/i;
@@ -66,22 +66,52 @@ async function readBlobs(repoRoot: string, shas: string[]): Promise<Map<string, 
   return out;
 }
 
-const contentCache = new WeakMap<IngestedRepo, Map<string, Buffer>>();
-/** Content of an included file at the ingested commit (pre-populated from immutable git cat-file blobs or directory scan). */
-export function getRepoFileContent(_repoRoot: string, repo: IngestedRepo, path: string): string | undefined {
-  return contentCache.get(repo)?.get(path)?.toString("utf8");
+export const MAX_CACHE_BYTES = 32 * 1024 * 1024;
+/** Bounded byte-capped LRU: evicts oldest buffers beyond `MAX_CACHE_BYTES`; misses are re-read from git/disk on demand. */
+class ByteLru {
+  private m = new Map<string, Buffer>(); bytes = 0;
+  constructor(readonly cap: number) {}
+  get(k: string): Buffer | undefined { const v = this.m.get(k); if (v) { this.m.delete(k); this.m.set(k, v); } return v; }
+  set(k: string, v: Buffer): void {
+    const old = this.m.get(k); if (old) { this.bytes -= old.length; this.m.delete(k); }
+    if (v.length > this.cap) return;
+    this.m.set(k, v); this.bytes += v.length;
+    for (const [ek, ev] of this.m) { if (this.bytes <= this.cap) break; this.m.delete(ek); this.bytes -= ev.length; }
+  }
+}
+const contentCache = new WeakMap<IngestedRepo, ByteLru>();
+export const repoCacheBytes = (repo: IngestedRepo): number => contentCache.get(repo)?.bytes ?? 0;
+/** Content of an included file at the ingested commit (LRU-cached; evicted entries are re-read from the immutable git blob or the directory scan). */
+export function getRepoFileContent(repoRoot: string, repo: IngestedRepo, path: string): string | undefined {
+  const lru = contentCache.get(repo), hit = lru?.get(path);
+  if (hit) return hit.toString("utf8");
+  const f = repo.files.find((x) => x.path === path);
+  if (!f || !lru) return undefined;
+  let body: Buffer | undefined;
+  try {
+    if (repo.source_kind === "fs") body = readFileSync(join(repoRoot, path));
+    else { const r = Bun.spawnSync(["git", "cat-file", "blob", f.blob_sha], { cwd: repoRoot }); if (r.exitCode === 0) body = Buffer.from(r.stdout); }
+  } catch { body = undefined; }
+  if (!body) return undefined;
+  lru.set(path, body);
+  return body.toString("utf8");
 }
 
-function finalizeRepo(repo_id: string, commit_sha: string, tree_sha: string, maxFileBytes: number, files: RepoFileEntry[], excluded: ExcludedFile[], lockfiles: LockfileEntry[], cache: Map<string, Buffer>): IngestedRepo {
+const REPO_ID_RE = /^[a-zA-Z0-9._:/-]{1,128}$/;
+function assertRepoId(id: string): string { if (!REPO_ID_RE.test(id)) throw new Error("INVALID_REPO_ID: must match ^[a-zA-Z0-9._:/-]{1,128}$"); return id; }
+
+function finalizeRepo(source_kind: "git" | "fs", repo_id: string, commit_sha: string, tree_sha: string, maxFileBytes: number, files: RepoFileEntry[], excluded: ExcludedFile[], lockfiles: LockfileEntry[], cache: Map<string, Buffer>, warnings: string[] = []): IngestedRepo {
   excluded.sort((a, b) => cmpCodeUnit(a.path, b.path));
   const lockfile_manifest_sha256 = sha256Hex(canonicalJson(lockfiles));
+  assertRepoId(repo_id);
   const repo_sha256 = sha256Hex(canonicalJson({ v: "bp-ingest-repo/1", repo_id, commit_sha, tree_sha, max_file_bytes: maxFileBytes, files, excluded, lockfiles }));
-  const result: IngestedRepo = { repo_id, commit_sha, tree_sha, max_file_bytes: maxFileBytes, files, excluded, lockfiles, lockfile_manifest_sha256, repo_sha256 };
-  contentCache.set(result, cache);
+  const result: IngestedRepo = { repo_id, source_kind, commit_sha, tree_sha, max_file_bytes: maxFileBytes, files, excluded, lockfiles, lockfile_manifest_sha256, repo_sha256, warnings };
+  const lru = new ByteLru(MAX_CACHE_BYTES); for (const [k, v] of cache) lru.set(k, v);
+  contentCache.set(result, lru);
   return result;
 }
 
-function ingestDirectoryTree(repoRoot: string, maxFileBytes: number): IngestedRepo {
+function ingestDirectoryTree(repoRoot: string, maxFileBytes: number, strictCase = false, repoIdOpt?: string): IngestedRepo {
   type FsRow = { path: string; abs: string; size: number; symlink: boolean };
   const rows: FsRow[] = [];
   const walk = (dir: string, relPrefix: string) => {
@@ -98,12 +128,12 @@ function ingestDirectoryTree(repoRoot: string, maxFileBytes: number): IngestedRe
   rows.sort((a, b) => cmpCodeUnit(a.path, b.path));
   const foldCounts = new Map<string, number>();
   for (const r of rows) { const k = r.path.normalize("NFC").toLowerCase(); foldCounts.set(k, (foldCounts.get(k) ?? 0) + 1); }
-  const excluded: ExcludedFile[] = [], files: RepoFileEntry[] = [], lockfiles: LockfileEntry[] = [], cache = new Map<string, Buffer>();
+  const excluded: ExcludedFile[] = [], files: RepoFileEntry[] = [], lockfiles: LockfileEntry[] = [], cache = new Map<string, Buffer>(), warnings: string[] = [];
   for (const r of rows) {
     if (r.symlink) excluded.push({ path: r.path, reason: "SYMLINK", size: r.size });
     else if (isUnsafeTreePath(r.path)) excluded.push({ path: r.path, reason: "UNSAFE_PATH", size: r.size });
     else if (hasBidiOrControl(r.path)) excluded.push({ path: r.path, reason: "BIDI_PATH", size: r.size });
-    else if ((foldCounts.get(r.path.normalize("NFC").toLowerCase()) ?? 0) > 1) excluded.push({ path: r.path, reason: "CASE_COLLISION", size: r.size });
+    else if ((foldCounts.get(r.path.normalize("NFC").toLowerCase()) ?? 0) > 1 && (strictCase || (warnings.push(`CASE_COLLISION_PORTABILITY:${r.path}`), false))) excluded.push({ path: r.path, reason: "CASE_COLLISION", size: r.size });
     else if (SECRET_PATH.test(r.path)) excluded.push({ path: r.path, reason: "SECRET_PATH", size: r.size });
     else if (r.size > maxFileBytes) excluded.push({ path: r.path, reason: "OVERSIZED", size: r.size });
     else {
@@ -118,7 +148,7 @@ function ingestDirectoryTree(repoRoot: string, maxFileBytes: number): IngestedRe
     }
   }
   const tree_sha = sha256Hex(canonicalJson(files.map((f) => [f.path, f.blob_sha]))).slice(0, 40);
-  return finalizeRepo(`fs:${tree_sha}`, tree_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache);
+  return finalizeRepo("fs", repoIdOpt ?? `fs:${tree_sha}`, tree_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache, warnings);
 }
 
 export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = {}): Promise<IngestedRepo> {
@@ -132,13 +162,15 @@ export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = 
   } catch (err) {
     const msg = String((err as Error)?.message ?? "");
     if (/not a git repository|unknown revision|needed a single revision|bad default revision/i.test(msg)) {
-      return ingestDirectoryTree(repoRoot, maxFileBytes);
+      return ingestDirectoryTree(repoRoot, maxFileBytes, opts.strictCaseCollisionExclude, opts.repoId);
     }
     throw err;
   }
   const commit_sha = commitBuf.toString().trim(), tree_sha = treeBuf.toString().trim();
   const roots = rootsBuf.toString().trim().split("\n").filter(Boolean).sort();
-  const repo_id = `git:${roots[0] ?? commit_sha}`;
+  const pinned = opts.repoId ?? ((await Bun.file(join(repoRoot, ".blueprint-repo-id")).text().then((t) => t.trim(), () => "")) || undefined);
+  const repo_id = pinned ?? `git:${roots[0] ?? commit_sha}`;
+  const warnings0 = roots.length > 1 ? [`MULTIPLE_ROOT_COMMITS:${roots.length}:repo_id uses lexicographically smallest root; pin with --repo-id or .blueprint-repo-id`] : [];
   type Row = { path: string; blob: string; size: number; mode: string };
   const rows: Row[] = listBuf.toString("utf8").split("\0").filter(Boolean).map((line) => {
     const tab = line.indexOf("\t"), [mode, type, blob, sizeStr] = line.slice(0, tab).split(/\s+/);
@@ -146,13 +178,13 @@ export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = 
   }).sort((a, b) => cmpCodeUnit(a.path, b.path));
   const foldCounts = new Map<string, number>();
   for (const r of rows) { const k = r.path.normalize("NFC").toLowerCase(); foldCounts.set(k, (foldCounts.get(k) ?? 0) + 1); }
-  const excluded: ExcludedFile[] = [], candidates: Row[] = [];
+  const excluded: ExcludedFile[] = [], candidates: Row[] = [], warnings: string[] = [...warnings0], strictCase = opts.strictCaseCollisionExclude === true;
   for (const r of rows) {
     if (r.mode === "160000") excluded.push({ path: r.path, reason: "SUBMODULE", size: 0 });
     else if (r.mode === "120000") excluded.push({ path: r.path, reason: "SYMLINK", size: r.size });
     else if (isUnsafeTreePath(r.path)) excluded.push({ path: r.path, reason: "UNSAFE_PATH", size: r.size });
     else if (hasBidiOrControl(r.path)) excluded.push({ path: r.path, reason: "BIDI_PATH", size: r.size });
-    else if ((foldCounts.get(r.path.normalize("NFC").toLowerCase()) ?? 0) > 1) excluded.push({ path: r.path, reason: "CASE_COLLISION", size: r.size });
+    else if ((foldCounts.get(r.path.normalize("NFC").toLowerCase()) ?? 0) > 1 && (strictCase || (warnings.push(`CASE_COLLISION_PORTABILITY:${r.path}`), false))) excluded.push({ path: r.path, reason: "CASE_COLLISION", size: r.size });
     else if (SECRET_PATH.test(r.path)) excluded.push({ path: r.path, reason: "SECRET_PATH", size: r.size });
     else if (r.size > maxFileBytes) excluded.push({ path: r.path, reason: "OVERSIZED", size: r.size });
     else candidates.push(r);
@@ -169,5 +201,5 @@ export async function ingestGitRepo(repoRoot: string, opts: IngestRepoOptions = 
     const kind = LOCKFILE_KINDS[c.path.split("/").pop()!];
     if (kind) lockfiles.push({ path: c.path, kind, sha256: sha256Hex(body), size: c.size });
   }
-  return finalizeRepo(repo_id, commit_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache);
+  return finalizeRepo("git", repo_id, commit_sha, tree_sha, maxFileBytes, files, excluded, lockfiles, cache, warnings);
 }

@@ -2,22 +2,25 @@
  * Track 1 — codebase intake. Thin wrappers over real frontends via `spawnIsolatedGroup` (W3E-09)
  * and `Bun.which()` (SUB-10). Output is wall-clock independent.
  */
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { computeClosureHash } from "../../../forge/truth1-static/closure-hash.ts";
-import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, stripPch, type ClangExtraction, type CompileCommand } from "../../../forge/truth1-static/scip-clang-adapter.ts";
-import { extractSeams, type SourceFile } from "../../../forge/truth1-static/seam-extractor.ts";
+import { closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { computeClosureHash } from "../../forge/truth1-static/closure-hash.ts";
+import { confineResolvedPaths, DEFAULT_ALLOWED_SYSROOTS, detectScipClang, extractWithClang, isAllowedClangBinary, runScipClang, safeRealpath, stripPch, type ClangExtraction, type CompileCommand } from "../../forge/truth1-static/scip-clang-adapter.ts";
+import { extractSeams, type SourceFile } from "../../forge/truth1-static/seam-extractor.ts";
 import { canonicalJson, cmpCodeUnit, sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { getRepoFileContent, type IngestedRepo } from "./repo-intake.ts";
-import { buildCodeGraph, type CodeGraphExtraction } from "./symbol-graph.ts";
+import { parseScipIndex } from "./scip-parser.ts";
+import { DEFAULT_MAX_GRAPH_EDGES, DEFAULT_MAX_GRAPH_NODES, buildCodeGraph, type CodeGraphExtraction, type ExtractedGraphEdge, type ExtractedSymbolNode } from "./symbol-graph.ts";
 
 export const FRONTEND_TIMEOUT_MS = 15_000;
-export const DEFAULT_MAX_CLANG_FILES = 25;
+export const DEFAULT_MAX_CLANG_FILES = 250;
 
 export interface IngestCodebaseOptions {
-  maxClangFiles?: number; frontendTimeoutMs?: number; maxGraphNodes?: number; maxGraphEdges?: number;
+  boundaryMap?: import("../../shared/src/boundary-id.ts").RepoBoundaryMap | null;
+  maxClangFiles?: number; frontendTimeoutMs?: number; maxGraphNodes?: number; maxGraphEdges?: number; /** Else `BP_TU_CACHE_DIR`, else `~/.cache/blueprint-engine/tu`; `0`/`off` disables. */ tuCacheDir?: string;
+  /** Extra SCIP indexes (any language) decoded into COMPILER_EXACT nodes/edges. */ scipPaths?: string[];
 }
 export interface IngestBlock { code: string; scope: string; message: string; resolution_hint: string; }
 export function mkBlock(code: string, scope: string, message: string, resolution_hint: string): IngestBlock {
@@ -29,7 +32,7 @@ export interface CodebaseIntake {
   frontends: FrontendReport[];
   seams: { count: number; dynamic_count: number; kinds: string[]; receipt_state: string | null; seams_sha256: string };
   closure: { evaluated: boolean; closure_hash: string | null; closure_complete: boolean | null; incomplete_reasons: string[] };
-  graph: CodeGraphExtraction; blocks: IngestBlock[]; codebase_sha256: string;
+  graph: CodeGraphExtraction; blocks: IngestBlock[]; codebase_sha256: string; cap_hit: string[];
 }
 
 export const CPP_RE = /\.(c|cc|cpp|cxx|c\+\+|cp|h|hh|hpp|hxx|h\+\+|hp|ipp|tpp|tcc|txx|inl|inc|def|m|mm|cu|cuh|hip|metal|cl|cppm|ccm|cxxm|mpp|ixx|ii|S)$/i;
@@ -106,20 +109,77 @@ function extractCompdbTuOpts(entry: CompileCommand, repoRoot: string, tmpDir: st
 
 function discoverInRepoIncludeDirs(tmpDir: string, tuRelPath: string): string[] {
   const dirs = new Set<string>([tmpDir]);
-  let cur = dirname(safeTmpDest(tmpDir, tuRelPath) ?? tmpDir);
-  while (cur.startsWith(tmpDir)) {
+  for (let cur = dirname(safeTmpDest(tmpDir, tuRelPath) ?? tmpDir); cur.startsWith(tmpDir); cur = dirname(cur)) {
     dirs.add(cur);
-    const inc = join(cur, "include");
-    if (existsSync(inc)) dirs.add(inc);
+    if (existsSync(join(cur, "include"))) dirs.add(join(cur, "include"));
     if (cur === tmpDir) break;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
   }
   return [...dirs];
 }
 
+// ---- M4: repo-namespaced, content-addressed C++ TU cache (every failure falls open to a clang++ recompute) ----
+const TU_SCHEMA = "bp-tu-cache/1", TU_MAX_BYTES = 2 * 1024 * 1024, TU_MAX_ENTRIES = 512, TU_MAX_HEADERS = 256;
+const TU_ARRAYS = ["transitive_headers", "negative_dep_probes", "records", "header_records", "functions", "header_functions", "calls", "cache_line_warnings"] as const, TU_ENV = ["CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH", "GCC_EXEC_PREFIX"];
+const TU_SPLICE_RE = /(?:\\|\?\?\/)[ \t\f\v]*(?:\r\n?|\n)/g, TU_VOLATILE_RE = /__has_(?:include|embed)|__(?:DATE|TIME|TIMESTAMP)__|##|%:%:|\?\?=/, TU_TIME_RE = /__(?:DATE|TIME|TIMESTAMP)__/, TU_INC_RE = /(?:include(?:_next)?|import|embed)[ \t]{0,8}\(?[ \t]{0,8}["<]([^">\n]{1,512})[">]/g;
+const foldPath = (p: string) => p.normalize("NFC").toLowerCase(), statSig = (p: string) => { const st = statSync(p, { throwIfNoEntry: false }); return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "absent"; };
+function openTuCache(repoRoot: string, opt?: string): string | null {
+  try {
+    const picked = opt !== undefined && opt.trim() !== "" ? opt : process.env.BP_TU_CACHE_DIR;
+    const raw = picked?.trim() || join(homedir(), ".cache", "blueprint-engine", "tu"), root = realpathSync(repoRoot), rootSt = statSync(root), rawBase = resolve(raw);
+    const resolvedBase = safeRealpath(rawBase), foldBase = foldPath(resolvedBase), foldRoot = foldPath(root);
+    if (/^(?:0|off)$/i.test(raw) || resolvedBase.startsWith("\0") || foldBase === foldRoot || foldBase.startsWith(`${foldRoot}/`) || confineResolvedPaths([rawBase], root, []).ok) return null;
+    const normBase = process.platform === "darwin" ? rawBase.replace(/^\/(?:var|tmp)(?=\/|$)/, (m) => `/private${m}`) : rawBase, dir = join(normBase, sha256Hex(root).slice(0, 24));
+    let cur = "/";
+    for (const seg of dir.split("/").filter(Boolean)) {
+      cur = cur === "/" ? `/${seg}` : `${cur}/${seg}`;
+      const isLeaf = cur === normBase || cur === dir, st = lstatSync(cur, { throwIfNoEntry: false });
+      if (st) { if (st.isSymbolicLink() || !st.isDirectory() || (st.dev === rootSt.dev && st.ino === rootSt.ino) || (!isLeaf && (st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0)) return null; }
+      else mkdirSync(cur, { mode: 0o700 });
+    }
+    return [normBase, dir].every((d) => { const st = lstatSync(d); return st.isDirectory() && !st.isSymbolicLink() && !(st.dev === rootSt.dev && st.ino === rootSt.ino) && st.uid === process.getuid?.() && (st.mode & 0o077) === 0; }) ? dir : null;
+  } catch { return null; }
+}
+/** Over-approximates the include closure by basename after C++ Phase-2 line splicing (incl. trailing spaces); null = uncacheable. */
+function tuClosure(file: string, files: Readonly<Record<string, string>>, byBase: ReadonlyMap<string, string[]>): string[] | null {
+  const seen = new Set([file]);
+  for (const f of seen) {
+    const src = files[f]!.replace(TU_SPLICE_RE, "");
+    if (TU_VOLATILE_RE.test(src)) return null;
+    for (const m of src.matchAll(TU_INC_RE)) for (const c of byBase.get(foldPath(basename(m[1]!))) ?? []) if (seen.add(c).size > TU_MAX_HEADERS + 1) return null;
+  }
+  return [...seen].sort(cmpCodeUnit);
+}
+function readTuCache(dir: string, key: string): ClangExtraction | null {
+  let fd = -1;
+  try {
+    fd = openSync(join(dir, `${key}.json`), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+    const st = fstatSync(fd); if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0 || st.size > TU_MAX_BYTES) return null;
+    const buf = Buffer.alloc(st.size), n = readSync(fd, buf, 0, st.size, 0), e = JSON.parse(buf.toString("utf8", 0, n)), ex = e.extraction;
+    return e.schema === TU_SCHEMA && e.key === key && e.sha256 === sha256Hex(canonicalJson([ex, e.external])) && ex.ok === true && ex.precision_tier === "COMPILER_EXACT" && TU_ARRAYS.every((k) => Array.isArray(ex[k])) && e.external.every(([p, sig]: [string, string]) => statSig(p) === sig) ? ex : null;
+  } catch { return null; } finally { if (fd >= 0) closeSync(fd); }
+}
+/** Stores only if clang's `-M` list proves every repo file is in the hashed closure; external deps & absent probes are pinned by stat. */
+function writeTuCache(dir: string, key: string, ex: ClangExtraction, deps: readonly string[], closure: readonly string[], realTmp: string): void {
+  const tmpFile = join(dir, `.${key}.${crypto.randomUUID()}.tmp`), hashed = new Set(closure.map((p) => foldPath(`${realTmp}/${p}`)));
+  try {
+    const extPaths = deps.map((d) => resolve(realTmp, d)).filter((d) => !hashed.has(foldPath(realpathSync(d))));
+    if (extPaths.some((p) => TU_TIME_RE.test(readFileSync(p, "utf8").replace(TU_SPLICE_RE, "")))) return;
+    const external = [...extPaths, ...ex.negative_dep_probes.filter((p) => isAbsolute(p))].map((d) => [d, statSig(d)] as const);
+    const body = JSON.stringify({ schema: TU_SCHEMA, key, sha256: sha256Hex(canonicalJson([ex, external])), external, extraction: ex });
+    if (external.some(([d, sig]) => sig !== "absent" && realpathSync(d).startsWith(realTmp + "/")) || Buffer.byteLength(body) > TU_MAX_BYTES) return;
+    const fd = openSync(tmpFile, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, 0o600); try { fchmodSync(fd, 0o600); writeFileSync(fd, body); } finally { closeSync(fd); }
+    renameSync(tmpFile, join(dir, `${key}.json`));
+    const entries = readdirSync(dir).filter((n) => n.endsWith(".json")).flatMap((n) => { try { const p = join(dir, n), st = lstatSync(p); return st.isFile() ? [{ p, t: st.mtimeMs }] : []; } catch { return []; } });
+    for (const e of entries.sort((x, y) => y.t - x.t).slice(TU_MAX_ENTRIES)) { try { rmSync(e.p, { force: true }); } catch { /* concurrent eviction */ } }
+  } catch { try { rmSync(tmpFile, { force: true }); } catch { /* best-effort cleanup */ } }
+}
+
 export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts: IngestCodebaseOptions = {}): Promise<CodebaseIntake> {
+  const extraNodes: ExtractedSymbolNode[] = [], extraEdges: ExtractedGraphEdge[] = []; let scipTruncated = false, clangFilesCapHit = false;
+  const mergeScip = (buf: Uint8Array, scope: string, blocksOut: IngestBlock[]) => {
+    try { const g = parseScipIndex(buf, repo.repo_id, { maxNodes: opts.maxGraphNodes ?? DEFAULT_MAX_GRAPH_NODES, maxEdges: opts.maxGraphEdges ?? DEFAULT_MAX_GRAPH_EDGES }); const known = new Set(repo.files.map((f) => f.path)); const bad = g.nodes.find((n) => !known.has(n.file_path)); if (bad) throw new Error(`SCIP_DECODE_ERROR: relative_path not in ingested repo files: ${bad.file_path}`); extraNodes.push(...g.nodes); extraEdges.push(...g.edges); scipTruncated ||= g.truncated; }
+    catch (e) { blocksOut.push(mkBlock("SCIP_DECODE_FAILED", scope, stripControlAndBidi((e as Error).message).slice(0, 160), "Regenerate the SCIP index with the language indexer and re-run `bp-ingest`.")); }
+  };
   const maxClangFiles = opts.maxClangFiles !== undefined && Number.isFinite(opts.maxClangFiles) && opts.maxClangFiles >= 0 ? Math.floor(opts.maxClangFiles) : DEFAULT_MAX_CLANG_FILES;
   const frontendTimeoutMs = opts.frontendTimeoutMs !== undefined && Number.isFinite(opts.frontendTimeoutMs) && opts.frontendTimeoutMs > 0 ? Math.floor(opts.frontendTimeoutMs) : FRONTEND_TIMEOUT_MS;
   const frontends: FrontendReport[] = [];
@@ -133,7 +193,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     frontends.push({ language: "cpp", tool: "clang+scip-clang", status: "NOT_APPLICABLE", facts: { cpp_files: 0 } });
   } else {
     const scip = detectScipClang();
-    const clang = Bun.which("clang++");
+    const clang = Bun.which("clang++", { PATH: process.env.PATH ?? "" }); // live PATH, exactly as spawn resolves it
     const facts: FrontendReport["facts"] = { cpp_files: cppFiles.length, scip_clang: scip.status, clang_present: clang !== null };
     let scipRunStatus = "";
     const validatedCompdb = new Map<string, CompileCommand>();
@@ -163,6 +223,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
               writeFileSync(compdbPath, JSON.stringify(stripped, null, 2) + "\n");
               const scipRes = await runScipClang(repoRoot, compdbPath, process.env.PATH, frontendTimeoutMs, join(scipTmp, "index.scip"));
               scipRunStatus = scipRes.status; facts.scip_run_status = scipRunStatus;
+              if (scipRes.status !== "SCIP_CLANG_FAILED" && existsSync(join(scipTmp, "index.scip"))) mergeScip(readFileSync(join(scipTmp, "index.scip")), "cpp", blocks);
               if (scipRes.status === "SCIP_CLANG_FAILED") blocks.push(mkBlock("SCIP_CLANG_FAILED", "cpp", `scip-clang failed: ${stripControlAndBidi(scipRes.detail ?? "non-zero exit").slice(0, 160)}`, "Verify compile_commands.json builds cleanly without PCH flags and re-run `bp-ingest`."));
             }
           }
@@ -188,17 +249,26 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
           if (!dest) { blocks.push(mkBlock("UNSAFE_REPO_PATH", `cpp:${f.path}`, `Rejected path-escaping repo entry "${f.path}".`, "Remove path traversal or absolute segments from repository tree entries before running `bp-ingest`.")); continue; }
           mkdirSync(dirname(dest), { recursive: true }); writeFileSync(dest, transitiveFiles[f.path]!); safeCppFiles.push(f);
         }
-        const allSrcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)), srcs = allSrcs.slice(0, maxClangFiles);
+        const allSrcs = safeCppFiles.filter((f) => CPP_SRC_RE.test(f.path)), srcs = allSrcs.slice(0, maxClangFiles); clangFilesCapHit = allSrcs.length > maxClangFiles;
         const results = new Array<{ file: string; extraction: ClangExtraction }>(srcs.length);
-        let nextIdx = 0;
-        await Promise.all(Array.from({ length: Math.min(4, Math.max(1, srcs.length)) }, async () => {
-          while (nextIdx < srcs.length) {
-            const i = nextIdx++, f = srcs[i]!, ce = validatedCompdb.get(f.path);
-            const tuOpts = ce ? extractCompdbTuOpts(ce, repoRoot, tmp) : { std: undefined, includeDirs: [], defines: [] };
-            const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
-            results[i] = { file: f.path, extraction: await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs }) };
-          }
-        }));
+        const cacheDir = compilerDigest && targetTriple ? openTuCache(repoRoot, opts.tuCacheDir) : null, realTmp = realpathSync(tmp);
+        const relTmp = (s: string) => s.replaceAll(realTmp + "/", "").replaceAll(tmp + "/", ""), paths = safeCppFiles.map((f) => f.path), byBase = new Map<string, string[]>(); for (const p of paths) { const k = foldPath(basename(p)), l = byBase.get(k); if (l) l.push(p); else byBase.set(k, [p]); }
+        let hits = 0;
+        // sequential TU streaming: concurrent Clang JSON AST streams (~768 MB each on C++23 repos) would starve FRONTEND_TIMEOUT_MS
+        for (let i = 0; i < srcs.length; i++) {
+          const f = srcs[i]!, ce = validatedCompdb.get(f.path);
+          const tuOpts = ce ? extractCompdbTuOpts(ce, repoRoot, tmp) : { std: undefined, includeDirs: [], defines: [] };
+          const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
+          const volatileArgs = [...tuOpts.defines, ...(ce?.arguments ?? [])].some((a) => TU_VOLATILE_RE.test(a.replace(TU_SPLICE_RE, "")));
+          const deps = cacheDir && !volatileArgs ? tuClosure(f.path, transitiveFiles, byBase) : null;
+          const envKeys = [...new Set([...TU_ENV, ...Object.keys(process.env).filter((k) => k.endsWith("_DEPLOYMENT_TARGET"))])].sort(cmpCodeUnit);
+          const envDirSig = (d: string) => { const abs = resolve(realTmp, d); return abs === realTmp || abs.startsWith(`${realTmp}/`) ? existsSync(abs) : statSig(abs); };
+          const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), d.startsWith(tmp) ? existsSync(d) : statSig(d)]), local_dir: statSig("/usr/local/include"), env: envKeys.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").filter(Boolean).map(envDirSig)]) }));
+          const hit = key ? readTuCache(cacheDir!, key) : null; if (hit) { hits++; results[i] = { file: f.path, extraction: hit }; continue; }
+          const { dep_files, ...raw } = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs });
+          const { extraction } = (results[i] = { file: f.path, extraction: JSON.parse(relTmp(JSON.stringify(raw))) as ClangExtraction });
+          if (key && extraction.ok && dep_files) writeTuCache(cacheDir!, key, extraction, dep_files, deps!, realTmp);
+        }
         const seenAbiScope = new Set<string>();
         for (const r of results) {
           clangByFile.push(r);
@@ -212,7 +282,7 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
           }
           for (const p of r.extraction.negative_dep_probes) negProbes.add(p);
         }
-        facts.clang_ok_tus = ok; facts.clang_tus = srcs.length;
+        facts.clang_ok_tus = ok; facts.clang_tus = srcs.length; facts.clang_cache_hits = hits; facts.clang_cache_misses = srcs.length - hits;
         if (ok < srcs.length || allSrcs.length > maxClangFiles) blocks.push(mkBlock("CPP_PARTIAL_EXTRACTION", "cpp", `Only ${ok}/${allSrcs.length} C/C++ translation unit(s) extracted cleanly (cap=${maxClangFiles}).`, "Fix failing C/C++ translation units or raise --max-clang-files so all TUs extract cleanly."));
       } finally { rmSync(tmp, { recursive: true, force: true }); }
     }
@@ -249,8 +319,20 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
     blocks.push(mkBlock("FRONTEND_MISSING", "go", "go toolchain not found though go.mod is present.", "Install Go (`brew install go`) and ensure `go` is on PATH."));
   } else {
     const r = await run("go", ["list", "-mod=readonly", "-json", "./..."], repoRoot, frontendTimeoutMs, { GOPROXY: "off", GOTOOLCHAIN: "local", CGO_ENABLED: "0" });
-    const pkgs = [...r.stdout.matchAll(/"ImportPath":\s*"([^"]+)"/g)].map((m) => m[1]!).sort();
-    const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : r.ok ? "OK" : "FAILED";
+    const goObjs: Array<{ ImportPath?: string; Dir?: string; GoFiles?: string[]; Imports?: string[]; Error?: unknown; Incomplete?: boolean; DepsErrors?: unknown[] }> = [];
+    for (const chunk of r.stdout.split(/^}\s*$/m)) { const t = chunk.trim(); if (!t.startsWith("{")) continue; try { goObjs.push(JSON.parse(t + "}")); } catch { /* fail closed: ignore malformed chunk */ } }
+    const goFailed = !r.ok || r.timedOut || goObjs.some((o) => o.Error || o.Incomplete || (o.DepsErrors?.length ?? 0) > 0); // go list exits 0 on unresolved imports; errors live in the JSON
+    const pkgs = goObjs.map((o) => o.ImportPath).filter((x): x is string => typeof x === "string").sort();
+    const pkgSet = new Set(pkgs), gid = (ip: string) => `gopkg:${repo.repo_id}:${ip}`;
+    for (const o of goObjs) {
+      if (goFailed) break; // failed/timed-out/incomplete `go list`: never emit COMPILER_EXACT facts
+      if (!o.ImportPath) continue;
+      const dir = o.Dir ? relative(realpathSync(repoRoot), o.Dir).replace(/\\/g, "/") || "." : ".";
+      if (dir.startsWith("..")) continue;
+      extraNodes.push({ logical_node_id: gid(o.ImportPath), file_path: dir === "." ? (o.GoFiles?.[0] ?? "go.mod") : `${dir}/${o.GoFiles?.[0] ?? ""}`.replace(/\/$/, ""), symbol_name: o.ImportPath, kind: "file_module", line: null, precision_tier: "COMPILER_EXACT", summary_text: `Go package ${o.ImportPath} (${o.GoFiles?.length ?? 0} files)` });
+      for (const imp of o.Imports ?? []) if (pkgSet.has(imp) && imp !== o.ImportPath) extraEdges.push({ from_node_id: gid(o.ImportPath), to_node_id: gid(imp), edge_kind: "IMPORTS", precision_tier: "COMPILER_EXACT" });
+    }
+    const status: FrontendReport["status"] = r.timedOut ? "TIMEOUT" : !goFailed ? "OK" : "FAILED";
     frontends.push({ language: "go", tool: "go", status, facts: { packages: pkgs.length, packages_sha256: sha256Hex(canonicalJson(pkgs)) } });
     if (status !== "OK") blocks.push(mkBlock(r.timedOut ? "FRONTEND_TIMEOUT" : "FRONTEND_FAILED", "go", "`go list -json ./...` did not complete.", "Run `go mod download && go list ./...` in the repo root, fix the reported module errors, then re-run `bp-ingest`."));
   }
@@ -271,10 +353,29 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
   }
   const ex = extractSeams(srcFiles);
   const seams = { count: ex.seams.length, dynamic_count: ex.dynamic.length, kinds: [...ex.kinds_found].sort(), receipt_state: ex.receipt_state, seams_sha256: sha256Hex(canonicalJson({ seams: ex.seams, dynamic: ex.dynamic })) };
-  if (ex.receipt_state === "SEAM_COVERAGE_INCOMPLETE") blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", "seams", `${ex.dynamic.length} dynamic/unextractable seam(s) (computed routes, dlopen, env keys or macro-built bindings).`, "Replace each dynamic seam listed by extractSeams (dynamic[].file:line) with a static literal route/env key/symbol, or declare it in an explicit seam manifest."));
+  if (ex.receipt_state === "SEAM_COVERAGE_INCOMPLETE") for (const file of [...new Set(ex.dynamic.map((d) => d.file))].sort(cmpCodeUnit)) blocks.push(mkBlock("SEAM_COVERAGE_INCOMPLETE", `repo:${file}`, `${ex.dynamic.filter((d) => d.file === file).length} dynamic/unextractable seam(s) in "${file}" (computed routes, dlopen, env keys or macro-built bindings).`, "Replace each dynamic seam in this file with a static literal route/env key/symbol, or declare it in an explicit seam manifest."));
 
-  const graph = buildCodeGraph(repoRoot, repo, clangByFile, ex.seams, { maxGraphNodes: opts.maxGraphNodes, maxGraphEdges: opts.maxGraphEdges });
+  for (const sp of opts.scipPaths ?? []) {
+    try { mergeScip(readFileSync(resolve(repoRoot, sp)), `scip:${basename(sp)}`, blocks); }
+    catch { blocks.push(mkBlock("SCIP_DECODE_FAILED", `scip:${basename(sp)}`, "Could not read SCIP index file.", "Pass an existing readable `index.scip` via --scip.")); }
+  }
+  const base = buildCodeGraph(repoRoot, repo, clangByFile, ex.seams, { maxGraphNodes: opts.maxGraphNodes, maxGraphEdges: opts.maxGraphEdges, boundaryMap: opts.boundaryMap });
+  const cap_hit: string[] = [];
+  if (base.truncated) cap_hit.push("graph");
+  if (scipTruncated) cap_hit.push("scip");
+  if (clangFilesCapHit) cap_hit.push("clang_files");
+  const nodeMap = new Map<string, ExtractedSymbolNode>(); for (const n of [...base.nodes, ...extraNodes]) if (!nodeMap.has(n.logical_node_id)) nodeMap.set(n.logical_node_id, n);
+  const edgeMap = new Map<string, ExtractedGraphEdge>();
+  for (const e of [...base.edges, ...extraEdges]) edgeMap.set(`${e.from_node_id}\0${e.to_node_id}\0${e.edge_kind}\0${e.precision_tier}`, e); // tsc --listFilesOnly proves membership only: regex TS edges stay LEXICAL_CANDIDATE
+  const maxN = opts.maxGraphNodes ?? DEFAULT_MAX_GRAPH_NODES, maxE = opts.maxGraphEdges ?? DEFAULT_MAX_GRAPH_EDGES;
+  let mn = [...nodeMap.values()].sort((a, b) => cmpCodeUnit(a.logical_node_id, b.logical_node_id)), me = [...edgeMap.values()].sort((a, b) => cmpCodeUnit(`${a.from_node_id}\0${a.to_node_id}\0${a.edge_kind}`, `${b.from_node_id}\0${b.to_node_id}\0${b.edge_kind}`));
+  let mergedTrunc = false;
+  if (mn.length > maxN) { mn = mn.slice(0, maxN); const keep = new Set(mn.map((n) => n.logical_node_id)); me = me.filter((e) => keep.has(e.from_node_id) && keep.has(e.to_node_id)); mergedTrunc = true; }
+  if (me.length > maxE) { me = me.slice(0, maxE); mergedTrunc = true; }
+  if (mergedTrunc && !cap_hit.includes("graph")) cap_hit.push("graph");
+  const truncated = base.truncated || scipTruncated || mergedTrunc;
+  const graph: CodeGraphExtraction = extraNodes.length === 0 && extraEdges.length === 0 ? base : { nodes: mn, edges: me, truncated, graph_sha256: sha256Hex(canonicalJson({ v: "bp-code-graph/1", nodes: mn, edges: me, truncated })) };
   if (graph.truncated) blocks.push(mkBlock("GRAPH_TRUNCATED", "graph", `Code graph truncated to ${graph.nodes.length} node(s) / ${graph.edges.length} edge(s).`, "Raise --max-graph-nodes / --max-graph-edges or narrow repository scope so no dependency edges are dropped."));
   blocks.sort((a, b) => cmpCodeUnit(a.code + "\0" + a.scope, b.code + "\0" + b.scope));
-  return { frontends, seams, closure, graph, blocks, codebase_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends, seams, closure, graph_sha256: graph.graph_sha256, blocks })) };
+  return { frontends, seams, closure, graph, blocks, cap_hit, /* cache counters differ cold vs warm; the digest must not */ codebase_sha256: sha256Hex(canonicalJson({ v: "bp-ingest-codebase/1", frontends: frontends.map((f) => ({ ...f, facts: { ...f.facts, clang_cache_hits: undefined, clang_cache_misses: undefined } })), seams, closure, graph_sha256: graph.graph_sha256, blocks })) };
 }

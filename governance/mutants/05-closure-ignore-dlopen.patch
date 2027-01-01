@@ -1,6 +1,6 @@
-diff --git a/forge/truth1-static/closure-hash.ts b/forge/truth1-static/closure-hash.ts
---- a/forge/truth1-static/closure-hash.ts
-+++ b/forge/truth1-static/closure-hash.ts
+diff --git a/packages/forge/truth1-static/closure-hash.ts b/packages/forge/truth1-static/closure-hash.ts
+--- a/packages/forge/truth1-static/closure-hash.ts
++++ b/packages/forge/truth1-static/closure-hash.ts
 @@ -460,7 +460,6 @@
  
  const MACRO_INCLUDE_RE = /^\s*(?:#|%:|\?\?=)\s*(?:include|include_next|import|embed)\s+(?![<"])\S/;
