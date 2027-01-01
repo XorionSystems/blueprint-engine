@@ -253,23 +253,22 @@ export async function ingestCodebase(repoRoot: string, repo: IngestedRepo, opts:
         const results = new Array<{ file: string; extraction: ClangExtraction }>(srcs.length);
         const cacheDir = compilerDigest && targetTriple ? openTuCache(repoRoot, opts.tuCacheDir) : null, realTmp = realpathSync(tmp);
         const relTmp = (s: string) => s.replaceAll(realTmp + "/", "").replaceAll(tmp + "/", ""), paths = safeCppFiles.map((f) => f.path), byBase = new Map<string, string[]>(); for (const p of paths) { const k = foldPath(basename(p)), l = byBase.get(k); if (l) l.push(p); else byBase.set(k, [p]); }
-        let nextIdx = 0, hits = 0;
-        await Promise.all(Array.from({ length: Math.min(4, Math.max(1, srcs.length)) }, async () => {
-          while (nextIdx < srcs.length) {
-            const i = nextIdx++, f = srcs[i]!, ce = validatedCompdb.get(f.path);
-            const tuOpts = ce ? extractCompdbTuOpts(ce, repoRoot, tmp) : { std: undefined, includeDirs: [], defines: [] };
-            const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
-            const volatileArgs = [...tuOpts.defines, ...(ce?.arguments ?? [])].some((a) => TU_VOLATILE_RE.test(a.replace(TU_SPLICE_RE, "")));
-            const deps = cacheDir && !volatileArgs ? tuClosure(f.path, transitiveFiles, byBase) : null;
-            const envKeys = [...new Set([...TU_ENV, ...Object.keys(process.env).filter((k) => k.endsWith("_DEPLOYMENT_TARGET"))])].sort(cmpCodeUnit);
-            const envDirSig = (d: string) => { const abs = resolve(realTmp, d); return abs === realTmp || abs.startsWith(`${realTmp}/`) ? existsSync(abs) : statSig(abs); };
-            const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), d.startsWith(tmp) ? existsSync(d) : statSig(d)]), local_dir: statSig("/usr/local/include"), env: envKeys.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").filter(Boolean).map(envDirSig)]) }));
-            const hit = key ? readTuCache(cacheDir!, key) : null; if (hit) { hits++; results[i] = { file: f.path, extraction: hit }; continue; }
-            const { dep_files, ...raw } = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs });
-            const { extraction } = (results[i] = { file: f.path, extraction: JSON.parse(relTmp(JSON.stringify(raw))) as ClangExtraction });
-            if (key && extraction.ok && dep_files) writeTuCache(cacheDir!, key, extraction, dep_files, deps!, realTmp);
-          }
-        }));
+        let hits = 0;
+        // sequential TU streaming: concurrent Clang JSON AST streams (~768 MB each on C++23 repos) would starve FRONTEND_TIMEOUT_MS
+        for (let i = 0; i < srcs.length; i++) {
+          const f = srcs[i]!, ce = validatedCompdb.get(f.path);
+          const tuOpts = ce ? extractCompdbTuOpts(ce, repoRoot, tmp) : { std: undefined, includeDirs: [], defines: [] };
+          const includeDirs = [...new Set([...tuOpts.includeDirs, ...discoverInRepoIncludeDirs(tmp, f.path)])];
+          const volatileArgs = [...tuOpts.defines, ...(ce?.arguments ?? [])].some((a) => TU_VOLATILE_RE.test(a.replace(TU_SPLICE_RE, "")));
+          const deps = cacheDir && !volatileArgs ? tuClosure(f.path, transitiveFiles, byBase) : null;
+          const envKeys = [...new Set([...TU_ENV, ...Object.keys(process.env).filter((k) => k.endsWith("_DEPLOYMENT_TARGET"))])].sort(cmpCodeUnit);
+          const envDirSig = (d: string) => { const abs = resolve(realTmp, d); return abs === realTmp || abs.startsWith(`${realTmp}/`) ? existsSync(abs) : statSig(abs); };
+          const key = deps && sha256Hex(canonicalJson({ schema: TU_SCHEMA, clang: [clang, statSig(clang)], clang_version: compilerDigest, clang_target: targetTriple, tree: paths, file: f.path, files: deps.map((p) => [p, sha256Hex(transitiveFiles[p]!)]), argv: ce?.arguments ?? [], directory: ce?.directory ?? "", std: tuOpts.std ?? "", defines: tuOpts.defines, include_dirs: includeDirs.map((d) => [relTmp(d + "/"), d.startsWith(tmp) ? existsSync(d) : statSig(d)]), local_dir: statSig("/usr/local/include"), env: envKeys.map((k) => [k, process.env[k] ?? null, (process.env[k] ?? "").split(":").filter(Boolean).map(envDirSig)]) }));
+          const hit = key ? readTuCache(cacheDir!, key) : null; if (hit) { hits++; results[i] = { file: f.path, extraction: hit }; continue; }
+          const { dep_files, ...raw } = await extractWithClang({ file: f.path, cwd: tmp, projectRoot: tmp, includeDirs, defines: tuOpts.defines, std: tuOpts.std, timeoutMs: frontendTimeoutMs });
+          const { extraction } = (results[i] = { file: f.path, extraction: JSON.parse(relTmp(JSON.stringify(raw))) as ClangExtraction });
+          if (key && extraction.ok && dep_files) writeTuCache(cacheDir!, key, extraction, dep_files, deps!, realTmp);
+        }
         const seenAbiScope = new Set<string>();
         for (const r of results) {
           clangByFile.push(r);

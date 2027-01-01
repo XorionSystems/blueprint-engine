@@ -1,0 +1,32 @@
+#!/bin/sh
+# Runs the tiny `merge-risk-cli.ts` from a detached BASE worktree, from an empty private cwd with bunfig and dotenv loading off, so no head-controlled module, preload or env file is ever loaded.
+set -eu
+REPO="" BASE=main prev=""
+for a in "$@"; do case "$prev" in --repo) REPO=$a ;; --base) BASE=$a ;; esac; prev=$a; done
+abs() { case "$1" in /*) printf %s "$1" ;; *) printf %s "$PWD/$1" ;; esac; }
+[ -n "$REPO" ] || { echo "usage: check-merge-risk --repo DIR [--base REF] [merge-risk flags]" >&2; exit 2; }
+REPO=$(abs "$REPO")
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$REPO" "$@"; }
+rv() { g rev-parse --verify --end-of-options "$1^{commit}" 2>/dev/null; }
+case "$BASE" in
+  refs/*) SHA=$(rv "$BASE") || SHA="" ;;
+  -*) SHA="" ;;
+  *) if printf %s "$BASE" | grep -Eq '^[0-9a-fA-F]{40}$'; then SHA=$(rv "$BASE") || SHA=""; else SHA=$(rv "refs/heads/$BASE") || SHA=$(rv "refs/remotes/origin/$BASE") || SHA=""; fi ;;
+esac
+[ -n "$SHA" ] || { echo "check-merge-risk: cannot resolve --base $BASE as a branch" >&2; exit 2; }
+TMP=$(mktemp -d); WT="$TMP/wt"
+trap 'g worktree remove --force "$WT" >/dev/null 2>&1 || true; rm -rf "$TMP"; g worktree prune >/dev/null 2>&1 || true' EXIT
+trap 'exit 130' INT TERM
+g worktree add -q --detach "$WT" "$SHA" >&2
+# resolve caller paths before cd, and pin --base to the SHA resolved above (a moving branch cannot change what was gated)
+n=$#; prev=""; seenbase=0
+while [ "$n" -gt 0 ]; do
+  a=$1; shift; n=$((n-1)); o=$a
+  case "$prev" in --repo|--ledger) a=$(abs "$a") ;; --input) [ "$a" = - ] || a=$(abs "$a") ;; --base) a=$SHA; seenbase=1 ;; esac
+  set -- "$@" "$a"; prev=$o
+done
+[ "$seenbase" = 1 ] || set -- "$@" --base "$SHA"
+mkdir "$TMP/run"; : > "$TMP/empty.toml"; cd "$TMP/run"
+rc=0; bun --no-env-file --config="$TMP/empty.toml" "$WT/packages/governance/src/merge-risk-cli.ts" "$@" || rc=$?
+exit "$rc"

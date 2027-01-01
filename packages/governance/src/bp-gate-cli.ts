@@ -4,11 +4,10 @@
  * Uses env `BP_OVERLAY_URL` (or `--overlay-url`) to keep credentials out of process argv where possible.
  */
 import { loadProjectProfile, TEST_RUNNER_ALLOWLIST } from "../../shared/src/profile.ts";
-import { execFileSync } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog, type OtelSpanInput } from "../../forge/truth2-traces/adapters.ts";
 import { detectContractDrift, type DeclaredStaticEdge } from "../../forge/truth2-traces/drift-detector.ts";
 import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type SanitizedTraceEdge, type TraceEdgeKind } from "../../forge/truth2-traces/sanitizer.ts";
@@ -26,13 +25,8 @@ import { PASSING_ROLLOUT_VERDICTS, rolloutFromSpecs } from "../../forge/truth1-s
 import { evaluateContractPacks, evaluatePrContractDiff, listContractPacks, selectSpeedGear, type PrFinding } from "./contract-packs.ts";
 import { BUILDER_ID, TIER_ORDER, classifyVerificationTier, cleanupDisposableWorkspace, copyDisposableWorkspace, frozenLockfileInvocation, hashTree, isDocOnlyDiff, parseJunit, receiptToSarif, validateDeclarativePluginV1, type CertTier, type TierInput } from "./cert-tiers.ts";
 import { runTwoSidedPolicyDiff } from "./policy-diff.ts";
+import { cleanDetail, fail, GateError, gitOut, isPlainObj, PACKS_REL, cleanPath, inRoot, readBoundedJson, runMergeRisk } from "./merge-risk-cli.ts";
 import { GovernanceLedger, type ActuationReceipt } from "./kernel.ts";
-
-function readJsonArg(pathOrDash: string): unknown {
-  const raw = pathOrDash === "-" ? readFileSync(0, "utf8") : readFileSync(pathOrDash, "utf8");
-  if (Buffer.byteLength(raw, "utf8") > 1024 * 1024) throw new Error("INPUT_TOO_LARGE");
-  return JSON.parse(raw);
-}
 
 /** Allowlisted polyglot test runners: strict argv arrays, never a shell. */
 export function resolveTestRunner(tests: readonly string[], profileRunner?: { bin?: string; impacted_args?: readonly string[] }): { cmd: string; args: string[]; env?: Record<string, string>; needsFile?: string } | null {
@@ -53,8 +47,6 @@ export function resolveTestRunner(tests: readonly string[], profileRunner?: { bi
   if (tests.every((t) => /\.(c|cc|cpp|cxx)$/i.test(t))) return { cmd: "ctest", args: ["--no-tests=error", "--output-on-failure"], needsFile: "CTestTestfile.cmake" };
   return null;
 }
-const inRoot = (root: string, target: string) => { const r = relative(root, target); return Boolean(r) && !r.startsWith("..") && !isAbsolute(r); };
-const cleanDetail = (s: string) => stripControlAndBidi(s).slice(0, 160);
 
 function confinePaths(repoRoot: string, rawPaths: readonly string[], requireFile = false): { ok: true; paths: string[] } | { ok: false; detail: string } {
   const paths: string[] = [];
@@ -123,7 +115,6 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
   }
 }
 
-const isPlainObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1;
 const failTruth = (code: string, extra: Record<string, unknown> = {}) => ({ exitCode: 1, output: `FAIL observed: ${stripControlAndBidi(JSON.stringify({ ok: false, code, ...extra }))}` });
@@ -215,23 +206,18 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
   } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
 }
 
-const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run] | check-rollout --input FILE|- | packs --list|--check FILE... | pr-diff --input FILE|- | diff-refusals [--input FILE|-] [--base REF] [--head SHA] [--repo DIR] [--max-ms-per-file N] | cert-tier [--input FILE|-] [--base REF] [--head SHA] [--repo DIR] [--plugin MANIFEST] [--min-tier TIER] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
+const MAX_JSON_ARG_BYTES = 1024 * 1024;
+const readJsonArg = (p: string, max = MAX_JSON_ARG_BYTES) => readBoundedJson(p, max);
+const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run] | check-rollout --input FILE|- | packs --list|--check FILE... | merge-risk --repo DIR [--base REF] [--head SHA] [--input FILE|-] [--policy-path REL] [--ledger FILE] [--actor ID] [--approved-head-sha SHA] [--require-auto-clear] | pr-diff --input FILE|- | diff-refusals [--input FILE|-] [--base REF] [--head SHA] [--repo DIR] [--max-ms-per-file N] | cert-tier [--input FILE|-] [--base REF] [--head SHA] [--repo DIR] [--plugin MANIFEST] [--min-tier TIER] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
 
-const fail = (code: string, e: unknown) => ({ exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: e instanceof GateError ? e.code : code, detail: cleanDetail((e as Error)?.message ?? String(e)) })}` });
 
-class GateError extends Error { constructor(readonly code: string, msg: string, readonly status?: number | null) { super(msg); } }
-const cleanPath = () => (process.env.PATH ?? "").split(":").filter(isAbsolute);
-const gitOut = (cwd: string, args: string[], code = "GIT_ERROR") => {
-  try { return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 16 * 1024 * 1024, env: { PATH: cleanPath().join(":"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } }); }
-  catch (e) { const x = e as { stderr?: string; status?: number | null; message: string }; throw new GateError(code, (x.stderr || x.message).trim().split("\n")[0]!, x.status); }
-};
 const reqStr = (v: unknown, name: string): string => { if (typeof v !== "string" || v.length === 0) throw new Error(`INVALID_FIELD:${name}`); return v; };
 const ruleIds = (l: { id: string; rules: string[] }[]) => l.flatMap((p) => p.rules.map((r) => `${p.id}:${r}`));
 const TOOLCHAIN_BY_EXT: [RegExp, string][] = [[/\.(?:c|cc|cpp|cxx|h|hh|hpp|cppm|ixx)$/, "clang++"], [/\.(?:tsx?|m?js|cjs)$|(?:^|\/)package\.json$/, "bun"], [/\.rs$/, "cargo"], [/\.go$/, "go"], [/\.py$/, "python3"]];
 const onPath = (t: string) => cleanPath().some((d) => { try { accessSync(join(d, t), fsConstants.X_OK); return true; } catch { return false; } });
 const GATE_FLAGS = { "diff-refusals": ["--input", "--base", "--head", "--repo", "--max-ms-per-file"], "cert-tier": ["--input", "--base", "--head", "--repo", "--plugin", "--min-tier"] };
 const GATE_INPUT_KEYS = { "diff-refusals": ["clean_files", "positive_defects"], "cert-tier": ["claimedTier"] };
-const HERE = dirname(fileURLToPath(import.meta.url)), PACKS_REL = "packages/forge/truth1-static/contract-packs.ts", CORPUS_REL = "governance/policy-diff-corpus.json";
+const HERE = dirname(fileURLToPath(import.meta.url)), CORPUS_REL = "governance/policy-diff-corpus.json";
 
 const parseCorpus = (clean: unknown, positive: unknown) => {
   const list = (v: unknown, name: string) => { if (!Array.isArray(v)) throw new Error(`INVALID_FIELD:${name}`); return v; };
@@ -292,7 +278,7 @@ async function runGitBackedGate(cmd: "diff-refusals" | "cert-tier", args: string
     const runnerSource = ["bp-gate-cli.ts", "cert-tiers.ts", "policy-diff.ts"].every((n) => { try { return gitOut(repo, ["show", `${base}:packages/governance/src/${n}`]) === readFileSync(join(HERE, n), "utf8"); } catch { return false; } }) ? "base_ref" : "head_untrusted";
     if (cmd === "cert-tier") {
       if (gitOut(repo, ["status", "--porcelain", "--untracked-files=no"]).trim()) return failTruth("DIRTY_WORKTREE", { detail: "--repo has uncommitted tracked changes" });
-      const raw = gitOut(repo, ["diff", "--raw", "-z", "--no-renames", base, head]).split("\0").filter(Boolean), paths: string[] = [], symlinkPaths: string[] = [];
+      const raw = gitOut(repo, ["diff", "--raw", "--no-color", "-z", "--no-renames", base, head]).split("\0").filter(Boolean), paths: string[] = [], symlinkPaths: string[] = [];
       for (let k = 0; k + 1 < raw.length; k += 2) { paths.push(raw[k + 1]!); if (raw[k]!.slice(1).split(" ").slice(0, 2).includes("120000")) symlinkPaths.push(raw[k + 1]!); }
       if (!paths.length) return failTruth("UNSUPPORTED_CHECK:EMPTY_DIFF");
       const docOnly = isDocOnlyDiff(paths, symlinkPaths), plugin = f["--plugin"], required = new Set(paths.flatMap((p) => TOOLCHAIN_BY_EXT.filter(([re]) => re.test(p)).map(([, t]) => t)));
@@ -333,6 +319,7 @@ async function runGitBackedGate(cmd: "diff-refusals" | "cert-tier", args: string
   }
 }
 
+
 async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output: string }> {
   const cmd = argv[0];
   if (cmd === "--help" || cmd === "-h") return { exitCode: 0, output: BP_GATE_USAGE };
@@ -352,6 +339,7 @@ async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output
       return { exitCode: bad ? 1 : 0, output: `${bad ? "FAIL" : "PASS"} observed: ${stripControlAndBidi(JSON.stringify(r))}` };
     } catch (e) { return fail("INVALID_INPUT_JSON", e); }
   }
+  if (cmd === "merge-risk") return runMergeRisk(argv.slice(1));
   if (cmd === "diff-refusals" || cmd === "cert-tier") return runGitBackedGate(cmd, argv.slice(1));
   if (cmd === "packs") {
     if (argv[1] === "--list") return { exitCode: 0, output: JSON.stringify(listContractPacks()) };
@@ -403,6 +391,7 @@ export async function runBpGateCli(argv: string[]): Promise<{ exitCode: number; 
     if (a === "--sarif") sarif = true; else if (a === "--mode") mode = argv[++i] ?? ""; else if (a.startsWith("--mode=")) mode = a.slice(7); else sub.push(a);
   }
   if (mode !== "enforce" && mode !== "shadow") return { exitCode: 2, output: `FAIL observed: invalid --mode ${cleanDetail(mode)} (expected enforce|shadow)` };
+  if (mode === "shadow" && sub[0] === "merge-risk" && sub.includes("--require-auto-clear")) return failTruth("SHADOW_MODE_FORBIDDEN_WITH_REQUIRE_AUTO_CLEAR");
   const res = await runBpGateCore(sub), shadow = mode === "shadow", exitCode = shadow && res.exitCode === 1 ? 0 : res.exitCode;
   if (sarif && res.exitCode !== 2) return { exitCode, output: JSON.stringify({ $schema: "https://json.schemastore.org/sarif-2.1.0.json", version: "2.1.0", runs: [{ tool: { driver: { name: "bp-gate", version: "1.0.0" } }, results: res.exitCode === 0 ? [] : [{ ruleId: `BP-GATE-${String(sub[0] ?? "CHECK").toUpperCase()}`, level: shadow ? "note" : "error", message: { text: cleanDetail(res.output) }, properties: { mode, hypothetical_verdict: "WOULD_BLOCK" } }] }] }) };
   return { exitCode, output: shadow && res.exitCode === 1 ? `PASS [SHADOW_WOULD_BLOCK] ${res.output}` : res.output };

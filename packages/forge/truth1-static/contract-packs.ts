@@ -1,4 +1,6 @@
 import { cleanMcpText, fitMcpBytes } from "./boundary-compat.ts";
+import { maxGear, scoreMergeRisk, selectSpeedGear, type MergeRiskInput, type SpeedGear } from "./merge-risk.ts";
+export { selectSpeedGear };
 
 /** Pillars #5/#6: 6 version-pinned zero-dep contract packs, 10-line PR contract diff, 3-gear speed router. */
 export interface PackFile { path: string; text: string }
@@ -122,7 +124,5 @@ export function evaluatePrContractDiff(findings: PrFinding[]): PrDiffResult {
   return { lines, shown: shown.length, suppressed: findings.length - shown.length, blocking: shown.some((f) => f.status !== "WARN") };
 }
 export const formatPrContractDiff = (findings: PrFinding[]): string[] => evaluatePrContractDiff(findings).lines;
-export function selectSpeedGear(changed: string[]): "gear1_inner" | "gear2_pr" | "gear3_risk" {
-  if (changed.some((p) => /(^|\/)(migrations?|auth|billing|payments?|iam|abi)\b|\.sql$|schema|secret/i.test(p))) return "gear3_risk";
-  return changed.every((p) => /\.(md|txt)$|(^|\/)tests?\//.test(p)) && changed.length <= 3 ? "gear1_inner" : "gear2_pr";
-}
+/** Risk-aware gear: the 3-axis score decides; an unscorable diff is always gear3_risk. never below the path-only `selectSpeedGear`. */
+export const selectSpeedGearWithRisk = (input: MergeRiskInput): SpeedGear => maxGear(selectSpeedGear([...(input.changedPaths ?? [])]), scoreMergeRisk(input).gear);

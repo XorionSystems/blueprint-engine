@@ -361,7 +361,7 @@ function runSuite(root: string, profile: RatchetConfig["profiles"][string]): { f
   const tmpDir = mkdtempSync(join(tmpdir(), "bp-gate-junit-"));
   const xmlPath = join(tmpDir, "junit.xml");
   try {
-    const r = spawnSync("bun", ["test", "--reporter=junit", `--reporter-outfile=${xmlPath}`], { cwd: root, encoding: "utf8", timeout: 240_000 });
+    const r = spawnSync("bun", ["test", "--reporter=junit", `--reporter-outfile=${xmlPath}`], { cwd: root, encoding: "utf8", timeout: 480_000 }); // 903-test PG16 + 15 real C++23 Clang TUs run ~275-300s
     if (r.status === null) return { fails: [`TEST_INCOMPLETE: signal=${r.signal}`], metrics: {} }; // timeout / kill: no verdict either way
     const stderr = r.stderr ?? "";
     const junit = existsSync(xmlPath) ? parseJunitSummary(readFileSync(xmlPath, "utf8")) : null;
