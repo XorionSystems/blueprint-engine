@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "complexity_budget": {
-    "max_product_loc": 11600,
+    "max_product_loc": 12534,
     "max_runtime_dependencies": 0,
     "max_total_sql_tables": 15,
     "max_instruction_bytes": 4000

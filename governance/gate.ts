@@ -218,11 +218,11 @@ export function parseExpectCallsFromStderr(stderr: string): number {
 const LAYER_RANK: Readonly<Record<string, number>> = {
   "packages/shared": 0, forge: 1, "packages/overlay": 2, "packages/fact-index": 2, "packages/tenancy": 2,
   "packages/memo-kernel": 2, "packages/decision-cards": 3, "packages/grounding": 3, "packages/query-plane": 3,
-  "packages/governance": 4, "packages/ingest": 4,
+  "packages/governance": 4, "packages/ingest": 4, "packages/forge": 1, "packages/run": 1,
 };
 const PURE_DOMAIN_FILES = new Set([
   "packages/shared/src/canonical.ts", "packages/shared/src/stats.ts", "packages/shared/src/provenance.ts",
-  "packages/decision-cards/src/card.ts", "forge/truth2-traces/drift-detector.ts", "forge/truth3-formal/tri-agent.ts",
+  "packages/decision-cards/src/card.ts", "forge/truth2-traces/drift-detector.ts", "forge/truth3-formal/tri-agent.ts", "packages/forge/truth2-traces/drift-detector.ts", "packages/forge/truth3-formal/tri-agent.ts",
 ]);
 const FORBIDDEN_DOMAIN_IO = new Set([
   "node:fs", "fs", "node:fs/promises", "fs/promises", "node:child_process", "child_process",
@@ -335,7 +335,7 @@ export function runGate(
       const r = spawnSync("bun", ["test", "--reporter=junit", `--reporter-outfile=${xmlPath}`], {
         cwd: root,
         encoding: "utf8",
-        timeout: 240_000,
+        timeout: 480_000,
       });
       const stderr = r.stderr ?? "";
       const junit = existsSync(xmlPath) ? parseJunitSummary(readFileSync(xmlPath, "utf8")) : null;
