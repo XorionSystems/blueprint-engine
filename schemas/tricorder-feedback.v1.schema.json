@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "bp-feedback/1",
+  "title": "Tricorder feedback record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "ts", "source", "rule_id", "tier", "useful", "human_feedback", "actor_hash"],
+  "properties": {
+    "schema": { "const": "bp-feedback/1" },
+    "ts": { "type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$" },
+    "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "rule_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "tier": { "enum": ["S", "A"] },
+    "severity": { "type": "string", "maxLength": 32, "description": "Optional; emitted by blueprint-vscode." },
+    "useful": { "type": "boolean" },
+    "human_feedback": { "enum": ["useful", "not_useful"] },
+    "actor_hash": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Keyed hash or fixed local placeholder; never a raw identity." },
+    "commit_sha": { "type": "string", "pattern": "^[0-9a-f]{7,64}$" },
+    "trace_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+  },
+  "allOf": [
+    { "if": { "properties": { "useful": { "const": true } } }, "then": { "properties": { "human_feedback": { "const": "useful" } } }, "else": { "properties": { "human_feedback": { "const": "not_useful" } } } }
+  ],
+  "examples": [
+    { "schema": "bp-feedback/1", "ts": "2026-12-30T00:00:00.000Z", "source": "pr-bot", "rule_id": "R-1", "tier": "S", "useful": true, "human_feedback": "useful", "actor_hash": "0123456789abcdef" },
+    { "schema": "bp-feedback/1", "ts": "2026-12-30T00:00:00Z", "source": "vscode", "rule_id": "R-2", "tier": "A", "severity": "warning", "useful": false, "human_feedback": "not_useful", "actor_hash": "local-vscode" }
+  ]
+}

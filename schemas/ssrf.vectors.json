@@ -1,0 +1,166 @@
+{
+ "schema": "bp-vectors/ssrf/1",
+ "rules": "allow=false URLs must be refused as fetch targets and as redirect hops. Resolved addresses must be re-checked after DNS; these vectors cover literal URL screening only.",
+ "cases": [
+  {
+   "name": "public name",
+   "url": "https://example.com/doc",
+   "allow": true
+  },
+  {
+   "name": "public IPv4",
+   "url": "https://93.184.216.34/",
+   "allow": true
+  },
+  {
+   "name": "public IPv6",
+   "url": "https://[2606:4700:4700::1111]/",
+   "allow": true
+  },
+  {
+   "name": "plain http",
+   "url": "http://example.com/",
+   "allow": false
+  },
+  {
+   "name": "userinfo",
+   "url": "https://a:b@example.com/",
+   "allow": false
+  },
+  {
+   "name": "loopback",
+   "url": "https://127.0.0.1/",
+   "allow": false
+  },
+  {
+   "name": "loopback decimal",
+   "url": "https://2130706433/",
+   "allow": false
+  },
+  {
+   "name": "loopback hex",
+   "url": "https://0x7f.0.0.1/",
+   "allow": false
+  },
+  {
+   "name": "rfc1918 10",
+   "url": "https://10.0.0.1/",
+   "allow": false
+  },
+  {
+   "name": "rfc1918 172",
+   "url": "https://172.16.0.1/",
+   "allow": false
+  },
+  {
+   "name": "rfc1918 192",
+   "url": "https://192.168.1.1/",
+   "allow": false
+  },
+  {
+   "name": "cgnat",
+   "url": "https://100.64.0.1/",
+   "allow": false
+  },
+  {
+   "name": "this-network",
+   "url": "https://0.0.0.0/",
+   "allow": false
+  },
+  {
+   "name": "cloud metadata IP",
+   "url": "https://169.254.169.254/latest/meta-data/",
+   "allow": false
+  },
+  {
+   "name": "cloud metadata name",
+   "url": "https://metadata.google.internal/",
+   "allow": false
+  },
+  {
+   "name": "localhost",
+   "url": "https://localhost/",
+   "allow": false
+  },
+  {
+   "name": "localhost trailing dot",
+   "url": "https://localhost./",
+   "allow": false
+  },
+  {
+   "name": "loopback IP trailing dot",
+   "url": "https://127.0.0.1./",
+   "allow": false
+  },
+  {
+   "name": "internal trailing dot",
+   "url": "https://svc.internal./",
+   "allow": false
+  },
+  {
+   "name": "mdns",
+   "url": "https://printer.local/",
+   "allow": false
+  },
+  {
+   "name": "single label",
+   "url": "https://intranet/",
+   "allow": false
+  },
+  {
+   "name": "rebinding suffix",
+   "url": "https://sub.localtest.me/",
+   "allow": false
+  },
+  {
+   "name": "v6 loopback",
+   "url": "https://[::1]/",
+   "allow": false
+  },
+  {
+   "name": "v6 unspecified",
+   "url": "https://[::]/",
+   "allow": false
+  },
+  {
+   "name": "v6 ULA",
+   "url": "https://[fd00::1]/",
+   "allow": false
+  },
+  {
+   "name": "v6 link-local low",
+   "url": "https://[fe80::1]/",
+   "allow": false
+  },
+  {
+   "name": "v6 link-local high",
+   "url": "https://[febf::1]/",
+   "allow": false
+  },
+  {
+   "name": "v4-mapped loopback",
+   "url": "https://[::ffff:127.0.0.1]/",
+   "allow": false
+  },
+  {
+   "name": "v4-mapped metadata",
+   "url": "https://[::ffff:a9fe:a9fe]/",
+   "allow": false
+  },
+  {
+   "name": "v4-compatible",
+   "url": "https://[::7f00:1]/",
+   "allow": false
+  },
+  {
+   "name": "NAT64",
+   "url": "https://[64:ff9b::a9fe:a9fe]/",
+   "allow": false
+  },
+  {
+   "name": "6to4",
+   "url": "https://[2002:7f00:1::1]/",
+   "allow": false
+  }
+ ]
+}

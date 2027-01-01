@@ -16,3 +16,7 @@ __pycache__/
 tmp/
 artifacts/
 backups/
+.blueprint/runs/
+
+# bp-native build outputs
+native/build/

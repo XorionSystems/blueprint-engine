@@ -1,0 +1,25 @@
+{
+  "schema": "bp-vectors/traceparent/1",
+  "rules": "W3C Trace Context version 00 only, lowercase hex only, no trimming or case folding, all-zero trace-id or parent-id rejected. A valid _meta.traceparent wins over the HTTP header; an invalid or absent one falls back to the header.",
+  "parse": [
+    { "name": "valid sampled", "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "valid": true },
+    { "name": "valid unsampled", "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", "valid": true },
+    { "name": "uppercase trace-id", "value": "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", "valid": false },
+    { "name": "uppercase parent-id", "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01", "valid": false },
+    { "name": "all-zero trace-id", "value": "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "valid": false },
+    { "name": "all-zero parent-id", "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", "valid": false },
+    { "name": "version ff", "value": "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "valid": false },
+    { "name": "version 01", "value": "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "valid": false },
+    { "name": "trailing field", "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra", "valid": false },
+    { "name": "leading space", "value": " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "valid": false },
+    { "name": "trailing newline", "value": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n", "valid": false },
+    { "name": "short trace-id", "value": "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01", "valid": false },
+    { "name": "empty", "value": "", "valid": false }
+  ],
+  "precedence": [
+    { "name": "_meta beats header", "meta": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00f067aa0ba902b7-01", "header": "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-00f067aa0ba902b7-01", "trace_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    { "name": "invalid _meta falls back", "meta": "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "header": "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-00f067aa0ba902b7-01", "trace_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+    { "name": "header only", "meta": null, "header": "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-00f067aa0ba902b7-01", "trace_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+    { "name": "neither valid", "meta": "junk", "header": null, "trace_id": null }
+  ]
+}
