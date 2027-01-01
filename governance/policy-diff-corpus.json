@@ -1,0 +1,30 @@
+{
+  "clean": [
+    { "path": "src/a.ts", "text": "export const a = 1;\n" },
+    { "path": "src/util.ts", "text": "export function add(x: number, y: number): number { return x + y; }\n" },
+    { "path": "ui/Button.tsx", "text": "export function Button() { return <button type=\"button\">ok</button>; }\n" },
+    { "path": "db/schema.sql", "text": "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n" },
+    { "path": "native/ring.cpp", "text": "#include <cstddef>\nstruct alignas(64) Slot { int v; };\nint f(int x) { return x + 1; }\n" },
+    { "path": "svc/main.go", "text": "package main\n\nfunc main() {}\n" },
+    { "path": "src/db-ok.ts", "text": "import { Database } from \"bun:sqlite\";\nconst db = new Database(\"a.db\");\ndb.exec(\"PRAGMA journal_mode = WAL\");\ndb.exec(\"PRAGMA foreign_keys = ON\");\n" },
+    { "path": "src/api-ok.ts", "text": "import Stripe from \"stripe\";\napp.post(\"/webhook\", (req, res) => { const e = stripe.webhooks.constructEvent(req.body, sig, key); if (seen.has(e.id)) return; processed_events.add(e.id); res.send(1); });\n" }
+  ],
+  "positive": [
+    { "path": "a.sql", "text": "SELECT pg_advisory_lock(1);", "rule_id": "pg-pgbouncer-tx@1.0.0:no-session-state" },
+    { "path": "b.sql", "text": "SET search_path = app;\nLISTEN chan;", "rule_id": "pg-pgbouncer-tx@1.0.0:no-session-state" },
+    { "path": "db.ts", "text": "const db = new Database(\"app.db\");\n", "rule_id": "sqlite-wal-fk@1.0.0:fk-pragma" },
+    { "path": "db.ts", "text": "const db = new Database(\"app.db\");\n", "rule_id": "sqlite-wal-fk@1.0.0:wal" },
+    { "path": "w.ts", "text": "import { Database } from \"bun:sqlite\";\n", "rule_id": "sqlite-wal-fk@1.0.0:fk-pragma" },
+    { "path": "w.ts", "text": "import { Database } from \"bun:sqlite\";\n", "rule_id": "sqlite-wal-fk@1.0.0:wal" },
+    { "path": "n.ts", "text": "import Database from \"better-sqlite3\";\n", "rule_id": "sqlite-wal-fk@1.0.0:fk-pragma" },
+    { "path": "hook.ts", "text": "import Stripe from \"stripe\"; app.post(\"/webhook\", (req,res)=>{ const e = req.body; res.send(1) })", "rule_id": "stripe-webhook-idempotency@1.0.0:verify-signature" },
+    { "path": "hook.ts", "text": "import Stripe from \"stripe\"; app.post(\"/webhook\", (req,res)=>{ const e = req.body; res.send(1) })", "rule_id": "stripe-webhook-idempotency@1.0.0:dedupe-event-id" },
+    { "path": "iam.json", "text": "{\"Action\":\"*\",\"Resource\":\"*\"}", "rule_id": "aws-iam-ddb-eb@1.0.0:iam-wildcard" },
+    { "path": "iam2.json", "text": "{\"Action\":\"s3:*\",\"Resource\":\"arn:aws:s3:::b\"}", "rule_id": "aws-iam-ddb-eb@1.0.0:iam-wildcard" },
+    { "path": "ev.ts", "text": "await client.send(new PutEventsCommand({}))", "rule_id": "aws-iam-ddb-eb@1.0.0:putevents-failed" },
+    { "path": "c.tsx", "text": "\"use client\"; import fs from \"node:fs\"; export default function A(){ return null }", "rule_id": "react-next-boundary@1.0.0:client-server-leak" },
+    { "path": "a.h", "text": "struct S { std::string s; };\nextern \"C\" void f(std::string x);", "rule_id": "cpp23-abi-spsc@1.0.0:abi-std-types" },
+    { "path": "q.h", "text": "struct SPSC { size_t head; size_t tail; };", "rule_id": "cpp23-abi-spsc@1.0.0:spsc-false-sharing" },
+    { "path": "q.cpp", "text": "class spsc_queue { std::atomic<size_t> head_, tail_; };", "rule_id": "cpp23-abi-spsc@1.0.0:spsc-false-sharing" }
+  ]
+}

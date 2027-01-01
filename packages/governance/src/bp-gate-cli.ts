@@ -4,8 +4,11 @@
  * Uses env `BP_OVERLAY_URL` (or `--overlay-url`) to keep credentials out of process argv where possible.
  */
 import { loadProjectProfile, TEST_RUNNER_ALLOWLIST } from "../../shared/src/profile.ts";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ingestExplainPlan, ingestOtelSpans, ingestSanitizerLog, ingestStraceLog, type OtelSpanInput } from "../../forge/truth2-traces/adapters.ts";
 import { detectContractDrift, type DeclaredStaticEdge } from "../../forge/truth2-traces/drift-detector.ts";
 import { sanitizeRawTraceRecord, VALID_EDGE_KINDS, type SanitizedTraceEdge, type TraceEdgeKind } from "../../forge/truth2-traces/sanitizer.ts";
@@ -17,10 +20,12 @@ import { ingestCodebase } from "../../ingest/src/codebase-intake.ts";
 import { ingestGitRepo } from "../../ingest/src/repo-intake.ts";
 import { planImpactedTests } from "../../ingest/src/test-impact.ts";
 import { PgOverlayStore } from "../../overlay/src/pg-store.ts";
-import { stripControlAndBidi } from "../../shared/src/canonical.ts";
+import { sha256Hex, stripControlAndBidi } from "../../shared/src/canonical.ts";
 import { spawnIsolatedGroup } from "../../shared/src/proc.ts";
 import { PASSING_ROLLOUT_VERDICTS, rolloutFromSpecs } from "../../forge/truth1-static/boundary-compat.ts";
 import { evaluateContractPacks, evaluatePrContractDiff, listContractPacks, selectSpeedGear, type PrFinding } from "./contract-packs.ts";
+import { BUILDER_ID, TIER_ORDER, classifyVerificationTier, cleanupDisposableWorkspace, copyDisposableWorkspace, frozenLockfileInvocation, hashTree, isDocOnlyDiff, parseJunit, receiptToSarif, validateDeclarativePluginV1, type CertTier, type TierInput } from "./cert-tiers.ts";
+import { runTwoSidedPolicyDiff } from "./policy-diff.ts";
 import { GovernanceLedger, type ActuationReceipt } from "./kernel.ts";
 
 function readJsonArg(pathOrDash: string): unknown {
@@ -43,8 +48,8 @@ export function resolveTestRunner(tests: readonly string[], profileRunner?: { bi
   }
   if (tests.every((t) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(t))) return { cmd: "bun", args: ["test", "--", ...tests.map((t) => `./${t}`)] };
   if (tests.every((t) => /\.py$/i.test(t))) return { cmd: "pytest", args: ["-q", "--", ...tests] };
-  if (tests.every((t) => /_test\.go$/i.test(t))) return { cmd: "go", env: { GOPROXY: "off", GOFLAGS: "-mod=readonly" }, args: ["test", ...[...new Set(tests.map((t) => `./${t.includes("/") ? t.slice(0, t.lastIndexOf("/")) : "."}`))]] };
-  if (tests.every((t) => /\.rs$/i.test(t))) return { cmd: "cargo", args: ["test", "--offline"] };
+  if (tests.every((t) => /_test\.go$/i.test(t))) return { cmd: "go", env: { GOPROXY: "off", GOTOOLCHAIN: "local", GOFLAGS: "-mod=readonly" }, args: ["test", ...[...new Set(tests.map((t) => `./${t.includes("/") ? t.slice(0, t.lastIndexOf("/")) : "."}`))]] };
+  if (tests.every((t) => /\.rs$/i.test(t))) return { cmd: "cargo", args: ["test", "--locked", "--offline"] };
   if (tests.every((t) => /\.(c|cc|cpp|cxx)$/i.test(t))) return { cmd: "ctest", args: ["--no-tests=error", "--output-on-failure"], needsFile: "CTestTestfile.cmake" };
   return null;
 }
@@ -96,7 +101,7 @@ async function runTestImpact(argv: string[]): Promise<{ exitCode: number; output
   let profileRunner: { bin?: string; impacted_args?: readonly string[] } | undefined;
   try { profileRunner = loadProjectProfile(repoRoot).profile.test_runner; } catch (e) { return { exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: "PROFILE_INVALID", detail: cleanDetail((e as Error).message) })}` }; }
   try {
-    const st = await spawnIsolatedGroup("git", ["-c", `safe.directory=${repoRoot}`, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z"], { cwd: repoRoot, timeoutMs: 10_000, maxOutputBytes: 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } });
+    const st = await spawnIsolatedGroup("git", ["-c", `safe.directory=${repoRoot}`, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1", "-z"], { cwd: repoRoot, timeoutMs: 10_000, maxOutputBytes: 1024 * 1024, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } });
     const dirty = st.exitCode !== 0 || st.timedOut || Boolean(st.errorCode) || st.stdout.length > 0;
     const repo = await ingestGitRepo(repoRoot), codebase = await ingestCodebase(repoRoot, repo, tuCacheDir ? { tuCacheDir } : undefined);
     const plan = planImpactedTests(confined.paths, codebase.graph, { repo, blocks: dirty ? [...codebase.blocks, { code: "WORKTREE_DIRTY" }] : codebase.blocks });
@@ -210,9 +215,123 @@ async function runCheckTruth(argv: string[]): Promise<{ exitCode: number; output
   } catch (e) { return failTruth("TRUTH_CHECK_ERROR", { kind, detail: cleanDetail((e as Error).message) }); }
 }
 
-const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run] | check-rollout --input FILE|- | packs --list|--check FILE... | pr-diff --input FILE|- | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
+const BP_GATE_USAGE = "usage: bp-gate <verify-receipt --receipt FILE|- | check-merge --plan FILE|- | test-impact --repo DIR --changed f1,f2 [--tu-cache-dir DIR|off] [--run] | check-rollout --input FILE|- | packs --list|--check FILE... | pr-diff --input FILE|- | diff-refusals [--input FILE|-] [--base REF] [--head SHA] [--repo DIR] [--max-ms-per-file N] | cert-tier [--input FILE|-] [--base REF] [--head SHA] [--repo DIR] [--plugin MANIFEST] [--min-tier TIER] | check-truth --kind <trace|formal|physics|grounding> --input FILE|-> [--overlay-url URL] [--mode enforce|shadow] [--sarif]";
 
-const fail = (code: string, e: unknown) => ({ exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code, detail: cleanDetail((e as Error)?.message ?? String(e)) })}` });
+const fail = (code: string, e: unknown) => ({ exitCode: 1, output: `FAIL observed: ${JSON.stringify({ ok: false, code: e instanceof GateError ? e.code : code, detail: cleanDetail((e as Error)?.message ?? String(e)) })}` });
+
+class GateError extends Error { constructor(readonly code: string, msg: string, readonly status?: number | null) { super(msg); } }
+const cleanPath = () => (process.env.PATH ?? "").split(":").filter(isAbsolute);
+const gitOut = (cwd: string, args: string[], code = "GIT_ERROR") => {
+  try { return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 16 * 1024 * 1024, env: { PATH: cleanPath().join(":"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" } }); }
+  catch (e) { const x = e as { stderr?: string; status?: number | null; message: string }; throw new GateError(code, (x.stderr || x.message).trim().split("\n")[0]!, x.status); }
+};
+const reqStr = (v: unknown, name: string): string => { if (typeof v !== "string" || v.length === 0) throw new Error(`INVALID_FIELD:${name}`); return v; };
+const ruleIds = (l: { id: string; rules: string[] }[]) => l.flatMap((p) => p.rules.map((r) => `${p.id}:${r}`));
+const TOOLCHAIN_BY_EXT: [RegExp, string][] = [[/\.(?:c|cc|cpp|cxx|h|hh|hpp|cppm|ixx)$/, "clang++"], [/\.(?:tsx?|m?js|cjs)$|(?:^|\/)package\.json$/, "bun"], [/\.rs$/, "cargo"], [/\.go$/, "go"], [/\.py$/, "python3"]];
+const onPath = (t: string) => cleanPath().some((d) => { try { accessSync(join(d, t), fsConstants.X_OK); return true; } catch { return false; } });
+const GATE_FLAGS = { "diff-refusals": ["--input", "--base", "--head", "--repo", "--max-ms-per-file"], "cert-tier": ["--input", "--base", "--head", "--repo", "--plugin", "--min-tier"] };
+const GATE_INPUT_KEYS = { "diff-refusals": ["clean_files", "positive_defects"], "cert-tier": ["claimedTier"] };
+const HERE = dirname(fileURLToPath(import.meta.url)), PACKS_REL = "packages/forge/truth1-static/contract-packs.ts", CORPUS_REL = "governance/policy-diff-corpus.json";
+
+const parseCorpus = (clean: unknown, positive: unknown) => {
+  const list = (v: unknown, name: string) => { if (!Array.isArray(v)) throw new Error(`INVALID_FIELD:${name}`); return v; };
+  return {
+    clean: list(clean, "clean_files").map((x) => { if (!isPlainObj(x)) throw new Error("INVALID_FIELD:clean_files"); return { path: reqStr(x.path, "path"), text: typeof x.text === "string" ? x.text : reqStr(x.text, "text") }; }),
+    positive: list(positive, "positive_defects").map((x) => { if (!isPlainObj(x)) throw new Error("INVALID_FIELD:positive_defects"); return { file: { path: reqStr(x.path, "path"), text: reqStr(x.text, "text") }, ruleId: reqStr(x.rule_id, "rule_id") }; }),
+  };
+};
+
+/** Runs the manifest argv inside a disposable copy of `srcDir`; only gate-observed exit status, JUnit and pre/post tree hashes are returned. */
+async function executePlugin(srcDir: string, argv: string[]): Promise<Pick<TierInput, "executionSuccessful" | "junit" | "sourcePreSha256" | "sourcePostSha256">> {
+  const name = basename(argv[0]!), env: Record<string, string> = { PATH: cleanPath().join(":") };
+  for (const k of ["HOME", "TMPDIR", "TERM", "CI", "NO_COLOR", "TZ", "LC_ALL"]) if (process.env[k]) env[k] = process.env[k]!;
+  const fz = frozenLockfileInvocation(name, env), ws = copyDisposableWorkspace(srcDir), jdir = mkdtempSync(join(realpathSync(tmpdir()), "bp-junit-")), jf = join(jdir, "j.xml");
+  try {
+    if (hashTree(ws.destDir) !== ws.preSha256) throw new GateError("COPY_MISMATCH", "disposable copy differs from its source digest");
+    const run = (args: string[]) => spawnIsolatedGroup(argv[0]!, args, { cwd: ws.destDir, timeoutMs: 120_000, maxOutputBytes: 4 * 1024 * 1024, env: fz?.env ?? env });
+    const good = (r: Awaited<ReturnType<typeof run>>) => r.exitCode === 0 && !r.timedOut && !r.errorCode;
+    const lock = ["bun.lock", "bun.lockb"].some((l) => existsSync(join(ws.destDir, l)));
+    const installed = name !== "bun" || !lock || !fz || good(await run(fz.args));
+    const sourcePreSha256 = hashTree(ws.destDir);
+    const args = name === "bun" ? ["test", "--reporter=junit", `--reporter-outfile=${jf}`, ...argv.slice(2)] : name === "pytest" ? [...argv.slice(1), `--junitxml=${jf}`] : argv.slice(1);
+    const executionSuccessful = installed && good(await run(args));
+    let junit: TierInput["junit"];
+    try { junit = parseJunit(readFileSync(jf, "utf8")); } catch { /* runner produced no JUnit */ }
+    return { executionSuccessful, junit, sourcePreSha256, sourcePostSha256: hashTree(ws.destDir) };
+  } finally { cleanupDisposableWorkspace(ws.destDir, ws.markerToken); rmSync(jdir, { recursive: true, force: true }); }
+}
+
+/** Git-backed gates: provenance (head/base SHAs, runner, base-vs-head code, changed paths, toolchains, execution) is derived here, never read from the caller. */
+async function runGitBackedGate(cmd: "diff-refusals" | "cert-tier", args: string[]): Promise<{ exitCode: number; output: string }> {
+  const f: Record<string, string> = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const k = args[i], v = args[i + 1];
+    if (!k || !GATE_FLAGS[cmd].includes(k) || !v || (v !== "-" && v.startsWith("-"))) return { exitCode: 2, output: `FAIL observed: ${cmd} bad or missing flag value` };
+    f[k] = v;
+  }
+  const minTier = f["--min-tier"];
+  if (minTier !== undefined && !TIER_ORDER.includes(minTier as CertTier)) return { exitCode: 2, output: `FAIL observed: unknown --min-tier ${cleanDetail(minTier)}` };
+  let tmp = "", repo = "";
+  const wts: string[] = [];
+  try {
+    let j: Record<string, unknown> = {};
+    if (f["--input"]) {
+      const parsed = readJsonArg(f["--input"]);
+      if (!isPlainObj(parsed)) throw new Error(`${cmd} input must be a JSON object`);
+      if (Object.keys(parsed).some((k) => !GATE_INPUT_KEYS[cmd].includes(k))) return failTruth("PROVENANCE_OVERRIDE_FORBIDDEN");
+      j = parsed;
+    }
+    repo = gitOut(f["--repo"] ?? HERE, ["rev-parse", "--show-toplevel"]).trim();
+    const rev = (r: string) => gitOut(repo, ["rev-parse", "--verify", "--end-of-options", `${r}^{commit}`]).trim();
+    const head = rev("HEAD"), base = rev(f["--base"] ?? "main");
+    if (f["--head"] !== undefined && rev(f["--head"]) !== head) return failTruth("HEAD_MISMATCH", { detail: "--head must equal git rev-parse HEAD of --repo" });
+    if (base === head) return failTruth("UNSETTLED:BASE_EQUALS_HEAD");
+    try { gitOut(repo, ["merge-base", "--is-ancestor", base, head]); } catch (e) { if ((e as GateError).status === 1) return failTruth("UNSETTLED:BASE_NOT_ANCESTOR"); throw e; }
+    tmp = mkdtempSync(join(realpathSync(tmpdir()), "bp-base-"));
+    const addWt = (name: string, sha: string) => { const p = join(tmp, name); gitOut(repo, ["worktree", "add", "--detach", p, sha], "WORKTREE_ERROR"); wts.push(p); return p; };
+    const runnerSource = ["bp-gate-cli.ts", "cert-tiers.ts", "policy-diff.ts"].every((n) => { try { return gitOut(repo, ["show", `${base}:packages/governance/src/${n}`]) === readFileSync(join(HERE, n), "utf8"); } catch { return false; } }) ? "base_ref" : "head_untrusted";
+    if (cmd === "cert-tier") {
+      if (gitOut(repo, ["status", "--porcelain", "--untracked-files=no"]).trim()) return failTruth("DIRTY_WORKTREE", { detail: "--repo has uncommitted tracked changes" });
+      const raw = gitOut(repo, ["diff", "--raw", "-z", "--no-renames", base, head]).split("\0").filter(Boolean), paths: string[] = [], symlinkPaths: string[] = [];
+      for (let k = 0; k + 1 < raw.length; k += 2) { paths.push(raw[k + 1]!); if (raw[k]!.slice(1).split(" ").slice(0, 2).includes("120000")) symlinkPaths.push(raw[k + 1]!); }
+      if (!paths.length) return failTruth("UNSUPPORTED_CHECK:EMPTY_DIFF");
+      const docOnly = isDocOnlyDiff(paths, symlinkPaths), plugin = f["--plugin"], required = new Set(paths.flatMap((p) => TOOLCHAIN_BY_EXT.filter(([re]) => re.test(p)).map(([, t]) => t)));
+      let argv: string[] | undefined;
+      if (plugin && !docOnly) {
+        if (!/^[\w.@/-]+$/.test(plugin) || plugin.startsWith("/") || plugin.split("/").some((s) => s === "" || s === "." || s === "..")) return failTruth("INVALID_PLUGIN_PATH");
+        const text = gitOut(repo, ["show", `${base}:${plugin}`]), v = validateDeclarativePluginV1(text, { repoPath: repo, manifestSha256: sha256Hex(text) }, { repoPath: repo });
+        if (!v.ok) return failTruth(v.code);
+        argv = (JSON.parse(text) as { argv: string[] }).argv; required.add(basename(argv[0]!));
+      }
+      const req = [...required], present = req.filter(onPath);
+      const exec = argv && present.length === req.length ? await executePlugin(addWt("head", head), argv) : { executionSuccessful: docOnly };
+      const r = classifyVerificationTier({ runnerSource, baseRefPaths: paths, symlinkPaths, requiredToolchains: req, presentToolchains: present, builderId: BUILDER_ID, claimedTier: j.claimedTier as CertTier | undefined, ...exec });
+      if (!plugin && r.reason === "INCOMPLETE_EXECUTION") r.reason = "NO_GATE_RUN";
+      const rank = TIER_ORDER.indexOf(r.capability_tier), ok = rank >= 2 && rank >= TIER_ORDER.indexOf((minTier ?? "NO_APPLICABLE_TESTS") as CertTier);
+      return { exitCode: ok ? 0 : 1, output: `${ok ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify(receiptToSarif(r)))}` };
+    }
+    const baseWt = addWt("base", base), headWt = addWt("head", head), corpusPath = join(baseWt, CORPUS_REL);
+    let pinned: unknown;
+    try { if (!lstatSync(corpusPath).isFile()) throw new Error("not a file"); pinned = JSON.parse(readFileSync(corpusPath, "utf8")); } catch { return failTruth("UNSETTLED:BASE_CORPUS_MISSING"); }
+    if (!isPlainObj(pinned)) return failTruth("UNSETTLED:BASE_CORPUS_MISSING");
+    const own = parseCorpus(pinned.clean, pinned.positive), extra = parseCorpus(j.clean_files ?? [], j.positive_defects ?? []);
+    const load = async (wt: string, sha: string, side: string) => {
+      const p = join(wt, PACKS_REL);
+      if (!existsSync(p)) throw new GateError(`UNSETTLED:${side}_PACKS_MISSING`, p);
+      const m = await import(`${pathToFileURL(p).href}?v=${sha}`);
+      if (typeof m.evaluateContractPacks !== "function" || typeof m.listContractPacks !== "function") throw new GateError(`UNSETTLED:${side}_PACKS_BAD_EXPORTS`, p);
+      return m as { evaluateContractPacks: typeof evaluateContractPacks; listContractPacks: typeof listContractPacks };
+    };
+    const bm = await load(baseWt, base, "BASE"), hm = await load(headWt, head, "HEAD");
+    const r = runTwoSidedPolicyDiff({ runnerSource, baseEvaluate: (x) => bm.evaluateContractPacks(x), headEvaluate: (x) => hm.evaluateContractPacks(x), baseRuleIds: ruleIds(bm.listContractPacks()), headRuleIds: ruleIds(hm.listContractPacks()), cleanFiles: [...own.clean, ...extra.clean], positiveDefects: [...own.positive, ...extra.positive], maxMsPerFile: f["--max-ms-per-file"] === undefined ? 150 : Number(f["--max-ms-per-file"]) });
+    return { exitCode: r.verdict === "PASS" ? 0 : 1, output: `${r.verdict === "PASS" ? "PASS" : "FAIL"} observed: ${stripControlAndBidi(JSON.stringify({ ...r, base, head }))}` };
+  } catch (e) { return fail("INVALID_INPUT_JSON", e); }
+  finally {
+    for (const wt of wts) { try { gitOut(repo, ["worktree", "remove", "--force", wt]); } catch { /* removed with tmp below */ } }
+    if (wts.length) { try { gitOut(repo, ["worktree", "prune"]); } catch { /* best effort */ } }
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+  }
+}
 
 async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output: string }> {
   const cmd = argv[0];
@@ -233,6 +352,7 @@ async function runBpGateCore(argv: string[]): Promise<{ exitCode: number; output
       return { exitCode: bad ? 1 : 0, output: `${bad ? "FAIL" : "PASS"} observed: ${stripControlAndBidi(JSON.stringify(r))}` };
     } catch (e) { return fail("INVALID_INPUT_JSON", e); }
   }
+  if (cmd === "diff-refusals" || cmd === "cert-tier") return runGitBackedGate(cmd, argv.slice(1));
   if (cmd === "packs") {
     if (argv[1] === "--list") return { exitCode: 0, output: JSON.stringify(listContractPacks()) };
     if (argv[1] !== "--check" || argv.length < 3) return { exitCode: 2, output: "FAIL observed: packs requires --list or --check FILE..." };

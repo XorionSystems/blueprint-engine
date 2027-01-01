@@ -150,7 +150,7 @@ describe("ENG-1 5B external surface, seams, runners", () => {
   test("polyglot runner resolver: allowlisted argv, no shell metachar", () => {
     expect(resolveTestRunner(["tests/a.test.ts"])).toEqual({ cmd: "bun", args: ["test", "--", "./tests/a.test.ts"] });
     expect(resolveTestRunner(["t/test_a.py"])?.cmd).toBe("pytest");
-    expect(resolveTestRunner(["pkg/a_test.go"])).toEqual({ cmd: "go", env: { GOPROXY: "off", GOFLAGS: "-mod=readonly" }, args: ["test", "./pkg"] });
+    expect(resolveTestRunner(["pkg/a_test.go"])).toEqual({ cmd: "go", env: { GOPROXY: "off", GOTOOLCHAIN: "local", GOFLAGS: "-mod=readonly" }, args: ["test", "./pkg"] });
     expect(resolveTestRunner(["x.rs"])?.cmd).toBe("cargo");
     expect(resolveTestRunner(["t.cpp"])?.cmd).toBe("ctest");
     expect(resolveTestRunner(["a.test.ts; echo pwned"])).toBeNull();
